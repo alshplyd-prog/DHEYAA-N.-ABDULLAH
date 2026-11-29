@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
+import React, { useState, useEffect, useMemo, useRef, useCallback, useDeferredValue } from 'react';
 import {
   Plus,
   Users,
@@ -74,7 +74,7 @@ import { AddAppointmentModal } from './components/AddAppointmentModal';
 import { AppointmentsBoxModal } from './components/AppointmentsBoxModal';
 import { CustomerMapsModal } from './components/CustomerMapsModal';
 import { precacheMapTilesForLocations } from './lib/offlineTileLayer';
-import { CalendarClock, MapPinned } from 'lucide-react';
+import { CalendarClock, MapPinned, MapPin, LocateFixed } from 'lucide-react';
 import { PrinterSettingsModal } from './components/PrinterSettingsModal';
 import { BackgroundSyncModal } from './components/BackgroundSyncModal';
 import { ServerQueriesModal } from './components/ServerQueriesModal';
@@ -85,6 +85,8 @@ import { Network } from '@capacitor/network';
 import { initBackgroundSync, registerBackgroundSyncWorker, sendBeaconOnExit, runBackgroundExitSync, enableForegroundService, syncToNativeAndroid, requestAllBackgroundAndSyncPermissions } from './lib/offlineQueue';
 import { fetchWithFallback } from './lib/apiConfig';
 import { startRepLiveLocationBroadcast, markRepOffline } from './lib/repLocationTracker';
+import { captureDeviceLocation, calculateDistanceMeters } from './lib/geolocationHelper';
+import { calculateCustomerSearchScore } from './lib/searchUtils';
 import {
   subscribeToContracts,
   subscribeToCustomers,
@@ -298,8 +300,54 @@ export default function App() {
   }, [isAr]);
 
   const [searchQuery, setSearchQuery] = useState('');
+  const deferredSearchQuery = useDeferredValue(searchQuery);
   const [activeFilter, setActiveFilter] = useState<FilterStatus>('all');
   const [allCardsExpanded, setAllCardsExpanded] = useState<boolean>(false);
+
+  // User's live/cached GPS location for nearest-customer ordering when entering Customers view
+  const [userLocation, setUserLocation] = useState<{ lat: number; lng: number } | null>(() => {
+    try {
+      const raw = localStorage.getItem('alkarrar_last_user_location');
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        const lat = Number(parsed?.lat);
+        const lng = Number(parsed?.lng);
+        if (Number.isFinite(lat) && Number.isFinite(lng) && lat !== 0 && lng !== 0) {
+          return { lat, lng };
+        }
+      }
+    } catch (e) {}
+    return null;
+  });
+  const [isRefreshingUserLoc, setIsRefreshingUserLoc] = useState(false);
+  const lastUserLocFetchAtRef = useRef<number>(0);
+
+  const refreshUserLocationForSort = useCallback(async (force = false) => {
+    const now = Date.now();
+    if (!force && now - lastUserLocFetchAtRef.current < 30000) return;
+    lastUserLocFetchAtRef.current = now;
+    setIsRefreshingUserLoc(true);
+    try {
+      const res = await captureDeviceLocation();
+      if (res.location) {
+        const loc = { lat: res.location.latitude, lng: res.location.longitude };
+        setUserLocation(loc);
+        try {
+          localStorage.setItem('alkarrar_last_user_location', JSON.stringify(loc));
+        } catch (e) {}
+      }
+    } catch (e) {
+      // Graceful fallback to cached location or natural order
+    } finally {
+      setIsRefreshingUserLoc(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (activeTab === 'customers') {
+      void refreshUserLocationForSort(false);
+    }
+  }, [activeTab, refreshUserLocationForSort]);
 
   const handleToggleAllCards = () => {
     setAllCardsExpanded((prev) => !prev);
@@ -431,11 +479,14 @@ export default function App() {
       if (Network && typeof Network.addListener === 'function') {
         listenerPromise = Network.addListener('networkStatusChange', async (status) => {
           if (status.connected) {
+            if (isUserActivelyTypingOrInputFocused()) return;
             console.log("عادت الشبكة، جاري المزامنة...");
             try {
               await flushPendingQueue();
-              await silentBackgroundSync();
-              await forceRefreshAllDataFromPostgres();
+              if (!isUserActivelyTypingOrInputFocused()) {
+                await silentBackgroundSync();
+                await forceRefreshAllDataFromPostgres();
+              }
             } catch (e) {}
           }
         });
@@ -605,8 +656,8 @@ export default function App() {
             const data = await res.json().catch(() => null);
             if (data && data.syncVersion) {
               const lastKnownVersion = localStorage.getItem('sami_last_sync_version');
-              if (String(data.syncVersion) !== lastKnownVersion) {
-                reconcileAllLocalWithDatabase({ force: true })
+              if (String(data.syncVersion) !== lastKnownVersion && !isUserActivelyTypingOrInputFocused()) {
+                reconcileAllLocalWithDatabase({ force: false })
                   .then((syncRes) => {
                     if (syncRes?.success) {
                       localStorage.setItem('sami_last_sync_version', String(data.syncVersion));
@@ -2752,54 +2803,100 @@ export default function App() {
     }
   };
 
-  // Filter & Search Logic
-  const filteredContracts = useMemo(() => {
-    const list = contractsWithLiveBalances.filter((c) => {
+  // Filter, Search Priority & Nearest-Customer Location Sorting Logic
+  const filteredContractEntries = useMemo(() => {
+    const trimmedQ = (deferredSearchQuery || '').trim();
+    const hasSearch = trimmedQ.length > 0;
+
+    const entries: Array<{
+      contract: InstallmentContract;
+      searchScore: number;
+      distanceMeters: number | null;
+      naturalNum: number | null;
+    }> = [];
+
+    for (const c of contractsWithLiveBalances) {
       // Representative list permission check: strictly respect allowedListIds for non-admin roles
-      if (currentRep && currentRep.role !== 'admin' && currentRep.allowedListIds && currentRep.allowedListIds.length > 0 && !currentRep.allowedListIds.includes('all')) {
+      if (currentRep && currentRep.role !== 'admin' && currentRep.allowedListIds && currentRep.allowedListIds.includes('all') === false && currentRep.allowedListIds.length > 0) {
         if (!c.listId || !currentRep.allowedListIds.includes(c.listId)) {
-          return false;
+          continue;
         }
       }
-
-      const q = (searchQuery || '').toLowerCase().trim();
-      const matchesSearch =
-        !q ||
-        c.customerName.toLowerCase().includes(q) ||
-        c.customerPhone.includes(q) ||
-        c.itemName.toLowerCase().includes(q) ||
-        (c.customerAddress && c.customerAddress.toLowerCase().includes(q)) ||
-        (c.notes && c.notes.toLowerCase().includes(q));
-
-      if (!matchesSearch) return false;
 
       if (selectedListId !== 'all') {
         const matchesListId = c.listId === selectedListId;
         const matchingListObj = customerLists.find((l) => l.id === selectedListId);
         const matchesListName = Boolean(matchingListObj && c.listName && c.listName.trim() === matchingListObj.name.trim());
         if (!matchesListId && !matchesListName) {
-          return false;
+          continue;
         }
       }
 
-      if (activeFilter === 'all') return true;
-      if (activeFilter === 'dueToday') return c.status !== 'completed' && !payments.some(p => (p.contractId === c.id || p.customerName === c.customerName) && p.paymentDate === todayStr);
-      if (activeFilter === 'active') return c.status !== 'completed';
-      if (activeFilter === 'completed') return c.status === 'completed';
+      if (activeFilter === 'dueToday') {
+        if (c.status === 'completed' || payments.some(p => (p.contractId === c.id || p.customerName === c.customerName) && p.paymentDate === todayStr)) {
+          continue;
+        }
+      } else if (activeFilter === 'active') {
+        if (c.status === 'completed') continue;
+      } else if (activeFilter === 'completed') {
+        if (c.status !== 'completed') continue;
+      }
 
-      return true;
-    });
+      let searchScore = 1;
+      if (hasSearch) {
+        searchScore = calculateCustomerSearchScore(c, trimmedQ);
+        if (searchScore <= 0) {
+          continue;
+        }
+      }
 
-    // Natural numerical sorting for contracts (e.g. karbala-1-1, karbala-1-2 ... karbala-1-411)
-    return list.sort((a, b) => {
-      const matchA = a.id?.match(/karbala-1-(\d+)/);
-      const matchB = b.id?.match(/karbala-1-(\d+)/);
-      if (matchA && matchB) {
-        return parseInt(matchA[1], 10) - parseInt(matchB[1], 10);
+      let distanceMeters: number | null = null;
+      if (userLocation) {
+        const cLat = Number(c.latitude);
+        const cLng = Number(c.longitude);
+        if (Number.isFinite(cLat) && Number.isFinite(cLng) && cLat !== 0 && cLng !== 0) {
+          distanceMeters = calculateDistanceMeters(userLocation.lat, userLocation.lng, cLat, cLng);
+        }
+      }
+
+      const idMatch = c.id?.match(/karbala-1-(\d+)/);
+      const naturalNum = idMatch ? parseInt(idMatch[1], 10) : null;
+
+      entries.push({ contract: c, searchScore, distanceMeters, naturalNum });
+    }
+
+    entries.sort((a, b) => {
+      // 1. Strict priority to search relevance whenever a search query is active
+      if (hasSearch && b.searchScore !== a.searchScore) {
+        return b.searchScore - a.searchScore;
+      }
+
+      // 2. When not searching (or as tie-breaker): nearest customer first based on GPS location
+      if (userLocation) {
+        const aHasDist = a.distanceMeters !== null;
+        const bHasDist = b.distanceMeters !== null;
+        if (aHasDist && bHasDist && a.distanceMeters !== b.distanceMeters) {
+          return (a.distanceMeters as number) - (b.distanceMeters as number);
+        }
+        if (aHasDist !== bHasDist) {
+          return aHasDist ? -1 : 1;
+        }
+      }
+
+      // 3. Fallback to natural numerical order (karbala-1-1, karbala-1-2, ...)
+      if (a.naturalNum !== null && b.naturalNum !== null) {
+        return a.naturalNum - b.naturalNum;
       }
       return 0;
     });
-  }, [contractsWithLiveBalances, searchQuery, activeFilter, selectedListId, todayStr, currentRep]);
+
+    return entries;
+  }, [contractsWithLiveBalances, deferredSearchQuery, activeFilter, selectedListId, customerLists, payments, todayStr, currentRep, userLocation]);
+
+  const filteredContracts = useMemo(
+    () => filteredContractEntries.map((entry) => entry.contract),
+    [filteredContractEntries]
+  );
 
   // Funds Management Handlers
   const handleAddFund = async (fund: Omit<CashFund, 'id'>) => {
@@ -4530,22 +4627,45 @@ export default function App() {
 
         {activeTab === 'customers' && (
           <div className="space-y-3">
-            {searchQuery && (
+            {searchQuery ? (
               <div className="flex items-center justify-between px-1 text-xs font-bold">
                 <span className="text-[10px] text-amber-600 dark:text-amber-400 font-extrabold bg-amber-50 dark:bg-amber-950/50 px-2 py-0.5 rounded-lg border border-amber-200 dark:border-amber-800">
                   {isAr ? `نتائج البحث عن: "${searchQuery}"` : `Search: "${searchQuery}"`}
                 </span>
               </div>
+            ) : (
+              <div className="flex items-center justify-between px-1 text-xs font-bold">
+                <span className="inline-flex items-center gap-1 text-[10px] text-emerald-700 dark:text-emerald-300 font-extrabold bg-emerald-50 dark:bg-emerald-950/50 px-2 py-0.5 rounded-lg border border-emerald-200 dark:border-emerald-800">
+                  <MapPin className="w-3 h-3 shrink-0" />
+                  <span>
+                    {userLocation
+                      ? (isAr ? 'مرتب حسب الأقرب لموقعك' : 'Sorted by nearest location')
+                      : isRefreshingUserLoc
+                        ? (isAr ? 'جاري تحديد موقعك لترتيب الأقرب...' : 'Locating nearest customers...')
+                        : (isAr ? 'اضغط تحديث الموقع لترتيب الأقرب' : 'Tap Refresh GPS to sort nearest')}
+                  </span>
+                </span>
+                <button
+                  type="button"
+                  onClick={() => refreshUserLocationForSort(true)}
+                  disabled={isRefreshingUserLoc}
+                  className="inline-flex items-center gap-1 text-[10px] font-extrabold text-teal-700 dark:text-teal-300 bg-teal-50 dark:bg-teal-950/50 hover:bg-teal-100 dark:hover:bg-teal-900/60 px-2 py-0.5 rounded-lg border border-teal-200 dark:border-teal-800 transition-colors cursor-pointer disabled:opacity-60"
+                >
+                  <LocateFixed className={`w-3 h-3 ${isRefreshingUserLoc ? 'animate-spin' : ''}`} />
+                  <span>{isAr ? 'تحديث الموقع' : 'Refresh GPS'}</span>
+                </button>
+              </div>
             )}
 
-            {filteredContracts.length > 0 ? (
+            {filteredContractEntries.length > 0 ? (
               <div className="space-y-3">
-                {filteredContracts.map((contract, index) => (
+                {filteredContractEntries.map(({ contract, distanceMeters }, index) => (
                   <ContractCard
                     key={contract.id}
                     contract={contract}
+                    distanceMeters={distanceMeters}
                     index={index + 1}
-                    totalCount={filteredContracts.length}
+                    totalCount={filteredContractEntries.length}
                     lang={lang}
                     isExpanded={allCardsExpanded}
                     showExpandToggle={index === 0}

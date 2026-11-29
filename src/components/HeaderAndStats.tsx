@@ -200,6 +200,10 @@ export const HeaderAndStats: React.FC<HeaderAndStatsProps> = ({
   const [isListDropdownOpen, setIsListDropdownOpen] = useState(false);
   const listDropdownRef = useRef<HTMLDivElement>(null);
   const [localSearch, setLocalSearch] = useState(searchQuery);
+  const searchInputRef = useRef<HTMLInputElement>(null);
+  const isSearchComposingRef = useRef<boolean>(false);
+  const lastPropagatedSearchRef = useRef<string>(searchQuery);
+  const searchDebounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
     const handleClickOutside = (event: MouseEvent) => {
@@ -376,8 +380,28 @@ export const HeaderAndStats: React.FC<HeaderAndStatsProps> = ({
   };
 
   useEffect(() => {
-    setLocalSearch(searchQuery);
+    // Only sync external searchQuery changes (e.g. EmptyState "Clear Search") when not actively focused or composing
+    if (
+      searchQuery !== lastPropagatedSearchRef.current &&
+      !isSearchComposingRef.current &&
+      typeof document !== 'undefined' &&
+      document.activeElement !== searchInputRef.current
+    ) {
+      lastPropagatedSearchRef.current = searchQuery;
+      setLocalSearch(searchQuery);
+      if (searchInputRef.current) {
+        searchInputRef.current.value = searchQuery;
+      }
+    }
   }, [searchQuery]);
+
+  useEffect(() => {
+    return () => {
+      if (searchDebounceTimerRef.current) {
+        clearTimeout(searchDebounceTimerRef.current);
+      }
+    };
+  }, []);
   const [readNotifIds, setReadNotifIds] = useState<string[]>(() => {
     try {
       const saved = localStorage.getItem(storageKey);
@@ -1286,12 +1310,40 @@ export const HeaderAndStats: React.FC<HeaderAndStatsProps> = ({
                 <Search className="w-3.5 h-3.5" />
               </div>
               <input
+                ref={searchInputRef}
                 type="text"
-                value={localSearch}
-                onChange={(e) => {
-                  const val = e.target.value;
+                defaultValue={searchQuery}
+                autoComplete="off"
+                autoCorrect="off"
+                autoCapitalize="off"
+                spellCheck={false}
+                onCompositionStart={() => {
+                  isSearchComposingRef.current = true;
+                }}
+                onCompositionEnd={(e) => {
+                  isSearchComposingRef.current = false;
+                  const val = e.currentTarget.value;
                   setLocalSearch(val);
-                  onSearchChange(val);
+                  if (searchDebounceTimerRef.current) {
+                    clearTimeout(searchDebounceTimerRef.current);
+                  }
+                  searchDebounceTimerRef.current = setTimeout(() => {
+                    lastPropagatedSearchRef.current = val;
+                    onSearchChange(val);
+                  }, 100);
+                }}
+                onChange={(e) => {
+                  const val = e.currentTarget.value;
+                  setLocalSearch(val);
+                  const isComposingNow = Boolean((e.nativeEvent as InputEvent)?.isComposing || isSearchComposingRef.current);
+                  if (searchDebounceTimerRef.current) {
+                    clearTimeout(searchDebounceTimerRef.current);
+                  }
+                  searchDebounceTimerRef.current = setTimeout(() => {
+                    const latestVal = searchInputRef.current ? searchInputRef.current.value : val;
+                    lastPropagatedSearchRef.current = latestVal;
+                    onSearchChange(latestVal);
+                  }, isComposingNow ? 260 : 180);
                 }}
                 placeholder={isAr ? 'البحث عن زبون أو رقم هاتف...' : 'Search customer or phone...'}
                 className="w-full pr-8 pl-8 py-2 rounded-xl border border-slate-300/80 dark:border-slate-700/80 bg-white/60 dark:bg-slate-900/60 hover:bg-white/80 dark:hover:bg-slate-900/80 backdrop-blur-md text-slate-900 dark:text-slate-100 text-xs font-bold focus:outline-none focus:border-teal-500 text-center sm:text-right shadow-xs transition-all"
@@ -1300,7 +1352,16 @@ export const HeaderAndStats: React.FC<HeaderAndStatsProps> = ({
                 <button
                   type="button"
                   onClick={() => {
+                    if (searchDebounceTimerRef.current) {
+                      clearTimeout(searchDebounceTimerRef.current);
+                    }
+                    isSearchComposingRef.current = false;
+                    lastPropagatedSearchRef.current = '';
                     setLocalSearch('');
+                    if (searchInputRef.current) {
+                      searchInputRef.current.value = '';
+                      searchInputRef.current.focus();
+                    }
                     onSearchChange('');
                   }}
                   className="absolute left-2.5 top-1/2 -translate-y-1/2 p-0.5 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer flex items-center justify-center"

@@ -2057,33 +2057,42 @@ function buildCustomersFromContracts(contractsList, existingCustomers = []) {
   for (const c of contractsList) {
     const name = (c?.customerName || c?.customer_name || "").trim();
     if (!name) continue;
-    const id = c.customerId || c.customer_id || `cust-${Buffer.from(name).toString("base64").replace(/=/g, "")}`;
-    const existing = existingById.get(id) || existingByName.get(name.toLowerCase());
-    if (!custMap.has(id)) {
-      custMap.set(id, {
+    const nk = name.toLowerCase();
+    const existing = existingById.get(c.customerId || c.customer_id) || existingByName.get(nk);
+    const id = existing?.id || c.customerId || c.customer_id || `cust-${Buffer.from(name).toString("base64").replace(/=/g, "")}`;
+    const tp = Number(c.totalPrice || c.total_price) || 0;
+    const paid = Number(c.totalPaid || c.total_paid) || 0;
+    const rem = Number(c.remainingBalance ?? c.remaining_balance) || 0;
+    if (!custMap.has(nk)) {
+      custMap.set(nk, {
         id,
         name,
         phone: c.customerPhone || c.customer_phone || existing?.phone || "",
         address: c.customerAddress || c.customer_address || existing?.address || "",
         listId: c.listId || c.list_id || existing?.listId || "",
         listName: c.listName || c.list_name || existing?.listName || "",
-        status: c.status || existing?.status || "active",
-        totalPurchases: Number(c.totalPrice || c.total_price) || 0,
-        totalPaid: Number(c.totalPaid || c.total_paid) || 0,
-        remainingBalance: Number(c.remainingBalance ?? c.remaining_balance) || 0,
+        status: (c.status || existing?.status || "active") === "active" || rem > 0 ? "active" : "completed",
+        totalPurchases: tp,
+        totalPaid: paid,
+        remainingBalance: rem,
+        sales_count: 1,
         latitude: c.latitude ?? existing?.latitude ?? null,
         longitude: c.longitude ?? existing?.longitude ?? null,
         location_address: c.locationAddress ?? existing?.location_address ?? null,
         location_updated_at: c.locationUpdatedAt ?? existing?.location_updated_at ?? null
       });
     } else {
-      const prev = custMap.get(id);
-      prev.totalPurchases += Number(c.totalPrice || c.total_price) || 0;
-      prev.totalPaid += Number(c.totalPaid || c.total_paid) || 0;
-      prev.remainingBalance += Number(c.remainingBalance ?? c.remaining_balance) || 0;
+      const prev = custMap.get(nk);
+      prev.totalPurchases += tp;
+      prev.totalPaid += paid;
+      prev.remainingBalance += rem;
+      prev.sales_count = (prev.sales_count || 1) + 1;
+      if ((c.status || "active") === "active" || rem > 0) {
+        prev.status = "active";
+      }
     }
   }
-  return Array.from(custMap.values());
+  return Array.from(custMap.values()).sort((a, b) => (a.name || "").localeCompare(b.name || ""));
 }
 async function fetchJsonWithTimeout(url, timeoutMs = 8e3) {
   const controller = new AbortController();
@@ -3744,6 +3753,29 @@ async function startServer() {
         parsedJson = filterRepLocationsForRequester(parsedJson, localReps, requesterRepId, onlineOnly);
         fileDb.setAll("rep_locations", parsedJson);
       }
+      if (upRes.ok && method === "GET" && req.path === "/api/reports/totals" && parsedJson && typeof parsedJson === "object" && parsedJson.contracts && parsedJson.customers) {
+        const custPaid = Number(parsedJson.customers.totalPaid) || 0;
+        const custRem = Number(parsedJson.customers.totalRemaining) || 0;
+        const contPaid = Number(parsedJson.contracts.totalPaidAmount) || 0;
+        const contRem = Number(parsedJson.contracts.totalRemainingBalance) || 0;
+        const isStale = parsedJson.customers.registeredCount === void 0 || Math.abs(custPaid - contPaid) > 0.01 || Math.abs(custRem - contRem) > 0.01;
+        if (isStale) {
+          let uContracts = await fetchJsonWithTimeout(`${UPSTREAM_SERVER_URL}/api/contracts`, 1e4);
+          if (!Array.isArray(uContracts) || uContracts.length === 0) {
+            uContracts = fileDb.get("contracts") || [];
+          } else {
+            fileDb.setAll("contracts", uContracts);
+          }
+          const uniqueCustCount = Array.isArray(uContracts) && uContracts.length > 0 ? new Set(uContracts.map((c) => normalizeEntityName(c?.customerName)).filter(Boolean)).size : Number(parsedJson.contracts.total || 0);
+          parsedJson.customers = {
+            ...parsedJson.customers,
+            registeredCount: parsedJson.customers.registeredCount ?? parsedJson.customers.total,
+            total: uniqueCustCount > 0 ? uniqueCustCount : Number(parsedJson.contracts.total || 0),
+            totalPaid: contPaid,
+            totalRemaining: contRem
+          };
+        }
+      }
       return res.status(upRes.status).json(parsedJson);
     } catch {
       upstreamConnected = false;
@@ -4689,6 +4721,8 @@ async function startServer() {
             fileDb.setAll("payments", pgPayments.map(mapPaymentRow));
           }
         }
+        await syncCustomersTableInPg().catch(() => {
+        });
       } catch (err) {
         console.warn("syncContractBalancesInPg error:", err);
       }
@@ -4722,6 +4756,8 @@ async function startServer() {
           };
         });
         fileDb.setAll("contracts", updated);
+        const existingCustomers = fileDb.get("customers") || [];
+        fileDb.setAll("customers", buildCustomersFromContracts(updated, existingCustomers));
       } catch (e) {
       }
     }
@@ -6422,59 +6458,30 @@ async function startServer() {
           ORDER BY c.name ASC
         `).catch(() => null);
         if (Array.isArray(rows)) {
-          const dedupedMap = /* @__PURE__ */ new Map();
-          for (const r of rows) {
-            const nk = normalizeEntityName(r?.name);
-            if (!nk) continue;
-            if (!dedupedMap.has(nk)) {
-              dedupedMap.set(nk, r);
-            }
-          }
-          const authoritative = Array.from(dedupedMap.values()).sort((a, b) => (a.name || "").localeCompare(b.name || ""));
-          fileDb.setAll("customers", authoritative);
-          return res.json(authoritative);
+          const contractsList = await executePg(`SELECT * FROM sales WHERE ${pgActiveSalesWhere("sales")}`).catch(() => []);
+          const paymentsList = await executePg(`SELECT * FROM payments WHERE ${pgActivePaymentsWhere("payments")}`).catch(() => []);
+          const built = buildCustomersFromContracts(
+            Array.isArray(contractsList) ? contractsList.map(mapContractRow) : [],
+            rows
+          );
+          fileDb.setAll("customers", built);
+          return res.json(built);
         }
       }
       const fileCustomers = fileDb.get("customers") || [];
       const fileContracts = fileDb.get("contracts") || fileDb.get("sales") || [];
-      const map = /* @__PURE__ */ new Map();
-      for (const fc of fileCustomers) {
-        const nk = normalizeEntityName(fc?.name);
-        if (fc && nk && !map.has(nk)) {
-          map.set(nk, { ...fc });
-        }
-      }
-      for (const c of fileContracts) {
-        const cName = c.customerName || c.customer_name;
-        const nk = normalizeEntityName(cName);
-        if (cName && nk && !map.has(nk)) {
-          const cId = c.customerId || c.customer_id || makeDeterministicCustomerId(cName);
-          map.set(nk, {
-            id: cId,
-            name: cName.trim(),
-            phone: c.customerPhone || c.customer_phone || "",
-            address: c.customerAddress || c.customer_address || "",
-            listId: c.listId || c.list_id || "",
-            listName: c.listName || c.list_name || "",
-            totalPurchases: Number(c.totalPrice || c.total_price) || 0,
-            totalPaid: Number(c.totalPaid || c.total_paid) || 0,
-            remainingBalance: Number(c.remainingBalance || c.remaining_balance) || 0,
-            status: c.status || "active",
-            sales_count: 1
-          });
-        }
-      }
-      const allCusts = Array.from(map.values()).sort((a, b) => (a.name || "").localeCompare(b.name || ""));
-      return res.json(allCusts);
+      const authoritative = buildCustomersFromContracts(fileContracts, fileCustomers);
+      fileDb.setAll("customers", authoritative);
+      return res.json(authoritative);
     } catch (err) {
       res.status(500).json({ error: err.message });
     }
   });
   app.post("/api/customers", async (req, res) => {
     try {
-      const b = req.body;
-      const id = b.id || `cust-${Date.now()}`;
-      const name = b.name || b.customerName || "";
+      const b = req.body || {};
+      const name = (b.name || b.customerName || "").trim();
+      const id = b.id || (name ? makeDeterministicCustomerId(name) : `cust-${Date.now()}`);
       const phone = b.phone || b.customerPhone || "";
       const address = b.address || b.customerAddress || "";
       const listId = b.listId || b.list_id || null;
@@ -6484,23 +6491,82 @@ async function startServer() {
       const totalPaid = Number(b.totalPaid ?? b.total_paid) || 0;
       const remainingBalance = Number(b.remainingBalance ?? b.remaining_balance) || 0;
       const status = b.status || "active";
-      await executePg(`
-        INSERT INTO customers (id, name, phone, address, list_id, list_name, notes, total_purchases, total_paid, remaining_balance, status)
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
-        ON CONFLICT (id) DO UPDATE SET
-          name = EXCLUDED.name,
-          phone = EXCLUDED.phone,
-          address = EXCLUDED.address,
-          list_id = EXCLUDED.list_id,
-          list_name = EXCLUDED.list_name,
-          notes = EXCLUDED.notes,
-          total_purchases = EXCLUDED.total_purchases,
-          total_paid = EXCLUDED.total_paid,
-          remaining_balance = EXCLUDED.remaining_balance,
-          status = EXCLUDED.status
-      `, [id, name, phone, address, listId, listName, notes, totalPurchases, totalPaid, remainingBalance, status]).catch(() => {
-      });
-      res.json({ success: true, customer: { id, name, phone, address, listId, listName, notes, totalPurchases, totalPaid, remainingBalance, status } });
+      const rawLat = b.latitude !== void 0 ? b.latitude : b.lat;
+      const rawLng = b.longitude !== void 0 ? b.longitude : b.lng;
+      const hasValidCoords = rawLat != null && rawLng != null && !isNaN(Number(rawLat)) && !isNaN(Number(rawLng)) && Number(rawLat) !== 0 && Number(rawLng) !== 0;
+      const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+      const latVal = hasValidCoords ? Number(rawLat) : null;
+      const lngVal = hasValidCoords ? Number(rawLng) : null;
+      const locAddrVal = hasValidCoords ? b.locationAddress ?? b.location_address ?? address ?? "" : null;
+      const locUpdVal = hasValidCoords ? b.locationUpdatedAt ?? b.location_updated_at ?? nowIso : null;
+      if (isPgConfigured()) {
+        await ensureLocationSchemaInPg();
+        await executePg(`
+          INSERT INTO customers (
+            id, name, phone, address, list_id, list_name, notes,
+            total_purchases, total_paid, remaining_balance, status,
+            latitude, longitude, location_address, location_updated_at
+          )
+          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+          ON CONFLICT (id) DO UPDATE SET
+            name = EXCLUDED.name,
+            phone = COALESCE(NULLIF(TRIM(EXCLUDED.phone), ''), customers.phone),
+            address = COALESCE(NULLIF(TRIM(EXCLUDED.address), ''), customers.address),
+            list_id = COALESCE(EXCLUDED.list_id, customers.list_id),
+            list_name = COALESCE(EXCLUDED.list_name, customers.list_name),
+            notes = COALESCE(NULLIF(TRIM(EXCLUDED.notes), ''), customers.notes),
+            total_purchases = EXCLUDED.total_purchases,
+            total_paid = EXCLUDED.total_paid,
+            remaining_balance = EXCLUDED.remaining_balance,
+            status = EXCLUDED.status,
+            latitude = CASE WHEN $16::boolean AND (customers.latitude IS NULL OR customers.latitude = 0) AND (customers.location_cleared_at IS NULL OR customers.location_cleared_at = '') THEN EXCLUDED.latitude ELSE customers.latitude END,
+            longitude = CASE WHEN $16::boolean AND (customers.longitude IS NULL OR customers.longitude = 0) AND (customers.location_cleared_at IS NULL OR customers.location_cleared_at = '') THEN EXCLUDED.longitude ELSE customers.longitude END,
+            location_address = CASE WHEN $16::boolean AND (customers.location_address IS NULL OR customers.location_address = '') AND (customers.location_cleared_at IS NULL OR customers.location_cleared_at = '') THEN EXCLUDED.location_address ELSE customers.location_address END,
+            location_updated_at = CASE WHEN $16::boolean AND (customers.location_updated_at IS NULL OR customers.location_updated_at = '') AND (customers.location_cleared_at IS NULL OR customers.location_cleared_at = '') THEN EXCLUDED.location_updated_at ELSE customers.location_updated_at END
+        `, [
+          id,
+          name,
+          phone,
+          address,
+          listId,
+          listName,
+          notes,
+          totalPurchases,
+          totalPaid,
+          remainingBalance,
+          status,
+          latVal,
+          lngVal,
+          locAddrVal,
+          locUpdVal,
+          hasValidCoords
+        ]).catch(() => {
+        });
+        await executePg(`DELETE FROM deleted_records WHERE record_id = $1`, [id]).catch(() => {
+        });
+      }
+      const customerPayload = {
+        id,
+        name,
+        phone,
+        address,
+        listId,
+        listName,
+        notes,
+        totalPurchases,
+        totalPaid,
+        remainingBalance,
+        status,
+        ...hasValidCoords ? {
+          latitude: latVal,
+          longitude: lngVal,
+          location_address: locAddrVal,
+          location_updated_at: locUpdVal
+        } : {}
+      };
+      fileDb.upsert("customers", customerPayload);
+      bumpSyncVersion();
+      res.json({ success: true, customer: customerPayload });
     } catch (err) {
       res.status(500).json({ error: err.message });
     }
@@ -8518,6 +8584,12 @@ async function startServer() {
         reps: {
           total: allReps.length,
           active: allReps.filter((r) => r.status === "active").length
+        },
+        customers: {
+          total: new Set(allContracts.map((c) => normalizeEntityName(c?.customerName)).filter(Boolean)).size,
+          registeredCount: (fileDb.get("customers") || []).length,
+          totalPaid: totalPaidAmount,
+          totalRemaining: totalRemainingBalance
         },
         locations: {
           total: allContracts.filter((c) => c && c.latitude != null && c.longitude != null && !isNaN(Number(c.latitude)) && Number(c.latitude) !== 0).length,

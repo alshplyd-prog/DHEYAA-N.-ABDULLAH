@@ -29,7 +29,7 @@ interface ContractFormModalProps {
 
 const CONTRACT_DRAFT_KEY = 'alkarrar_active_contract_form_draft';
 
-export const ContractFormModal: React.FC<ContractFormModalProps> = ({
+const ContractFormModalInner: React.FC<ContractFormModalProps> = ({
   isOpen,
   onClose,
   onSave,
@@ -99,6 +99,11 @@ export const ContractFormModal: React.FC<ContractFormModalProps> = ({
 
   const currentEditingKeyRef = React.useRef<string | null>(null);
   const isInitializedForCurrentKeyRef = React.useRef(false);
+  const customerNameInputRef = React.useRef<HTMLInputElement>(null);
+  const customerAddressInputRef = React.useRef<HTMLInputElement>(null);
+  const isNameComposingRef = React.useRef<boolean>(false);
+  const isAddressComposingRef = React.useRef<boolean>(false);
+  const draftSaveTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // Sync state with draft or props only on new modal opening / key change
   useEffect(() => {
@@ -121,9 +126,13 @@ export const ContractFormModal: React.FC<ContractFormModalProps> = ({
       if (rawDraft) {
         const d = JSON.parse(rawDraft);
         if (d && typeof d === 'object') {
-          setCustomerName(d.customerName ?? '');
+          const draftName = d.customerName ?? '';
+          const draftAddress = d.customerAddress ?? '';
+          setCustomerName(draftName);
           setCustomerPhone(d.customerPhone ?? '');
-          setCustomerAddress(d.customerAddress ?? '');
+          setCustomerAddress(draftAddress);
+          if (customerNameInputRef.current) customerNameInputRef.current.value = draftName;
+          if (customerAddressInputRef.current) customerAddressInputRef.current.value = draftAddress;
           setLatitude(d.latitude != null ? Number(d.latitude) : undefined);
           setLongitude(d.longitude != null ? Number(d.longitude) : undefined);
           setSelectedListId(d.selectedListId || defaultListId || customerLists[0]?.id || '');
@@ -141,9 +150,13 @@ export const ContractFormModal: React.FC<ContractFormModalProps> = ({
     } catch (e) {}
 
     if (editingContract) {
-      setCustomerName(editingContract.customerName || '');
+      const initName = editingContract.customerName || '';
+      const initAddress = editingContract.customerAddress || '';
+      setCustomerName(initName);
       setCustomerPhone(editingContract.customerPhone || '');
-      setCustomerAddress(editingContract.customerAddress || '');
+      setCustomerAddress(initAddress);
+      if (customerNameInputRef.current) customerNameInputRef.current.value = initName;
+      if (customerAddressInputRef.current) customerAddressInputRef.current.value = initAddress;
       setLatitude(editingContract.latitude != null ? Number(editingContract.latitude) : undefined);
       setLongitude(editingContract.longitude != null ? Number(editingContract.longitude) : undefined);
       setSelectedListId(editingContract.listId || defaultListId || customerLists[0]?.id || '');
@@ -161,6 +174,8 @@ export const ContractFormModal: React.FC<ContractFormModalProps> = ({
       setCustomerName('');
       setCustomerPhone('');
       setCustomerAddress('');
+      if (customerNameInputRef.current) customerNameInputRef.current.value = '';
+      if (customerAddressInputRef.current) customerAddressInputRef.current.value = '';
       setLatitude(undefined);
       setLongitude(undefined);
       setSelectedListId(defaultListId || customerLists[0]?.id || '');
@@ -175,27 +190,39 @@ export const ContractFormModal: React.FC<ContractFormModalProps> = ({
     setErrors({});
   }, [isOpen, currentKey]);
 
-  // Auto-save draft whenever user enters info
+  // Auto-save draft whenever user enters info (debounced so typing never stalls on JSON.stringify)
   useEffect(() => {
     if (!isOpen || !currentKey) return;
-    try {
-      const draftObj = {
-        customerName,
-        customerPhone,
-        customerAddress,
-        latitude,
-        longitude,
-        selectedListId,
-        selectedItemId,
-        itemQuantity,
-        itemName,
-        totalPrice,
-        dailyInstallment,
-        startDate,
-        repName,
-      };
-      sessionStorage.setItem(`${CONTRACT_DRAFT_KEY}_${currentKey}`, JSON.stringify(draftObj));
-    } catch (e) {}
+    if (draftSaveTimerRef.current) {
+      clearTimeout(draftSaveTimerRef.current);
+    }
+    draftSaveTimerRef.current = setTimeout(() => {
+      try {
+        const liveName = customerNameInputRef.current ? customerNameInputRef.current.value : customerName;
+        const liveAddress = customerAddressInputRef.current ? customerAddressInputRef.current.value : customerAddress;
+        const draftObj = {
+          customerName: liveName,
+          customerPhone,
+          customerAddress: liveAddress,
+          latitude,
+          longitude,
+          selectedListId,
+          selectedItemId,
+          itemQuantity,
+          itemName,
+          totalPrice,
+          dailyInstallment,
+          startDate,
+          repName,
+        };
+        sessionStorage.setItem(`${CONTRACT_DRAFT_KEY}_${currentKey}`, JSON.stringify(draftObj));
+      } catch (e) {}
+    }, 250);
+    return () => {
+      if (draftSaveTimerRef.current) {
+        clearTimeout(draftSaveTimerRef.current);
+      }
+    };
   }, [
     isOpen,
     currentKey,
@@ -215,6 +242,10 @@ export const ContractFormModal: React.FC<ContractFormModalProps> = ({
   ]);
 
   const clearDraft = () => {
+    if (draftSaveTimerRef.current) {
+      clearTimeout(draftSaveTimerRef.current);
+      draftSaveTimerRef.current = null;
+    }
     try {
       sessionStorage.removeItem(`${CONTRACT_DRAFT_KEY}_${currentKey}`);
     } catch (e) {}
@@ -281,7 +312,8 @@ export const ContractFormModal: React.FC<ContractFormModalProps> = ({
 
   const validate = () => {
     const errs: { [key: string]: string } = {};
-    const cleanName = customerName.trim();
+    const liveName = customerNameInputRef.current ? customerNameInputRef.current.value : customerName;
+    const cleanName = liveName.trim();
     if (!cleanName) {
       errs.customerName = isAr ? 'اسم الزبون مطلوب' : 'Customer name is required';
     } else if (cleanName.length < 3) {
@@ -365,7 +397,9 @@ export const ContractFormModal: React.FC<ContractFormModalProps> = ({
     e.preventDefault();
     if (!validate()) return;
 
-    const trimmedName = customerName.trim();
+    const liveName = customerNameInputRef.current ? customerNameInputRef.current.value : customerName;
+    const liveAddress = customerAddressInputRef.current ? customerAddressInputRef.current.value : customerAddress;
+    const trimmedName = liveName.trim();
     if (!trimmedName) {
       setErrors((prev) => ({
         ...prev,
@@ -385,7 +419,7 @@ export const ContractFormModal: React.FC<ContractFormModalProps> = ({
     const resolvedLongitude = longitude === null ? null : (longitude !== undefined ? longitude : editingContract?.longitude);
     const resolvedLocationAddress = (resolvedLatitude == null || resolvedLongitude == null)
       ? null
-      : (customerAddress.trim() || editingContract?.customerAddress || '');
+      : (liveAddress.trim() || editingContract?.customerAddress || '');
 
     if (isNonAdminEdit && editingContract) {
       // Supervisor / Rep can ONLY edit the daily installment rate!
@@ -443,7 +477,7 @@ export const ContractFormModal: React.FC<ContractFormModalProps> = ({
       {
         customerName: trimmedName,
         customerPhone: customerPhone.trim(),
-        customerAddress: customerAddress.trim() || '',
+        customerAddress: liveAddress.trim() || '',
         latitude: hasNewLocation ? Number(resolvedLatitude) : (wasLocationCleared ? null : undefined),
         longitude: hasNewLocation ? Number(resolvedLongitude) : (wasLocationCleared ? null : undefined),
         locationAddress: hasNewLocation ? (resolvedLocationAddress || '') : (wasLocationCleared ? null : ''),
@@ -472,7 +506,10 @@ export const ContractFormModal: React.FC<ContractFormModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-2 sm:p-4 bg-slate-900/65 backdrop-blur-sm animate-in fade-in duration-200 dir-rtl">
+    <div
+      data-typing-protected="true"
+      className="fixed inset-0 z-50 flex items-center justify-center p-2 sm:p-4 bg-slate-900/65 backdrop-blur-sm animate-in fade-in duration-200 dir-rtl"
+    >
       <div
         className="bg-white dark:bg-slate-800 rounded-3xl w-full max-w-3xl lg:max-w-4xl shadow-2xl border border-slate-200 dark:border-slate-700 overflow-hidden flex flex-col max-h-[96vh]"
         onClick={(e) => e.stopPropagation()}
@@ -518,18 +555,34 @@ export const ContractFormModal: React.FC<ContractFormModalProps> = ({
                 <div className="relative">
                   <User className="w-3.5 h-3.5 text-slate-400 absolute right-2.5 top-1/2 -translate-y-1/2 z-10" />
                   <input
+                    ref={customerNameInputRef}
                     type="text"
-                    value={customerName}
+                    defaultValue={customerName}
                     disabled={isNonAdminEdit}
                     autoComplete="off"
                     autoCorrect="off"
+                    autoCapitalize="off"
                     spellCheck={false}
+                    onCompositionStart={() => {
+                      isNameComposingRef.current = true;
+                    }}
+                    onCompositionEnd={(e) => {
+                      isNameComposingRef.current = false;
+                      setCustomerName(e.currentTarget.value);
+                    }}
                     onChange={(e) => {
-                      setCustomerName(e.target.value);
-                      setShowNameSuggestions(true);
+                      const val = e.currentTarget.value;
+                      setCustomerName(val);
+                      if (!isNameComposingRef.current && !(e.nativeEvent as InputEvent)?.isComposing) {
+                        setShowNameSuggestions(true);
+                      }
                     }}
                     onFocus={() => setShowNameSuggestions(true)}
                     onBlur={() => {
+                      isNameComposingRef.current = false;
+                      if (customerNameInputRef.current) {
+                        setCustomerName(customerNameInputRef.current.value);
+                      }
                       setTimeout(() => setShowNameSuggestions(false), 220);
                     }}
                     placeholder={isAr ? 'أدخل الاسم الثلاثي الكامل للزبون...' : 'e.g. Ahmed Jasim Mohammed'}
@@ -552,8 +605,12 @@ export const ContractFormModal: React.FC<ContractFormModalProps> = ({
                           type="button"
                           onMouseDown={() => {
                             setCustomerName(cust.name);
+                            if (customerNameInputRef.current) customerNameInputRef.current.value = cust.name;
                             if (cust.phone && !customerPhone) setCustomerPhone(cust.phone);
-                            if (cust.address && !customerAddress) setCustomerAddress(cust.address);
+                            if (cust.address && !customerAddress) {
+                              setCustomerAddress(cust.address);
+                              if (customerAddressInputRef.current) customerAddressInputRef.current.value = cust.address;
+                            }
                             if (cust.listId && !selectedListId) setSelectedListId(cust.listId);
                             setShowNameSuggestions(false);
                           }}
@@ -638,12 +695,27 @@ export const ContractFormModal: React.FC<ContractFormModalProps> = ({
                 </span>
               </label>
               <input
+                ref={customerAddressInputRef}
                 type="text"
-                value={customerAddress}
+                defaultValue={customerAddress}
                 autoComplete="off"
                 autoCorrect="off"
+                autoCapitalize="off"
                 spellCheck={false}
-                onChange={(e) => setCustomerAddress(e.target.value)}
+                onCompositionStart={() => {
+                  isAddressComposingRef.current = true;
+                }}
+                onCompositionEnd={(e) => {
+                  isAddressComposingRef.current = false;
+                  setCustomerAddress(e.currentTarget.value);
+                }}
+                onChange={(e) => setCustomerAddress(e.currentTarget.value)}
+                onBlur={() => {
+                  isAddressComposingRef.current = false;
+                  if (customerAddressInputRef.current) {
+                    setCustomerAddress(customerAddressInputRef.current.value);
+                  }
+                }}
                 placeholder={isAr ? 'مثال: بغداد - الكرادة - قرب جامع الخضيري' : 'e.g. Baghdad, Karrada'}
                 className="w-full px-2.5 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-slate-100 text-xs font-semibold focus:outline-none focus:ring-2 focus:ring-rose-500/20 bg-white dark:bg-slate-900"
               />
@@ -972,3 +1044,5 @@ export const ContractFormModal: React.FC<ContractFormModalProps> = ({
     </div>
   );
 };
+
+export const ContractFormModal = React.memo(ContractFormModalInner);

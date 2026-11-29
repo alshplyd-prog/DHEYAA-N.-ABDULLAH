@@ -171,6 +171,44 @@ export const ServerQueriesModal: React.FC<ServerQueriesModalProps> = ({
           }
 
           if (json && json.success) {
+            if (json.contracts && json.customers) {
+              const custPaid = Number(json.customers.totalPaid) || 0;
+              const custRem = Number(json.customers.totalRemaining) || 0;
+              const contPaid = Number(json.contracts.totalPaidAmount) || 0;
+              const contRem = Number(json.contracts.totalRemainingBalance) || 0;
+              const isStaleCustomersSummary =
+                json.customers.registeredCount === undefined ||
+                Math.abs(custPaid - contPaid) > 0.01 ||
+                Math.abs(custRem - contRem) > 0.01;
+
+              if (isStaleCustomersSummary) {
+                let uniqueServerCusts = Number(json.contracts.total || 0);
+                try {
+                  const contRes = await fetchWithFallback('/api/contracts', {
+                    headers: { 'Cache-Control': 'no-cache' }
+                  }, 10000);
+                  if (contRes.ok) {
+                    const contJson = await contRes.json().catch(() => null);
+                    if (Array.isArray(contJson) && contJson.length > 0) {
+                      const uniq = new Set(
+                        contJson
+                          .map((c: any) => normalizeEntityName(c?.customerName))
+                          .filter(Boolean)
+                      ).size;
+                      if (uniq > 0) uniqueServerCusts = uniq;
+                    }
+                  }
+                } catch {}
+
+                json.customers = {
+                  ...json.customers,
+                  registeredCount: json.customers.registeredCount ?? json.customers.total,
+                  total: uniqueServerCusts,
+                  totalPaid: contPaid,
+                  totalRemaining: contRem,
+                };
+              }
+            }
             setData(json);
             return;
           } else {

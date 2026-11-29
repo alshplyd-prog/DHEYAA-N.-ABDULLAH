@@ -1,7 +1,8 @@
 import React, { useState } from 'react';
-import { ShoppingBag, Trash2, ArrowRightLeft, X, ChevronUp, ChevronDown, ShieldAlert, Zap, CalendarClock } from 'lucide-react';
+import { ShoppingBag, Trash2, ArrowRightLeft, X, ChevronUp, ChevronDown, ShieldAlert, Zap, CalendarClock, MapPin } from 'lucide-react';
 import { InstallmentContract, Language, CustomerList, SalesRepresentative } from '../types';
 import { ActionMenu, ActionMenuItem } from './ActionMenu';
+import { formatDistanceLabel } from '../lib/geolocationHelper';
 
 interface ContractCardProps {
   contract: InstallmentContract;
@@ -24,6 +25,7 @@ interface ContractCardProps {
   onToggleExpand?: () => void;
   showExpandToggle?: boolean;
   onSettleExcess?: (contractId: string, customerName?: string) => void;
+  distanceMeters?: number | null;
 }
 
 export const ContractCard: React.FC<ContractCardProps> = ({
@@ -45,6 +47,7 @@ export const ContractCard: React.FC<ContractCardProps> = ({
   onToggleExpand,
   showExpandToggle,
   onSettleExcess,
+  distanceMeters,
 }) => {
   const isAr = lang === 'ar';
   const [showMoveModal, setShowMoveModal] = useState(false);
@@ -103,10 +106,16 @@ export const ContractCard: React.FC<ContractCardProps> = ({
     >
       {/* Top Header Row with Action Menu if edit or delete provided */}
       <div className="flex items-center justify-between pb-1.5 border-b border-slate-100 dark:border-slate-700/60">
-        <div className="flex items-center gap-1.5 min-w-0">
+        <div className="flex items-center gap-1.5 min-w-0 flex-wrap">
           <span className="text-[11px] font-black px-2 py-0.5 rounded-lg bg-teal-50 dark:bg-teal-950/80 text-teal-700 dark:text-teal-300 border border-teal-200 dark:border-teal-800 truncate">
             {contract.listName || (isAr ? 'عقد عام' : 'General')}
           </span>
+          {distanceMeters != null && Number.isFinite(distanceMeters) && (
+            <span className="inline-flex items-center gap-0.5 text-[10px] font-extrabold px-1.5 py-0.5 rounded-lg bg-emerald-50 dark:bg-emerald-950/70 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 shrink-0">
+              <MapPin className="w-2.5 h-2.5" />
+              <span>{formatDistanceLabel(distanceMeters, isAr)}</span>
+            </span>
+          )}
           {contract.status === 'completed' && (
             <span className="text-[10px] font-extrabold px-2 py-0.5 rounded-lg bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300">
               {isAr ? 'مكتمل' : 'Completed'}

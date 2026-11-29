@@ -274,19 +274,40 @@ async function syncQueueToIndexedDb(queue: PendingAction[]): Promise<void> {
 }
 
 let lastUserInteractionTime = 0;
+let isImeComposing = false;
 if (typeof window !== 'undefined') {
   const markInteraction = () => {
     lastUserInteractionTime = Date.now();
   };
+  const markComposingStart = () => {
+    isImeComposing = true;
+    lastUserInteractionTime = Date.now();
+  };
+  const markComposingEnd = () => {
+    isImeComposing = false;
+    lastUserInteractionTime = Date.now();
+  };
   window.addEventListener('input', markInteraction, { passive: true, capture: true });
   window.addEventListener('keydown', markInteraction, { passive: true, capture: true });
-  window.addEventListener('compositionstart', markInteraction, { passive: true, capture: true });
-  window.addEventListener('compositionupdate', markInteraction, { passive: true, capture: true });
+  window.addEventListener('compositionstart', markComposingStart, { passive: true, capture: true });
+  window.addEventListener('compositionupdate', markComposingStart, { passive: true, capture: true });
+  window.addEventListener('compositionend', markComposingEnd, { passive: true, capture: true });
+  window.addEventListener('blur', () => {
+    isImeComposing = false;
+  }, { passive: true, capture: true });
+}
+
+export function isImeComposingActive(): boolean {
+  return isImeComposing;
 }
 
 export function isUserActivelyTypingOrInputFocused(): boolean {
   if (typeof document === 'undefined') return false;
-  if (Date.now() - lastUserInteractionTime < 4000) return true;
+  if (isImeComposing) return true;
+  if (Date.now() - lastUserInteractionTime < 5000) return true;
+  if (document.querySelector('[data-typing-protected="true"]')) {
+    return true;
+  }
   const activeEl = document.activeElement;
   if (activeEl) {
     const tagName = (activeEl.tagName || '').toUpperCase();
@@ -1662,20 +1683,27 @@ export function scheduleIdleVerification(delayMs = 1200) {
 export function triggerImmediateSync(callback?: () => Promise<void>) {
   if (onlineDebounceTimer) clearTimeout(onlineDebounceTimer);
   onlineDebounceTimer = setTimeout(async () => {
+    // Never run background syncs or re-renders while the user is typing, composing Arabic text, or filling a protected form
+    if (isUserActivelyTypingOrInputFocused()) {
+      triggerImmediateSync(callback);
+      return;
+    }
     try {
       const res = await flushPendingQueue();
-      reconcileAllLocalWithDatabase().catch(() => {});
-      if (callback) {
-        await callback().catch(() => {});
-      }
-      if (globalSyncCallback) {
-        await globalSyncCallback().catch(() => {});
+      if (!isUserActivelyTypingOrInputFocused()) {
+        reconcileAllLocalWithDatabase().catch(() => {});
+        if (callback) {
+          await callback().catch(() => {});
+        }
+        if (globalSyncCallback) {
+          await globalSyncCallback().catch(() => {});
+        }
       }
       return res;
     } catch (e) {
       console.warn('Trigger immediate sync error:', e);
     }
-  }, 150);
+  }, isUserActivelyTypingOrInputFocused() ? 2500 : 180);
 }
 
 // Automatic network reconnection and lifecycle handlers
@@ -1706,9 +1734,7 @@ if (typeof window !== 'undefined') {
       triggerImmediateSync();
     }
   });
-  window.addEventListener('focus', () => {
-    triggerImmediateSync();
-  });
+  // Do NOT listen to window 'focus' to avoid interrupting Android WebView keyboard input / IME composition
   window.addEventListener('online', () => {
     triggerImmediateSync();
   });
@@ -1736,7 +1762,9 @@ if (typeof window !== 'undefined') {
         if (event.data.type === 'TRIGGER_BACKGROUND_SYNC') {
           triggerImmediateSync();
         } else if (event.data.type === 'BACKGROUND_DATA_UPDATED') {
-          loadSnapshotFromIndexedDbIfAvailable().catch(() => {});
+          if (!isUserActivelyTypingOrInputFocused()) {
+            loadSnapshotFromIndexedDbIfAvailable().catch(() => {});
+          }
         }
       }
     });
@@ -1787,11 +1815,17 @@ export function registerBackgroundSyncWorker(onTriggerSync?: () => void) {
       if (event.data) {
         if (event.data.type === 'TRIGGER_BACKGROUND_SYNC') {
           triggerImmediateSync(async () => {
-            if (onTriggerSync) onTriggerSync();
+            if (onTriggerSync && !isUserActivelyTypingOrInputFocused()) onTriggerSync();
           });
         } else if (event.data.type === 'BACKGROUND_DATA_UPDATED') {
+          if (isUserActivelyTypingOrInputFocused()) {
+            triggerImmediateSync(async () => {
+              if (onTriggerSync) onTriggerSync();
+            });
+            return;
+          }
           loadSnapshotFromIndexedDbIfAvailable().then(() => {
-            if (onTriggerSync) onTriggerSync();
+            if (onTriggerSync && !isUserActivelyTypingOrInputFocused()) onTriggerSync();
           }).catch(() => {});
         }
       }

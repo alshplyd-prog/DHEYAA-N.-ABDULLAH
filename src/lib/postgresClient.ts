@@ -1,5 +1,5 @@
 // PostgreSQL client wrapper (With bulletproof offline cache & persistence for APK)
-import { addToPendingQueue, removeFromPendingQueue, flushPendingQueue, getPendingQueueSync, onSyncSuccess, clearPendingQueue, clearPendingActionsByFilter, scheduleIdleVerification } from './offlineQueue';
+import { addToPendingQueue, removeFromPendingQueue, flushPendingQueue, getPendingQueueSync, onSyncSuccess, clearPendingQueue, clearPendingActionsByFilter, scheduleIdleVerification, isUserActivelyTypingOrInputFocused, isImeComposingActive } from './offlineQueue';
 import { getFullApiUrl, fetchWithFallback } from './apiConfig';
 import {
   DEFAULT_REPS,
@@ -54,10 +54,119 @@ function normName(s: string) {
   return normalizeEntityName(s);
 }
 
+// Pure-TS UTF-8 MD5 matching server's crypto.createHash('md5') for canonical cust-<md5> IDs
+function md5Hex(input: string): string {
+  const bytes =
+    typeof TextEncoder !== 'undefined'
+      ? new TextEncoder().encode(input)
+      : (() => {
+          const encoded = unescape(encodeURIComponent(input));
+          const arr = new Uint8Array(encoded.length);
+          for (let i = 0; i < encoded.length; i++) arr[i] = encoded.charCodeAt(i);
+          return arr;
+        })();
+
+  const K = [
+    0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613, 0xfd469501,
+    0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193, 0xa679438e, 0x49b40821,
+    0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d, 0x02441453, 0xd8a1e681, 0xe7d3fbc8,
+    0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed, 0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a,
+    0xfffa3942, 0x8771f681, 0x6d9d6122, 0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70,
+    0x289b7ec6, 0xeaa127fa, 0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665,
+    0xf4292244, 0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
+    0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb, 0xeb86d391,
+  ];
+  const S = [
+    7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
+    5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
+    4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
+    6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+  ];
+
+  const origLen = bytes.length;
+  const withOne = origLen + 1;
+  const paddedLen = Math.ceil((withOne + 8) / 64) * 64;
+  const buf = new Uint8Array(paddedLen);
+  buf.set(bytes);
+  buf[origLen] = 0x80;
+  const bitLen = origLen * 8;
+  const dv = new DataView(buf.buffer);
+  dv.setUint32(paddedLen - 8, bitLen >>> 0, true);
+  dv.setUint32(paddedLen - 4, Math.floor(bitLen / 0x100000000) >>> 0, true);
+
+  let a0 = 0x67452301;
+  let b0 = 0xefcdab89;
+  let c0 = 0x98badcfe;
+  let d0 = 0x10325476;
+
+  for (let offset = 0; offset < paddedLen; offset += 64) {
+    const M = new Uint32Array(16);
+    for (let j = 0; j < 16; j++) M[j] = dv.getUint32(offset + j * 4, true);
+
+    let A = a0;
+    let B = b0;
+    let C = c0;
+    let D = d0;
+
+    for (let i = 0; i < 64; i++) {
+      let F: number;
+      let g: number;
+      if (i < 16) {
+        F = (B & C) | (~B & D);
+        g = i;
+      } else if (i < 32) {
+        F = (D & B) | (~D & C);
+        g = (5 * i + 1) % 16;
+      } else if (i < 48) {
+        F = B ^ C ^ D;
+        g = (3 * i + 5) % 16;
+      } else {
+        F = C ^ (B | ~D);
+        g = (7 * i) % 16;
+      }
+      const temp = D;
+      D = C;
+      C = B;
+      const sum = (A + F + K[i] + M[g]) >>> 0;
+      const rot = (sum << S[i]) | (sum >>> (32 - S[i]));
+      B = (B + rot) >>> 0;
+      A = temp;
+    }
+
+    a0 = (a0 + A) >>> 0;
+    b0 = (b0 + B) >>> 0;
+    c0 = (c0 + C) >>> 0;
+    d0 = (d0 + D) >>> 0;
+  }
+
+  const toHexLE = (n: number) => {
+    let s = '';
+    for (let i = 0; i < 4; i++) {
+      s += ((n >>> (i * 8)) & 0xff).toString(16).padStart(2, '0');
+    }
+    return s;
+  };
+  return toHexLE(a0) + toHexLE(b0) + toHexLE(c0) + toHexLE(d0);
+}
+
+export function makeDeterministicCustomerIdClient(name: string): string {
+  const normalized = (name || '').trim().replace(/\s+/g, ' ').toLowerCase();
+  return `cust-${md5Hex(normalized)}`;
+}
+
+let deferredCacheEmitTimer: any = null;
+
 export function emitCacheToSubscribersImmediate() {
   if (notifyTimeout) {
     clearTimeout(notifyTimeout);
     notifyTimeout = null;
+  }
+  if (isImeComposingActive()) {
+    if (deferredCacheEmitTimer) clearTimeout(deferredCacheEmitTimer);
+    deferredCacheEmitTimer = setTimeout(() => {
+      emitCacheToSubscribersImmediate();
+    }, 350);
+    return;
   }
   cacheOnlyListeners.forEach((fn) => {
     try {
@@ -71,6 +180,10 @@ export function emitCacheToSubscribersImmediate() {
 export function notifySubscribersRefresh() {
   if (notifyTimeout) clearTimeout(notifyTimeout);
   notifyTimeout = setTimeout(() => {
+    if (isUserActivelyTypingOrInputFocused()) {
+      notifySubscribersRefresh();
+      return;
+    }
     refreshListeners.forEach((fn) => {
       try {
         fn();
@@ -78,7 +191,7 @@ export function notifySubscribersRefresh() {
         // ignore
       }
     });
-  }, 120);
+  }, isUserActivelyTypingOrInputFocused() ? 1800 : 120);
 }
 
 // Auto-trigger subscriber refresh whenever offline queue successfully flushes to server
@@ -1928,12 +2041,12 @@ export async function reconcileAllLocalWithDatabase(options?: {
   forcePushAll?: boolean;
 }): Promise<{ success: boolean; totalInserted: number; message: string }> {
   try {
-    // Skip non-forced reconciliation if user is currently typing in an input/textarea/select
-    if (!options?.force && typeof document !== 'undefined' && document.activeElement) {
-      const tag = (document.activeElement.tagName || '').toUpperCase();
-      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || document.activeElement.hasAttribute('contenteditable')) {
-        return { success: true, totalInserted: 0, message: 'مؤجل أثناء الكتابة' };
-      }
+    // Skip non-forced reconciliation if user is currently typing/composing or has an input/form focused
+    if (!options?.force && isUserActivelyTypingOrInputFocused()) {
+      return { success: true, totalInserted: 0, message: 'مؤجل أثناء الكتابة' };
+    }
+    if (isImeComposingActive()) {
+      await new Promise((resolve) => setTimeout(resolve, 300));
     }
 
     // 0. Audit local cache and ensure any offline payments/contracts are queued
@@ -2105,6 +2218,10 @@ export async function reconcileAllLocalWithDatabase(options?: {
         }
 
         recalculateLocalFundBalances(true);
+
+        if (Array.isArray(data.contracts) && Array.isArray(data.customers)) {
+          void autoHealMismatchedCustomersOnServer(getLocalCache<any>('contracts'), getLocalCache<any>('customers'));
+        }
 
         if (incomingSyncVersion !== null) {
           cachedServerSyncVersion = incomingSyncVersion;
@@ -2413,9 +2530,14 @@ export function triggerImmediateDataSync() {
 
 function scheduleUnifiedDataSync(delayMs = 50) {
   if (unifiedDebounceTimer) clearTimeout(unifiedDebounceTimer);
+  const effectiveDelay = isUserActivelyTypingOrInputFocused() ? Math.max(delayMs, 2000) : delayMs;
   unifiedDebounceTimer = setTimeout(() => {
+    if (isUserActivelyTypingOrInputFocused()) {
+      scheduleUnifiedDataSync(2000);
+      return;
+    }
     reconcileAllLocalWithDatabase().catch(() => {});
-  }, delayMs);
+  }, effectiveDelay);
 }
 
 export const FIVE_DAYS_MS = 5 * 24 * 60 * 60 * 1000; // 5 days in ms
@@ -2649,7 +2771,9 @@ function createSubscriber<T extends { id?: string }>(tableName: string, apiEndpo
                   const mapped = filtered.map((row) => mapRow(tableName, row));
                   const merged = mergeRemoteWithPendingLocal<T>(tableName, mapped as T[]);
                   setLocalCache(tableName, merged);
-                  emitIfChanged(merged);
+                  if (!isUserActivelyTypingOrInputFocused()) {
+                    emitIfChanged(merged);
+                  }
                   return;
                 }
 
@@ -2659,7 +2783,9 @@ function createSubscriber<T extends { id?: string }>(tableName: string, apiEndpo
                   merged = enrichContractsWithCustomerLocations(merged) as T[];
                 }
                 setLocalCache(tableName, merged);
-                emitIfChanged(merged);
+                if (!isUserActivelyTypingOrInputFocused()) {
+                  emitIfChanged(merged);
+                }
                 return;
               }
             }
@@ -2672,7 +2798,7 @@ function createSubscriber<T extends { id?: string }>(tableName: string, apiEndpo
       // Fallback: Retain local cache only if it changed
       try {
         const cached = getLocalCache<T>(tableName);
-        if (!isCancelled && cached.length > 0) {
+        if (!isCancelled && cached.length > 0 && !isUserActivelyTypingOrInputFocused()) {
           emitIfChanged(cached);
         }
       } catch (e) {}
@@ -2692,8 +2818,8 @@ function createSubscriber<T extends { id?: string }>(tableName: string, apiEndpo
     const handleOnlineEvent = () => {
       if (onlineTimeout) clearTimeout(onlineTimeout);
       onlineTimeout = setTimeout(() => {
-        scheduleUnifiedDataSync(0);
-      }, 200);
+        scheduleUnifiedDataSync(isUserActivelyTypingOrInputFocused() ? 2000 : 0);
+      }, 250);
     };
 
     if (typeof window !== 'undefined') {
@@ -2726,13 +2852,252 @@ export const subscribeToEmployeeTransactions = createSubscriber<any>('employee_t
 export const subscribeToPaymentConflicts = createSubscriber<any>('payment_conflicts', 'payment-conflicts');
 export const subscribeToAppointments = createSubscriber<AppointmentRecord>('appointments', 'appointments');
 
+// --- Customer Summary Sync Helpers ---
+let isCustomerAutoHealRunning = false;
+let lastCustomerAutoHealAt = 0;
+
+function buildCustomerAggregatePayload(
+  cleanName: string,
+  matchingContracts: any[],
+  existingCust?: any
+) {
+  let totalPurchases = 0;
+  let totalPaid = 0;
+  let remainingBalance = 0;
+  let phone = '';
+  let address = '';
+  let listId: string | null = null;
+  let listName: string | null = null;
+  let hasActive = false;
+  let validLat: number | null = null;
+  let validLng: number | null = null;
+  let locAddr: string | null = null;
+  let locUpdAt: string | null = null;
+  let locClearedAt: string | null = null;
+
+  for (const c of matchingContracts) {
+    const tp = Number(c?.totalPrice ?? c?.total_price) || 0;
+    const paid = Number(c?.totalPaid ?? c?.total_paid) || 0;
+    const rem = Number(c?.remainingBalance ?? c?.remaining_balance) || 0;
+    totalPurchases += tp;
+    totalPaid += paid;
+    remainingBalance += rem;
+    if ((c?.status || 'active') === 'active' || rem > 0) hasActive = true;
+    if (!phone && (c?.customerPhone || c?.customer_phone)) phone = String(c.customerPhone || c.customer_phone).trim();
+    if (!address && (c?.customerAddress || c?.customer_address)) address = String(c.customerAddress || c.customer_address).trim();
+    if (!listId && (c?.listId || c?.list_id)) listId = String(c.listId || c.list_id);
+    if (!listName && (c?.listName || c?.list_name)) listName = String(c.listName || c.list_name);
+
+    const cLat = Number(c?.latitude);
+    const cLng = Number(c?.longitude);
+    if (validLat == null && !isNaN(cLat) && !isNaN(cLng) && cLat !== 0 && cLng !== 0 && !(c?.locationClearedAt || c?.location_cleared_at)) {
+      validLat = cLat;
+      validLng = cLng;
+      locAddr = c?.locationAddress || c?.location_address || address || '';
+      locUpdAt = c?.locationUpdatedAt || c?.location_updated_at || new Date().toISOString();
+    }
+    if (!locClearedAt && (c?.locationClearedAt || c?.location_cleared_at)) {
+      locClearedAt = String(c.locationClearedAt || c.location_cleared_at);
+    }
+  }
+
+  const custId =
+    existingCust?.id ||
+    matchingContracts.find((c: any) => c?.customerId && String(c.customerId).startsWith('cust-'))?.customerId ||
+    makeDeterministicCustomerIdClient(cleanName);
+
+  const existingLat = Number(existingCust?.latitude);
+  const existingLng = Number(existingCust?.longitude);
+  const existingHasCoords = !isNaN(existingLat) && !isNaN(existingLng) && existingLat !== 0 && existingLng !== 0;
+
+  const payload = {
+    ...(existingCust || {}),
+    id: custId,
+    name: cleanName,
+    phone: phone || existingCust?.phone || '',
+    address: address || existingCust?.address || '',
+    listId: listId ?? existingCust?.listId ?? existingCust?.list_id ?? null,
+    listName: listName ?? existingCust?.listName ?? existingCust?.list_name ?? null,
+    notes: existingCust?.notes || '',
+    totalPurchases,
+    totalPaid,
+    remainingBalance,
+    status: hasActive ? 'active' : 'completed',
+    ...(validLat != null && validLng != null && !existingHasCoords && !existingCust?.location_cleared_at && !locClearedAt
+      ? {
+          latitude: validLat,
+          longitude: validLng,
+          locationAddress: locAddr || '',
+          location_address: locAddr || '',
+          locationUpdatedAt: locUpdAt || new Date().toISOString(),
+          location_updated_at: locUpdAt || new Date().toISOString(),
+        }
+      : {}),
+  };
+
+  return {
+    payload,
+    needsLocationPut: Boolean(validLat != null && validLng != null && !existingHasCoords && !existingCust?.location_cleared_at && !locClearedAt),
+    coords: validLat != null && validLng != null ? { latitude: validLat, longitude: validLng, location_address: locAddr || '', location_updated_at: locUpdAt || new Date().toISOString() } : null,
+  };
+}
+
+export async function syncCustomerSummaryToPostgres(
+  customerName: string,
+  contractsSnapshot?: any[],
+  options?: { deleteIfNoContracts?: boolean }
+): Promise<void> {
+  const cleanName = String(customerName || '').trim();
+  const nk = normName(cleanName);
+  if (!nk) return;
+
+  try {
+    const allContracts = Array.isArray(contractsSnapshot) ? contractsSnapshot : getLocalCache<any>('contracts');
+    const localCusts = getLocalCache<any>('customers');
+    const existingCust = localCusts.find((cu: any) => cu?.name && normName(cu.name) === nk);
+    const matching = (allContracts || []).filter((c: any) => c && normName(c.customerName || c.customer_name) === nk);
+
+    if (matching.length === 0) {
+      if (options?.deleteIfNoContracts && existingCust?.id) {
+        removeLocalCacheItem('customers', existingCust.id);
+        markRecordAsDeleted(existingCust.id, 'customers');
+        await fetchWithFallback(`/api/customers/${existingCust.id}`, { method: 'DELETE' }, 10000).catch(() => null);
+      }
+      return;
+    }
+
+    const { payload, needsLocationPut, coords } = buildCustomerAggregatePayload(cleanName, matching, existingCust);
+    unmarkRecordAsDeleted(payload.id);
+    updateLocalCacheItem('customers', payload);
+
+    const postRes = await fetchWithFallback(
+      '/api/customers',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+        keepalive: true,
+      },
+      12000
+    ).catch(() => null);
+
+    if (postRes && postRes.ok && needsLocationPut && coords) {
+      await fetchWithFallback(
+        `/api/customers/${payload.id}`,
+        {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(coords),
+        },
+        8000
+      ).catch(() => null);
+    }
+  } catch (e) {
+    // Non-fatal background customer summary sync
+  }
+}
+
+async function autoHealMismatchedCustomersOnServer(contractsList: any[], customersList: any[]): Promise<void> {
+  if (isCustomerAutoHealRunning) return;
+  if (Date.now() - lastCustomerAutoHealAt < 30000) return;
+  if (!Array.isArray(contractsList) || contractsList.length === 0) return;
+
+  isCustomerAutoHealRunning = true;
+  lastCustomerAutoHealAt = Date.now();
+  try {
+    const contractsByCust = new Map<string, { cleanName: string; contracts: any[] }>();
+    for (const c of contractsList) {
+      const cName = String(c?.customerName || c?.customer_name || '').trim();
+      const nk = normName(cName);
+      if (!nk) continue;
+      if (!contractsByCust.has(nk)) {
+        contractsByCust.set(nk, { cleanName: cName, contracts: [] });
+      }
+      contractsByCust.get(nk)!.contracts.push(c);
+    }
+
+    const custByNorm = new Map<string, any>();
+    for (const cu of (customersList || [])) {
+      const nk = normName(cu?.name || cu?.customerName || '');
+      if (nk && !custByNorm.has(nk)) custByNorm.set(nk, cu);
+    }
+
+    const toSync: Array<{ payload: any; needsLocationPut: boolean; coords: any }> = [];
+    for (const [nk, grp] of contractsByCust.entries()) {
+      const existing = custByNorm.get(nk);
+      const agg = buildCustomerAggregatePayload(grp.cleanName, grp.contracts, existing);
+      if (!existing) {
+        toSync.push(agg);
+      } else {
+        const ePur = Number(existing.totalPurchases ?? existing.total_purchases) || 0;
+        const ePaid = Number(existing.totalPaid ?? existing.total_paid) || 0;
+        const eRem = Number(existing.remainingBalance ?? existing.remaining_balance) || 0;
+        if (
+          Math.abs(ePur - agg.payload.totalPurchases) > 1 ||
+          Math.abs(ePaid - agg.payload.totalPaid) > 1 ||
+          Math.abs(eRem - agg.payload.remainingBalance) > 1 ||
+          agg.needsLocationPut
+        ) {
+          toSync.push(agg);
+        }
+      }
+    }
+
+    if (toSync.length === 0) return;
+
+    const BATCH = 5;
+    for (let i = 0; i < toSync.length; i += BATCH) {
+      const slice = toSync.slice(i, i + BATCH);
+      await Promise.allSettled(
+        slice.map(async ({ payload, needsLocationPut, coords }) => {
+          updateLocalCacheItem('customers', payload);
+          const res = await fetchWithFallback(
+            '/api/customers',
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(payload),
+            },
+            12000
+          ).catch(() => null);
+          if (res && res.ok && needsLocationPut && coords) {
+            await fetchWithFallback(
+              `/api/customers/${payload.id}`,
+              {
+                method: 'PUT',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(coords),
+              },
+              8000
+            ).catch(() => null);
+          }
+        })
+      );
+    }
+  } catch (e) {
+    // ignore background heal errors
+  } finally {
+    isCustomerAutoHealRunning = false;
+  }
+}
+
 // --- Contracts ---
 export const addContractToDatabase = async (contract: any, quantityDeducted: number = 1) => {
   if (!contract) return;
   const id = contract.id || generateUniqueId('contract');
+  const cleanName = (contract.customerName || '').trim();
+  const existingLocalCust = cleanName
+    ? getLocalCache<any>('customers').find((cu: any) => cu.name && normName(cu.name) === normName(cleanName))
+    : null;
+  const resolvedCustId =
+    contract.customerId ||
+    existingLocalCust?.id ||
+    (cleanName ? makeDeterministicCustomerIdClient(cleanName) : undefined);
+
   const payload = {
     ...contract,
     id,
+    customerId: resolvedCustId,
     customerName: contract.customerName || '',
     customerPhone: contract.customerPhone || '',
     customerAddress: contract.customerAddress || '',
@@ -2756,38 +3121,9 @@ export const addContractToDatabase = async (contract: any, quantityDeducted: num
 
   unmarkRecordAsDeleted(id);
   updateLocalCacheItem('contracts', payload);
-  try {
-    const cleanName = (payload.customerName || '').trim();
-    if (cleanName) {
-      const localCusts = getLocalCache<any>('customers');
-      const existingCust = localCusts.find((cu: any) => cu.name && normName(cu.name) === normName(cleanName));
-      const custId = existingCust?.id || `cust_${id}`;
-      updateLocalCacheItem('customers', {
-        ...(existingCust || {}),
-        id: custId,
-        name: cleanName,
-        phone: payload.customerPhone || existingCust?.phone || '',
-        address: payload.customerAddress || existingCust?.address || '',
-        listId: payload.listId || existingCust?.listId || null,
-        listName: payload.listName || existingCust?.listName || null,
-        totalPurchases: (Number(existingCust?.totalPurchases || existingCust?.total_purchases || 0) || 0) + Number(payload.totalPrice || 0),
-        totalPaid: (Number(existingCust?.totalPaid || existingCust?.total_paid || 0) || 0) + Number(payload.totalPaid || 0),
-        remainingBalance: (Number(existingCust?.remainingBalance || existingCust?.remaining_balance || 0) || 0) + Number(payload.remainingBalance || 0),
-        status: payload.status || 'active',
-        ...(payload.latitude != null && payload.longitude != null && Number(payload.latitude) !== 0 && Number(payload.longitude) !== 0
-          ? {
-              latitude: Number(payload.latitude),
-              longitude: Number(payload.longitude),
-              location_address: payload.locationAddress || '',
-              location_updated_at: payload.locationUpdatedAt || new Date().toISOString(),
-              location_cleared_at: null,
-            }
-          : {}),
-      });
-    }
-  } catch (e) {}
   const qPromise = addToPendingQueue('CREATE_CONTRACT', payload);
   const savePromise = saveToPostgres('contracts', 'POST', payload, qPromise);
+  const custSyncPromise = cleanName ? syncCustomerSummaryToPostgres(cleanName) : Promise.resolve();
 
   let invPromiseAll: any = null;
   if (payload.itemId || payload.itemName) {
@@ -2806,7 +3142,7 @@ export const addContractToDatabase = async (contract: any, quantityDeducted: num
   // Await saving to database with a 2-second timeout race limit
   // Guarantees data is committed before modal closes on active connection
   await Promise.race([
-    Promise.all([savePromise, invPromiseAll]),
+    Promise.all([savePromise, custSyncPromise, invPromiseAll]),
     new Promise((resolve) => setTimeout(resolve, 2000)),
   ]);
 };
@@ -2895,8 +3231,18 @@ export const updateContractInDatabase = async (id: string | any, updates?: any, 
       }, 8000).catch(() => null)
     : Promise.resolve(null);
 
+  const affectedCustName = String(merged?.customerName || existing?.customerName || '').trim();
+  const prevCustName = String(existing?.customerName || '').trim();
+  const custSummaryPromise = affectedCustName
+    ? syncCustomerSummaryToPostgres(affectedCustName)
+    : Promise.resolve();
+  const prevCustSyncPromise =
+    prevCustName && normName(prevCustName) !== normName(affectedCustName)
+      ? syncCustomerSummaryToPostgres(prevCustName, undefined, { deleteIfNoContracts: true })
+      : Promise.resolve();
+
   await Promise.race([
-    Promise.all([saveToPostgres(`contracts/${docId}`, 'PUT', payload, qPromise), custPromise]),
+    Promise.all([saveToPostgres(`contracts/${docId}`, 'PUT', payload, qPromise), custPromise, custSummaryPromise, prevCustSyncPromise]),
     new Promise((resolve) => setTimeout(resolve, hasLocationChange ? 8000 : 2000)),
   ]);
 };
@@ -2906,9 +3252,11 @@ export const deleteContractFromDatabase = async (id: string | any, ..._rest: any
   const docId = typeof id === 'string' ? id : id?.id;
   if (!docId) return;
 
+  const existingContract = getLocalCache<any>('contracts').find((c: any) => c.id === docId);
+  const affectedCustName = String(existingContract?.customerName || existingContract?.customer_name || '').trim();
+
   markRecordAsDeleted(docId, 'contracts');
   markRecordAsDeleted(docId, 'sales');
-  markRecordAsDeleted(docId, 'customers');
   removeLocalCacheItem('contracts', docId);
 
   // Clean up local cached payments associated with this contract and tombstone them
@@ -2923,8 +3271,12 @@ export const deleteContractFromDatabase = async (id: string | any, ..._rest: any
   } catch (e) {}
 
   const qPromise = addToPendingQueue('DELETE_CONTRACT', { id: docId });
+  const custCleanupPromise = affectedCustName
+    ? syncCustomerSummaryToPostgres(affectedCustName, undefined, { deleteIfNoContracts: true })
+    : Promise.resolve();
+
   await Promise.race([
-    saveToPostgres(`contracts/${docId}`, 'DELETE', undefined, qPromise),
+    Promise.all([saveToPostgres(`contracts/${docId}`, 'DELETE', undefined, qPromise), custCleanupPromise]),
     new Promise((resolve) => setTimeout(resolve, 15000)),
   ]);
   flushPendingQueue().catch(() => {});
@@ -3081,8 +3433,11 @@ export const recordPaymentInDatabase = async (arg1: any, arg2?: any, arg3?: any,
     }
   }
 
+  const targetCustomerName = custName || '';
+  const custSummaryPromise = targetCustomerName ? syncCustomerSummaryToPostgres(targetCustomerName) : Promise.resolve();
+
   // Execute network sync in background without blocking rapid entry (instantaneous fraction of a millisecond local commit)
-  Promise.all([savePay, saveContract]).catch(() => {});
+  Promise.all([savePay, saveContract, custSummaryPromise]).catch(() => {});
 
   notifySubscribersRefresh();
   return { isConflict: false };
@@ -3219,8 +3574,11 @@ export const updatePaymentInDatabase = async (
     }
   }
 
+  const targetCustName = String(paymentObj?.customerName || '').trim();
+  const custSummaryPromise = targetCustName ? syncCustomerSummaryToPostgres(targetCustName) : Promise.resolve();
+
   await Promise.race([
-    Promise.all([savePayPromise, saveContractPromise]),
+    Promise.all([savePayPromise, saveContractPromise, custSummaryPromise]),
     new Promise((resolve) => setTimeout(resolve, 2000)),
   ]);
 
@@ -3318,8 +3676,11 @@ export const deletePaymentFromDatabase = async (id: string | any, _contracts?: a
     }
   }
 
+  const delCustName = String(paymentObj?.customerName || '').trim();
+  const custSummaryPromise = delCustName ? syncCustomerSummaryToPostgres(delCustName) : Promise.resolve();
+
   await Promise.race([
-    Promise.all([delPayPromise, saveContractPromise]),
+    Promise.all([delPayPromise, saveContractPromise, custSummaryPromise]),
     new Promise((resolve) => setTimeout(resolve, 15000)),
   ]);
   flushPendingQueue().catch(() => {});
@@ -3428,6 +3789,9 @@ export const deleteMultiplePaymentsFromDatabase = async (payments: any[], _contr
     updateLocalCacheItem('contracts', updatedContract);
     const cPromise = addToPendingQueue('UPDATE_CONTRACT', updatedContract);
     saveToPostgres(`contracts/${target.id}`, 'PUT', updatedContract, cPromise);
+    if (target.customerName) {
+      void syncCustomerSummaryToPostgres(target.customerName);
+    }
   }
 
   notifySubscribersRefresh();
@@ -4225,6 +4589,9 @@ export async function forceRefreshAllDataFromPostgres(): Promise<boolean> {
               setLocalCache('appointments', mergeRemoteWithPendingLocal('appointments', mapped));
             }
             recalculateLocalFundBalances(true);
+            if (Array.isArray(data.contracts) && Array.isArray(data.customers)) {
+              void autoHealMismatchedCustomersOnServer(getLocalCache<any>('contracts'), getLocalCache<any>('customers'));
+            }
             mirrorLocalSnapshotToIndexedDb(true);
             emitCacheToSubscribersImmediate();
             return true;
@@ -4290,6 +4657,7 @@ export async function forceRefreshAllDataFromPostgres(): Promise<boolean> {
     if (successCount > 0) {
       recalculateAllContractsFromPayments(undefined, undefined, true);
       recalculateLocalFundBalances(true);
+      void autoHealMismatchedCustomersOnServer(getLocalCache<any>('contracts'), getLocalCache<any>('customers'));
       mirrorLocalSnapshotToIndexedDb(true);
       emitCacheToSubscribersImmediate();
     } else {
