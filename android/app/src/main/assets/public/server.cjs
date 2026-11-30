@@ -754,6 +754,7 @@ async function initializeDatabaseSchema() {
         -- \u062C\u062F\u0648\u0644 \u0627\u0644\u0645\u0628\u064A\u0639\u0627\u062A (sales)
         CREATE TABLE IF NOT EXISTS sales (
           id TEXT PRIMARY KEY,
+          record_number INTEGER,
           sale_number TEXT,
           customer_id TEXT,
           customer_name TEXT NOT NULL,
@@ -797,11 +798,14 @@ async function initializeDatabaseSchema() {
         ALTER TABLE customers ADD COLUMN IF NOT EXISTS location_updated_at TEXT;
         ALTER TABLE customers ADD COLUMN IF NOT EXISTS location_cleared_at TEXT;
 
+        ALTER TABLE sales ADD COLUMN IF NOT EXISTS record_number INTEGER;
+        CREATE INDEX IF NOT EXISTS idx_sales_record_number ON sales (record_number);
+
         -- Create compatibility view contracts -> sales so that any legacy/external calls never fail
         DROP VIEW IF EXISTS contracts CASCADE;
         CREATE VIEW contracts AS 
         SELECT 
-          id, customer_id, customer_name, customer_phone, customer_address,
+          id, record_number, customer_id, customer_name, customer_phone, customer_address,
           latitude, longitude, location_address, location_updated_at, location_cleared_at,
           item_id, item_name, item_quantity, purchase_price,
           list_id, list_name, total_price, advance_payment,
@@ -1068,6 +1072,44 @@ async function initializeDatabaseSchema() {
         ALTER TABLE sales ADD COLUMN IF NOT EXISTS completed_at TEXT;
         ALTER TABLE sales ADD COLUMN IF NOT EXISTS updated_at TEXT;
         ALTER TABLE sales ADD COLUMN IF NOT EXISTS is_edited BOOLEAN DEFAULT FALSE;
+        ALTER TABLE sales ADD COLUMN IF NOT EXISTS record_number INTEGER;
+        CREATE INDEX IF NOT EXISTS idx_sales_record_number ON sales (record_number);
+
+        -- Ensure list-ordered sequential record_number for all sales records (List 1 -> 1..N1, List 2 -> N1+1.., etc.)
+        WITH ordered_lists AS (
+          SELECT
+            id,
+            LOWER(TRIM(REGEXP_REPLACE(REGEXP_REPLACE(REPLACE(COALESCE(name, ''), CHR(160), ' '), CHR(8203)||'|'||CHR(8204)||'|'||CHR(8205)||'|'||CHR(8206)||'|'||CHR(8207)||'|'||CHR(65279), '', 'g'), 's+', ' ', 'g'))) AS norm_name,
+            ROW_NUMBER() OVER (ORDER BY COALESCE(order_index, 0) ASC, created_at ASC NULLS LAST, id ASC) - 1 AS list_rank
+          FROM customer_lists
+          WHERE NOT EXISTS (SELECT 1 FROM deleted_records dr WHERE dr.record_id = customer_lists.id AND dr.table_name = 'customer_lists')
+            AND TRIM(COALESCE(name, '')) != ''
+            AND TRIM(name) != '\u0642\u0627\u0626\u0645\u0629 \u0628\u062F\u0648\u0646 \u0627\u0633\u0645'
+            AND id NOT LIKE 'pay_%' AND id NOT LIKE 'contract_%' AND id NOT LIKE 'emp_%' AND id NOT LIKE 'item_%' AND id NOT LIKE 'fundtx_%'
+        ),
+        ranked_sales AS (
+          SELECT
+            s.id,
+            ROW_NUMBER() OVER (
+              ORDER BY COALESCE(
+                (SELECT MIN(ol_id.list_rank) FROM ordered_lists ol_id WHERE ol_id.id = s.list_id),
+                (SELECT MIN(ol_name.list_rank) FROM ordered_lists ol_name WHERE ol_name.norm_name = LOWER(TRIM(REGEXP_REPLACE(REGEXP_REPLACE(REPLACE(COALESCE(s.list_name, ''), CHR(160), ' '), CHR(8203)||'|'||CHR(8204)||'|'||CHR(8205)||'|'||CHR(8206)||'|'||CHR(8207)||'|'||CHR(65279), '', 'g'), 's+', ' ', 'g')))),
+                999999
+              ) ASC,
+              NULLIF(TRIM(s.created_at), '') ASC NULLS LAST,
+              s.id ASC
+            ) AS new_rn
+          FROM sales s
+          WHERE s.customer_name IS NOT NULL
+            AND TRIM(s.customer_name) != ''
+            AND s.id NOT LIKE 'pay_%' AND s.id NOT LIKE 'ft_%' AND s.id NOT LIKE 'emptx_%' AND s.id NOT LIKE 'conflict_%'
+            AND NOT EXISTS (SELECT 1 FROM deleted_records dr WHERE dr.record_id = s.id AND dr.table_name IN ('sales', 'contracts'))
+        )
+        UPDATE sales s
+        SET record_number = rs.new_rn
+        FROM ranked_sales rs
+        WHERE s.id = rs.id
+          AND s.record_number IS DISTINCT FROM rs.new_rn;
 
         -- Ensure compatibility views are clean and match latest table columns
         DROP VIEW IF EXISTS invoices CASCADE;
@@ -1715,6 +1757,126 @@ async function cleanupDuplicateEntities() {
     console.warn("[Deduplication] Notice cleaning sales/contracts:", contractErr);
   }
   console.log("[Deduplication] Deduplication cleanup finished successfully.");
+}
+
+// src/lib/recordNumbers.ts
+function compareAscStrings(a, b) {
+  if (a === b) return 0;
+  return a < b ? -1 : 1;
+}
+function parseTimestampMs(val) {
+  if (val == null) return null;
+  if (val instanceof Date) {
+    const ms2 = val.getTime();
+    return Number.isFinite(ms2) ? ms2 : null;
+  }
+  const s = String(val).trim();
+  if (!s) return null;
+  const ms = Date.parse(s);
+  return Number.isFinite(ms) ? ms : null;
+}
+function compareCreatedAtNullsLast(aVal, bVal) {
+  const aStr = aVal == null ? "" : String(aVal).trim();
+  const bStr = bVal == null ? "" : String(bVal).trim();
+  if (!aStr && !bStr) return 0;
+  if (!aStr) return 1;
+  if (!bStr) return -1;
+  const aMs = parseTimestampMs(aVal);
+  const bMs = parseTimestampMs(bVal);
+  if (aMs !== null && bMs !== null && aMs !== bMs) {
+    return aMs - bMs;
+  }
+  return compareAscStrings(aStr, bStr);
+}
+function sortListsCanonical(lists) {
+  const valid = (Array.isArray(lists) ? lists : []).filter((l) => {
+    if (!l || !l.id) return false;
+    const idStr = String(l.id);
+    if (/^(pay_|contract_|emp_|item_|fundtx_)/.test(idStr)) return false;
+    const nm = String(l.name ?? "").trim();
+    if (!nm || nm === "\u0642\u0627\u0626\u0645\u0629 \u0628\u062F\u0648\u0646 \u0627\u0633\u0645") return false;
+    return true;
+  });
+  return [...valid].sort((a, b) => {
+    const oA = Number(a?.orderIndex ?? a?.order_index ?? 0);
+    const oB = Number(b?.orderIndex ?? b?.order_index ?? 0);
+    if (oA !== oB) return oA - oB;
+    const tCmp = compareCreatedAtNullsLast(a?.createdAt ?? a?.created_at, b?.createdAt ?? b?.created_at);
+    if (tCmp !== 0) return tCmp;
+    return compareAscStrings(String(a?.id ?? ""), String(b?.id ?? ""));
+  });
+}
+function isValidContractLike(c) {
+  if (!c || !c.id) return false;
+  const idStr = String(c.id);
+  if (/^(pay_|fund_|emp_|item_|ft_|emptx_|conflict_)/.test(idStr)) return false;
+  const custName = String(c.customerName ?? c.customer_name ?? "").trim();
+  return custName.length > 0;
+}
+function computeListOrderedRecordNumberMap(contracts, customerLists2) {
+  const sortedLists = sortListsCanonical(customerLists2);
+  const listRankById = /* @__PURE__ */ new Map();
+  const listRankByName = /* @__PURE__ */ new Map();
+  let nextRank = 0;
+  for (const list of sortedLists) {
+    const lid = String(list.id || "").trim();
+    const normListName = normalizeEntityName(list.name);
+    let rank;
+    if (normListName && listRankByName.has(normListName)) {
+      rank = listRankByName.get(normListName);
+    } else {
+      rank = nextRank++;
+      if (normListName) {
+        listRankByName.set(normListName, rank);
+      }
+    }
+    if (lid) {
+      listRankById.set(lid, rank);
+    }
+  }
+  const getListRank = (c) => {
+    const lid = String(c?.listId ?? c?.list_id ?? "").trim();
+    if (lid && listRankById.has(lid)) {
+      return listRankById.get(lid);
+    }
+    const normListName = normalizeEntityName(c?.listName ?? c?.list_name);
+    if (normListName && listRankByName.has(normListName)) {
+      return listRankByName.get(normListName);
+    }
+    return 999999;
+  };
+  const validContracts = (Array.isArray(contracts) ? contracts : []).filter(isValidContractLike);
+  const sortedForNumbering = [...validContracts].sort((a, b) => {
+    const rankDiff = getListRank(a) - getListRank(b);
+    if (rankDiff !== 0) return rankDiff;
+    const tCmp = compareCreatedAtNullsLast(a?.createdAt ?? a?.created_at, b?.createdAt ?? b?.created_at);
+    if (tCmp !== 0) return tCmp;
+    return compareAscStrings(String(a?.id ?? ""), String(b?.id ?? ""));
+  });
+  const result = /* @__PURE__ */ new Map();
+  sortedForNumbering.forEach((c, idx) => {
+    if (c.id) {
+      result.set(String(c.id), idx + 1);
+    }
+  });
+  return result;
+}
+function assignListOrderedRecordNumbers(contracts, customerLists2) {
+  if (!Array.isArray(contracts) || contracts.length === 0) return contracts || [];
+  const recMap = computeListOrderedRecordNumberMap(contracts, customerLists2);
+  return contracts.map((c) => {
+    if (!c || !c.id) return c;
+    const assigned = recMap.get(String(c.id));
+    if (assigned === void 0) return c;
+    if (c.recordNumber === assigned && (c.record_number === void 0 || c.record_number === assigned)) {
+      return c;
+    }
+    const updated = { ...c, recordNumber: assigned };
+    if ("record_number" in updated) {
+      updated.record_number = assigned;
+    }
+    return updated;
+  });
 }
 
 // src/data/initialContracts.ts
@@ -2372,6 +2534,7 @@ function mapContractRow(r) {
   const lastPaymentDate = r.actual_last_payment_date !== void 0 ? r.actual_last_payment_date : r.last_payment_date ?? r.lastPaymentDate ?? null;
   return {
     id: r.id,
+    recordNumber: r.record_number != null && Number(r.record_number) > 0 ? Number(r.record_number) : r.recordNumber != null && Number(r.recordNumber) > 0 ? Number(r.recordNumber) : void 0,
     customerName: r.customer_name ?? r.customerName ?? "",
     customerPhone: r.customer_phone ?? r.customerPhone ?? "",
     customerAddress: r.customer_address ?? r.customerAddress ?? "",
@@ -2558,7 +2721,10 @@ async function recalculateAllFundBalancesInPg() {
             SELECT cl.fund_id 
             FROM sales s 
             JOIN customer_lists cl ON (s.list_id = cl.id OR LOWER(TRIM(s.list_name)) = LOWER(TRIM(cl.name))) 
-            WHERE (s.id = p.contract_id OR (s.customer_name IS NOT NULL AND p.customer_name IS NOT NULL AND LOWER(TRIM(s.customer_name)) = LOWER(TRIM(p.customer_name))))
+            WHERE (
+                (TRIM(COALESCE(p.contract_id, '')) != '' AND TRIM(s.id) = TRIM(p.contract_id))
+                OR (TRIM(COALESCE(p.contract_id, '')) = '' AND s.customer_name IS NOT NULL AND p.customer_name IS NOT NULL AND ${pgNormName("s.customer_name")} = ${pgNormName("p.customer_name")})
+              )
               AND cl.fund_id IS NOT NULL AND cl.fund_id != ''
             LIMIT 1
           ),
@@ -3389,6 +3555,8 @@ async function startServer() {
             });
             await recalculateAllFundBalancesInPg().catch(() => {
             });
+            await resequenceRecordNumbersInPgAndFileDb().catch(() => {
+            });
             console.log("[PG Auto-Seed] Completed PostgreSQL migration from FileDB.");
           }
         } catch (seedPgErr) {
@@ -4145,20 +4313,192 @@ async function startServer() {
       res.status(500).json({ error: err.message });
     }
   });
+  const PG_RESEQUENCE_RECORD_NUMBERS_SQL = `
+    WITH ordered_lists AS (
+      SELECT
+        id,
+        ${pgNormName("name")} AS norm_name,
+        ROW_NUMBER() OVER (ORDER BY COALESCE(order_index, 0) ASC, created_at ASC NULLS LAST, id ASC) - 1 AS list_rank
+      FROM customer_lists
+      WHERE NOT EXISTS (SELECT 1 FROM deleted_records dr WHERE dr.record_id = customer_lists.id AND dr.table_name = 'customer_lists')
+        AND TRIM(COALESCE(name, '')) != ''
+        AND TRIM(name) != '\u0642\u0627\u0626\u0645\u0629 \u0628\u062F\u0648\u0646 \u0627\u0633\u0645'
+        AND id NOT LIKE 'pay_%' AND id NOT LIKE 'contract_%' AND id NOT LIKE 'emp_%' AND id NOT LIKE 'item_%' AND id NOT LIKE 'fundtx_%'
+    ),
+    ranked_sales AS (
+      SELECT
+        s.id,
+        ROW_NUMBER() OVER (
+          ORDER BY COALESCE(
+            (SELECT MIN(ol_id.list_rank) FROM ordered_lists ol_id WHERE ol_id.id = s.list_id),
+            (SELECT MIN(ol_name.list_rank) FROM ordered_lists ol_name WHERE ol_name.norm_name = ${pgNormName("s.list_name")}),
+            999999
+          ) ASC,
+          NULLIF(TRIM(s.created_at), '') ASC NULLS LAST,
+          s.id ASC
+        ) AS new_rn
+      FROM sales s
+      WHERE ${pgActiveSalesWhere("s")}
+    )
+    UPDATE sales s
+    SET record_number = rs.new_rn
+    FROM ranked_sales rs
+    WHERE s.id = rs.id
+      AND s.record_number IS DISTINCT FROM rs.new_rn
+  `;
   let locationSchemaEnsured = false;
   const ensureLocationSchemaInPg = async () => {
     if (locationSchemaEnsured || !isPgConfigured()) return;
     locationSchemaEnsured = true;
     await executePg(`
+      ALTER TABLE sales ADD COLUMN IF NOT EXISTS record_number INTEGER;
+      CREATE INDEX IF NOT EXISTS idx_sales_record_number ON sales (record_number);
       ALTER TABLE sales ADD COLUMN IF NOT EXISTS location_updated_at TEXT;
       ALTER TABLE sales ADD COLUMN IF NOT EXISTS location_cleared_at TEXT;
       ALTER TABLE customers ADD COLUMN IF NOT EXISTS location_updated_at TEXT;
       ALTER TABLE customers ADD COLUMN IF NOT EXISTS location_cleared_at TEXT;
       ALTER TABLE payments ADD COLUMN IF NOT EXISTS latitude DOUBLE PRECISION;
       ALTER TABLE payments ADD COLUMN IF NOT EXISTS longitude DOUBLE PRECISION;
+
+      ${PG_RESEQUENCE_RECORD_NUMBERS_SQL};
     `).catch(() => {
       locationSchemaEnsured = false;
     });
+  };
+  const resequenceRecordNumbersInPgAndFileDb = async () => {
+    try {
+      if (isPgConfigured()) {
+        await ensureLocationSchemaInPg();
+        await executePg(PG_RESEQUENCE_RECORD_NUMBERS_SQL).catch(() => {
+        });
+        const pgRecs = await executePg(
+          `SELECT id, record_number FROM sales WHERE record_number IS NOT NULL AND ${pgActiveSalesWhere("sales")}`
+        ).catch(() => []);
+        if (Array.isArray(pgRecs) && pgRecs.length > 0) {
+          const recMap = /* @__PURE__ */ new Map();
+          for (const r of pgRecs) {
+            const rn = Number(r?.record_number);
+            if (r?.id && Number.isInteger(rn) && rn > 0) {
+              recMap.set(String(r.id), rn);
+            }
+          }
+          const currentContracts2 = fileDb.get("contracts") || [];
+          let changed = false;
+          const updated = currentContracts2.map((c) => {
+            const rn = c?.id ? recMap.get(String(c.id)) : void 0;
+            if (rn !== void 0 && c.recordNumber !== rn) {
+              changed = true;
+              return { ...c, recordNumber: rn };
+            }
+            return c;
+          });
+          if (changed) {
+            fileDb.setAll("contracts", updated);
+          }
+          return;
+        }
+      }
+      const currentContracts = fileDb.get("contracts") || [];
+      const currentLists = fileDb.get("customer_lists") || [];
+      if (currentContracts.length > 0) {
+        const resequenced = assignListOrderedRecordNumbers(currentContracts, currentLists);
+        fileDb.setAll("contracts", resequenced);
+      }
+    } catch (e) {
+    }
+  };
+  const resolveUniqueRecordNumber = async (contractId, preferred) => {
+    const parsedPref = preferred != null ? Number(preferred) : NaN;
+    const validPref = Number.isInteger(parsedPref) && parsedPref > 0 ? parsedPref : null;
+    if (isPgConfigured()) {
+      await ensureLocationSchemaInPg();
+      if (validPref) {
+        const collision = await executePg(
+          `SELECT id FROM sales WHERE record_number = $1 AND id != $2 LIMIT 1`,
+          [validPref, contractId]
+        ).catch(() => []);
+        if (Array.isArray(collision) && collision.length === 0) {
+          return validPref;
+        }
+      }
+      const existingSelf2 = await executePg(
+        `SELECT record_number FROM sales WHERE id = $1 LIMIT 1`,
+        [contractId]
+      ).catch(() => []);
+      if (Array.isArray(existingSelf2) && existingSelf2[0]?.record_number > 0) {
+        return Number(existingSelf2[0].record_number);
+      }
+      const maxRows = await executePg(`SELECT COALESCE(MAX(record_number), 0)::int AS max_rec FROM sales`).catch(() => []);
+      const pgMax = Number(maxRows?.[0]?.max_rec) || 0;
+      const fileMax = (fileDb.get("contracts") || []).reduce(
+        (m, x) => Math.max(m, Number(x?.recordNumber ?? x?.record_number) || 0),
+        0
+      );
+      return Math.max(pgMax, fileMax) + 1;
+    }
+    const localContracts = fileDb.get("contracts") || [];
+    const existingSelf = localContracts.find((x) => x?.id === contractId);
+    if (existingSelf?.recordNumber > 0) return Number(existingSelf.recordNumber);
+    if (validPref && !localContracts.some((x) => x?.id !== contractId && Number(x?.recordNumber) === validPref)) {
+      return validPref;
+    }
+    const maxLocal = localContracts.reduce((m, x) => Math.max(m, Number(x?.recordNumber) || 0), 0);
+    return maxLocal + 1;
+  };
+  const allocateBatchRecordNumbers = async (items) => {
+    const result = /* @__PURE__ */ new Map();
+    const existingById = /* @__PURE__ */ new Map();
+    const usedNums = /* @__PURE__ */ new Set();
+    let maxNum = 0;
+    if (isPgConfigured()) {
+      await ensureLocationSchemaInPg();
+      const rows = await executePg(`SELECT id, record_number FROM sales`).catch(() => []);
+      if (Array.isArray(rows)) {
+        for (const r of rows) {
+          const rn = Number(r?.record_number);
+          if (Number.isInteger(rn) && rn > 0) {
+            existingById.set(String(r.id), rn);
+            usedNums.add(rn);
+            if (rn > maxNum) maxNum = rn;
+          }
+        }
+      }
+    }
+    const localContracts = fileDb.get("contracts") || [];
+    for (const lc of localContracts) {
+      const rn = Number(lc?.recordNumber ?? lc?.record_number);
+      if (Number.isInteger(rn) && rn > 0) {
+        if (lc?.id && !existingById.has(String(lc.id))) {
+          existingById.set(String(lc.id), rn);
+        }
+        usedNums.add(rn);
+        if (rn > maxNum) maxNum = rn;
+      }
+    }
+    for (const item of items) {
+      if (!item?.id) continue;
+      const cid = String(item.id);
+      if (result.has(cid)) continue;
+      const selfNum = existingById.get(cid);
+      if (selfNum && selfNum > 0) {
+        result.set(cid, selfNum);
+        continue;
+      }
+      const parsedPref = item.preferred != null ? Number(item.preferred) : NaN;
+      if (Number.isInteger(parsedPref) && parsedPref > 0 && !usedNums.has(parsedPref)) {
+        usedNums.add(parsedPref);
+        if (parsedPref > maxNum) maxNum = parsedPref;
+        existingById.set(cid, parsedPref);
+        result.set(cid, parsedPref);
+        continue;
+      }
+      maxNum += 1;
+      while (usedNums.has(maxNum)) maxNum += 1;
+      usedNums.add(maxNum);
+      existingById.set(cid, maxNum);
+      result.set(cid, maxNum);
+    }
+    return result;
   };
   const makeDeterministicCustomerId = (name) => {
     const normalized = (name || "").trim().replace(/\s+/g, " ").toLowerCase();
@@ -4481,11 +4821,20 @@ async function startServer() {
             WHERE TRIM(COALESCE(contract_id, '')) != ''
             GROUP BY TRIM(contract_id)
           ),
+          first_sale_by_name AS (
+            SELECT DISTINCT ON (${pgNormName("s2.customer_name")})
+              TRIM(s2.id) AS contract_id,
+              ${pgNormName("s2.customer_name")} AS norm_name
+            FROM sales s2
+            WHERE ${pgActiveSalesWhere("s2")}
+            ORDER BY ${pgNormName("s2.customer_name")}, s2.created_at ASC, s2.id ASC
+          ),
           by_name AS (
-            SELECT norm_name, SUM(amt)::float AS sum_paid
-            FROM active_payments
-            WHERE TRIM(COALESCE(contract_id, '')) = '' AND norm_name != ''
-            GROUP BY norm_name
+            SELECT fs.contract_id, SUM(ap.amt)::float AS sum_paid
+            FROM active_payments ap
+            JOIN first_sale_by_name fs ON fs.norm_name = ap.norm_name
+            WHERE TRIM(COALESCE(ap.contract_id, '')) = '' AND ap.norm_name != ''
+            GROUP BY fs.contract_id
           ),
           live_cust_sales AS (
             SELECT
@@ -4495,7 +4844,7 @@ async function startServer() {
               (COALESCE(bc.sum_paid, 0) + COALESCE(bn.sum_paid, 0))::float AS live_paid_sum
             FROM sales s
             LEFT JOIN by_contract bc ON bc.contract_id = TRIM(s.id)
-            LEFT JOIN by_name bn ON bn.norm_name = ${pgNormName("s.customer_name")}
+            LEFT JOIN by_name bn ON bn.contract_id = TRIM(s.id)
             WHERE ${pgActiveSalesWhere("s")}
           ),
           sale_aggs AS (
@@ -4618,6 +4967,23 @@ async function startServer() {
              OR id IN (SELECT record_id FROM deleted_records WHERE table_name IN ('payments', 'unknown') OR table_name IS NULL);
         `).catch(() => {
         });
+        await executePg(`
+          WITH first_sale AS (
+            SELECT DISTINCT ON (${pgNormName("s.customer_name")})
+              TRIM(s.id) AS contract_id,
+              ${pgNormName("s.customer_name")} AS norm_name
+            FROM sales s
+            WHERE ${pgActiveSalesWhere("s")}
+            ORDER BY ${pgNormName("s.customer_name")}, s.created_at ASC, s.id ASC
+          )
+          UPDATE payments p
+          SET contract_id = fs.contract_id
+          FROM first_sale fs
+          WHERE TRIM(COALESCE(p.contract_id, '')) = ''
+            AND ${pgNormName("p.customer_name")} = fs.norm_name
+            AND fs.norm_name != ''
+        `).catch(() => {
+        });
         const whereClause = hasSpecific ? `AND c.id = ANY($1)` : ``;
         const params = hasSpecific ? [targetIds] : [];
         await executePg(`
@@ -4635,11 +5001,20 @@ async function startServer() {
             WHERE TRIM(COALESCE(contract_id, '')) != ''
             GROUP BY TRIM(contract_id)
           ),
+          first_sale_by_name AS (
+            SELECT DISTINCT ON (${pgNormName("s2.customer_name")})
+              TRIM(s2.id) AS contract_id,
+              ${pgNormName("s2.customer_name")} AS norm_name
+            FROM sales s2
+            WHERE ${pgActiveSalesWhere("s2")}
+            ORDER BY ${pgNormName("s2.customer_name")}, s2.created_at ASC, s2.id ASC
+          ),
           by_name AS (
-            SELECT norm_name, SUM(amt)::float AS sum_paid, MAX(payment_date) AS max_date
-            FROM active_payments
-            WHERE TRIM(COALESCE(contract_id, '')) = '' AND norm_name != ''
-            GROUP BY norm_name
+            SELECT fs.contract_id, SUM(ap.amt)::float AS sum_paid, MAX(ap.payment_date) AS max_date
+            FROM active_payments ap
+            JOIN first_sale_by_name fs ON fs.norm_name = ap.norm_name
+            WHERE TRIM(COALESCE(ap.contract_id, '')) = '' AND ap.norm_name != ''
+            GROUP BY fs.contract_id
           )
           UPDATE sales c
           SET
@@ -4662,13 +5037,11 @@ async function startServer() {
               ELSE 'active'
             END
           FROM (
-            SELECT s.id, bc2.sum_paid, bc2.max_date, bn2.sum_paid AS name_sum_paid, bn2.max_date AS name_max_date
+            SELECT s.id
             FROM sales s
-            LEFT JOIN by_contract bc2 ON bc2.contract_id = TRIM(s.id)
-            LEFT JOIN by_name bn2 ON bn2.norm_name = ${pgNormName("s.customer_name")}
           ) agg
           LEFT JOIN by_contract bc ON bc.contract_id = TRIM(agg.id)
-          LEFT JOIN by_name bn ON bn.norm_name = ${pgNormName("c.customer_name")}
+          LEFT JOIN by_name bn ON bn.contract_id = TRIM(agg.id)
           WHERE c.id = agg.id ${whereClause}
         `, params);
         if (!hasSpecific) {
@@ -4687,11 +5060,20 @@ async function startServer() {
               WHERE TRIM(COALESCE(contract_id, '')) != ''
               GROUP BY TRIM(contract_id)
             ),
+            first_sale_by_name AS (
+              SELECT DISTINCT ON (${pgNormName("s2.customer_name")})
+                TRIM(s2.id) AS contract_id,
+                ${pgNormName("s2.customer_name")} AS norm_name
+              FROM sales s2
+              WHERE ${pgActiveSalesWhere("s2")}
+              ORDER BY ${pgNormName("s2.customer_name")}, s2.created_at ASC, s2.id ASC
+            ),
             by_name AS (
-              SELECT norm_name, COUNT(*)::int AS cnt, SUM(amt)::float AS sum_paid, MAX(payment_date) AS max_date
-              FROM active_payments
-              WHERE TRIM(COALESCE(contract_id, '')) = '' AND norm_name != ''
-              GROUP BY norm_name
+              SELECT fs.contract_id, COUNT(*)::int AS cnt, SUM(ap.amt)::float AS sum_paid, MAX(ap.payment_date) AS max_date
+              FROM active_payments ap
+              JOIN first_sale_by_name fs ON fs.norm_name = ap.norm_name
+              WHERE TRIM(COALESCE(ap.contract_id, '')) = '' AND ap.norm_name != ''
+              GROUP BY fs.contract_id
             )
             SELECT
               c.*,
@@ -4705,7 +5087,7 @@ async function startServer() {
               END AS actual_last_payment_date
             FROM sales c
             LEFT JOIN by_contract bc ON bc.contract_id = TRIM(c.id)
-            LEFT JOIN by_name bn ON bn.norm_name = ${pgNormName("c.customer_name")}
+            LEFT JOIN by_name bn ON bn.contract_id = TRIM(c.id)
             WHERE ${pgActiveSalesWhere("c")}
             ORDER BY c.created_at ASC, c.id ASC
           `).catch(() => []);
@@ -4781,11 +5163,20 @@ async function startServer() {
               WHERE TRIM(COALESCE(contract_id, '')) != ''
               GROUP BY TRIM(contract_id)
             ),
+            first_sale_by_name AS (
+              SELECT DISTINCT ON (${pgNormName("s2.customer_name")})
+                TRIM(s2.id) AS contract_id,
+                ${pgNormName("s2.customer_name")} AS norm_name
+              FROM sales s2
+              WHERE ${pgActiveSalesWhere("s2")}
+              ORDER BY ${pgNormName("s2.customer_name")}, s2.created_at ASC, s2.id ASC
+            ),
             by_name AS (
-              SELECT norm_name, COUNT(*)::int AS cnt, SUM(amt)::float AS sum_paid, MAX(payment_date) AS max_date
-              FROM active_payments
-              WHERE TRIM(COALESCE(contract_id, '')) = '' AND norm_name != ''
-              GROUP BY norm_name
+              SELECT fs.contract_id, COUNT(*)::int AS cnt, SUM(ap.amt)::float AS sum_paid, MAX(ap.payment_date) AS max_date
+              FROM active_payments ap
+              JOIN first_sale_by_name fs ON fs.norm_name = ap.norm_name
+              WHERE TRIM(COALESCE(ap.contract_id, '')) = '' AND ap.norm_name != ''
+              GROUP BY fs.contract_id
             )
             SELECT
               c.*,
@@ -4799,7 +5190,7 @@ async function startServer() {
               END AS actual_last_payment_date
             FROM sales c
             LEFT JOIN by_contract bc ON bc.contract_id = TRIM(c.id)
-            LEFT JOIN by_name bn ON bn.norm_name = ${pgNormName("c.customer_name")}
+            LEFT JOIN by_name bn ON bn.contract_id = TRIM(c.id)
             WHERE ${pgActiveSalesWhere("c")}
             ORDER BY c.created_at ASC, c.id ASC
           `;
@@ -4819,16 +5210,32 @@ async function startServer() {
         await syncFromUpstreamServer(false).catch(() => {
         });
       }
-      const allContracts = (fileDb.get("contracts") || []).filter((c) => c && c.id && String(c.customerName || c.customer_name || "").trim() !== "" && !String(c.id).startsWith("pay_") && !String(c.id).startsWith("fund_") && !String(c.id).startsWith("emp_") && !String(c.id).startsWith("item_") && !String(c.id).startsWith("ft_") && !String(c.id).startsWith("emptx_") && !String(c.id).startsWith("conflict_"));
+      const rawContracts = (fileDb.get("contracts") || []).filter((c) => c && c.id && String(c.customerName || c.customer_name || "").trim() !== "" && !String(c.id).startsWith("pay_") && !String(c.id).startsWith("fund_") && !String(c.id).startsWith("emp_") && !String(c.id).startsWith("item_") && !String(c.id).startsWith("ft_") && !String(c.id).startsWith("emptx_") && !String(c.id).startsWith("conflict_"));
+      const allContracts = assignListOrderedRecordNumbers(rawContracts, fileDb.get("customer_lists") || []);
       const allPayments = fileDb.get("payments") || [];
+      const firstContractIdByName = /* @__PURE__ */ new Map();
+      const sortedForOrphans = [...allContracts].sort((a, b) => {
+        const ta = new Date(a?.createdAt || 0).getTime();
+        const tb = new Date(b?.createdAt || 0).getTime();
+        if (ta !== tb) return ta - tb;
+        return String(a?.id || "").localeCompare(String(b?.id || ""));
+      });
+      for (const sc of sortedForOrphans) {
+        const nk = normalizeEntityName(sc?.customerName);
+        if (nk && !firstContractIdByName.has(nk)) {
+          firstContractIdByName.set(nk, String(sc.id || "").trim());
+        }
+      }
       const contracts = allContracts.map((c) => {
         const cNameNorm = normalizeEntityName(c.customerName);
         const cIdTrim = String(c.id || "").trim();
+        const isFirstForName = Boolean(cNameNorm && firstContractIdByName.get(cNameNorm) === cIdTrim);
         const cPayments = allPayments.filter((p) => {
           const amt = Number(p?.amountPaid) || Number(p?.amount_paid) || Number(p?.amount) || 0;
           if (amt <= 0 || !p?.id || p.id.startsWith("contract_") || p.id.startsWith("emp_") || p.id.startsWith("item_") || p.id.startsWith("fund_")) return false;
           const pCid = p?.contractId ? String(p.contractId).trim() : "";
-          return pCid ? pCid === cIdTrim : Boolean(p?.customerName && cNameNorm && normalizeEntityName(p.customerName) === cNameNorm);
+          if (pCid) return pCid === cIdTrim;
+          return isFirstForName && Boolean(p?.customerName && cNameNorm && normalizeEntityName(p.customerName) === cNameNorm);
         });
         const paymentsSum = cPayments.reduce((sum, p) => sum + (Number(p.amountPaid) || Number(p.amount_paid) || Number(p.amount) || 0), 0);
         const net2 = Math.max(0, (Number(c.totalPrice) || 0) - (Number(c.advancePayment) || 0));
@@ -4840,6 +5247,7 @@ async function startServer() {
         const lastPaymentDate = sorted[0]?.paymentDate || c.lastPaymentDate || null;
         return {
           ...c,
+          recordNumber: c.recordNumber != null ? Number(c.recordNumber) : c.record_number != null ? Number(c.record_number) : void 0,
           totalPaid,
           excessAmount,
           rawTotalPaid: paymentsSum,
@@ -4864,8 +5272,10 @@ async function startServer() {
       const rawLat = c.latitude != null ? Number(c.latitude) : c.lat != null ? Number(c.lat) : null;
       const rawLng = c.longitude != null ? Number(c.longitude) : c.lng != null ? Number(c.lng) : null;
       const hasValidCoords = rawLat != null && rawLng != null && !isNaN(rawLat) && !isNaN(rawLng) && rawLat !== 0 && rawLng !== 0;
+      const recordNumber = await resolveUniqueRecordNumber(id, c.recordNumber ?? c.record_number);
       const saved = fileDb.upsert("contracts", {
         id,
+        recordNumber,
         customerName: c.customerName || "",
         customerPhone: c.customerPhone || "",
         customerAddress: c.customerAddress || "",
@@ -4897,13 +5307,14 @@ async function startServer() {
       });
       await ensureLocationSchemaInPg();
       const sql1 = `INSERT INTO sales (
-          id, customer_name, customer_phone, customer_address, item_id, item_name,
+          id, record_number, customer_name, customer_phone, customer_address, item_id, item_name,
           item_quantity, purchase_price, list_id, list_name, total_price, advance_payment,
           remaining_balance, daily_installment, start_date, notes, status, last_payment_date,
           total_paid, rep_name, created_at, completed_at, updated_at, is_edited,
           latitude, longitude, location_address, location_updated_at, location_cleared_at
-        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29)
+        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30)
         ON CONFLICT (id) DO UPDATE SET
+          record_number = COALESCE(NULLIF(sales.record_number, 0), EXCLUDED.record_number),
           customer_name = EXCLUDED.customer_name,
           customer_phone = EXCLUDED.customer_phone,
           customer_address = EXCLUDED.customer_address,
@@ -4925,6 +5336,7 @@ async function startServer() {
           location_cleared_at = EXCLUDED.location_cleared_at`;
       const vals = [
         id,
+        saved.recordNumber,
         saved.customerName,
         saved.customerPhone,
         saved.customerAddress,
@@ -4960,19 +5372,21 @@ async function startServer() {
       });
       await upsertCustomerFromSaleInPg(saved).catch(() => {
       });
+      await resequenceRecordNumbersInPgAndFileDb();
+      const updatedSaved = (fileDb.get("contracts") || []).find((x) => x.id === id) || saved;
       console.log(`[POST /api/contracts] Inserted ${id} into PostgreSQL successfully.`);
       bumpSyncVersion();
-      const priceFmt = Number(saved.totalPrice || 0).toLocaleString("en-US");
-      const instFmt = Number(saved.dailyInstallment || 0).toLocaleString("en-US");
+      const priceFmt = Number(updatedSaved.totalPrice || 0).toLocaleString("en-US");
+      const instFmt = Number(updatedSaved.dailyInstallment || 0).toLocaleString("en-US");
       broadcastPushNotification({
         title: "\u{1F6CD}\uFE0F \u0625\u0634\u0639\u0627\u0631 \u0645\u0628\u064A\u0639 \u062C\u062F\u064A\u062F",
-        body: `"${saved.customerName}" - \u0627\u0644\u0642\u0633\u0637: ${instFmt} \u062F.\u0639 - \u0628\u0642\u064A\u0645\u0629 (${priceFmt} \u062F.\u0639) - ${saved.itemName || "\u0645\u0627\u062F\u0629"} (${saved.repName || "\u0627\u0644\u0645\u0646\u062F\u0648\u0628"})`,
-        tag: `sale_${saved.id}`,
+        body: `"${updatedSaved.customerName}" - \u0627\u0644\u0642\u0633\u0637: ${instFmt} \u062F.\u0639 - \u0628\u0642\u064A\u0645\u0629 (${priceFmt} \u062F.\u0639) - ${updatedSaved.itemName || "\u0645\u0627\u062F\u0629"} (${updatedSaved.repName || "\u0627\u0644\u0645\u0646\u062F\u0648\u0628"})`,
+        tag: `sale_${updatedSaved.id}`,
         type: "sale",
-        listId: saved.listId
+        listId: updatedSaved.listId
       }).catch(() => {
       });
-      res.json({ success: true, contract: saved });
+      res.json({ success: true, contract: updatedSaved });
     } catch (err) {
       console.error(`[POST /api/contracts] Error:`, err);
       res.status(500).json({ error: err.message });
@@ -4982,9 +5396,10 @@ async function startServer() {
     try {
       const body = req.body || {};
       const contractsList = Array.isArray(body) ? body : Array.isArray(body.contracts) ? body.contracts : [];
+      const paymentsList = Array.isArray(body.payments) ? body.payments : [];
       const overwrite = Boolean(body.overwrite);
-      if (contractsList.length === 0) {
-        return res.json({ success: true, count: 0, message: "No contracts provided to import" });
+      if (contractsList.length === 0 && paymentsList.length === 0) {
+        return res.json({ success: true, count: 0, paymentsCount: 0, message: "No contracts provided to import" });
       }
       if (overwrite) {
         await executePg(`DELETE FROM payments WHERE contract_id IS NOT NULL`).catch(() => {
@@ -4994,15 +5409,39 @@ async function startServer() {
         fileDb.setAll("contracts", []);
       }
       const savedList = [];
+      const savedPayments = [];
+      const importedIdsToUnmark = [];
       const CHUNK_SIZE = 50;
-      for (let i = 0; i < contractsList.length; i += CHUNK_SIZE) {
-        const chunk = contractsList.slice(i, i + CHUNK_SIZE);
+      const normalizedImportContracts = contractsList.filter((c) => Boolean(c)).map((c) => ({
+        ...c,
+        _resolvedId: c.id || `contract_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`
+      }));
+      const batchRecordNums = await allocateBatchRecordNumbers(
+        normalizedImportContracts.map((c) => ({
+          id: c._resolvedId,
+          preferred: c.recordNumber ?? c.record_number
+        }))
+      );
+      for (let i = 0; i < normalizedImportContracts.length; i += CHUNK_SIZE) {
+        const chunk = normalizedImportContracts.slice(i, i + CHUNK_SIZE);
         await Promise.all(
           chunk.map(async (c) => {
             if (!c) return;
-            const id = c.id || `contract_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
+            const id = c._resolvedId;
+            const recordNumber = batchRecordNums.get(id) || 1;
+            importedIdsToUnmark.push(id);
+            const totalPrice = Number(c.totalPrice ?? c.total_price ?? 0) || 0;
+            const advancePayment = Number(c.advancePayment ?? c.advance_payment ?? 0) || 0;
+            const totalPaid = Number(c.totalPaid ?? c.total_paid ?? 0) || 0;
+            const netDue = Math.max(0, totalPrice - advancePayment);
+            const remainingBalance = Math.max(
+              0,
+              c.remainingBalance !== void 0 && c.remainingBalance !== null ? Number(c.remainingBalance) : c.remaining_balance !== void 0 && c.remaining_balance !== null ? Number(c.remaining_balance) : netDue - totalPaid
+            );
+            const status = remainingBalance === 0 && (netDue === 0 || totalPaid > 0) ? "completed" : c.status || "active";
             const saved = fileDb.upsert("contracts", {
               id,
+              recordNumber,
               customerName: c.customerName || c.customer_name || "",
               customerPhone: c.customerPhone || c.customer_phone || "",
               customerAddress: c.customerAddress || c.customer_address || "",
@@ -5012,15 +5451,15 @@ async function startServer() {
               purchasePrice: Number(c.purchasePrice ?? c.purchase_price ?? 0) || 0,
               listId: c.listId || c.list_id || null,
               listName: c.listName || c.list_name || null,
-              totalPrice: Number(c.totalPrice ?? c.total_price ?? 0) || 0,
-              advancePayment: Number(c.advancePayment ?? c.advance_payment ?? 0) || 0,
-              remainingBalance: Number(c.remainingBalance ?? c.remaining_balance ?? c.totalPrice ?? 0) || 0,
+              totalPrice,
+              advancePayment,
+              remainingBalance,
               dailyInstallment: Number(c.dailyInstallment ?? c.daily_installment ?? 0) || 0,
               startDate: c.startDate || c.start_date || (/* @__PURE__ */ new Date()).toISOString().split("T")[0],
               notes: c.notes || "",
-              status: c.status || "active",
+              status,
               lastPaymentDate: c.lastPaymentDate || c.last_payment_date || null,
-              totalPaid: Number(c.totalPaid ?? c.total_paid ?? 0) || 0,
+              totalPaid,
               repName: c.repName || c.rep_name || "",
               createdAt: c.createdAt || c.created_at || (/* @__PURE__ */ new Date()).toISOString(),
               completedAt: c.completedAt || c.completed_at || null,
@@ -5029,12 +5468,13 @@ async function startServer() {
             });
             savedList.push(saved);
             const sql = `INSERT INTO sales (
-                id, customer_name, customer_phone, customer_address, item_id, item_name,
+                id, record_number, customer_name, customer_phone, customer_address, item_id, item_name,
                 item_quantity, purchase_price, list_id, list_name, total_price, advance_payment,
                 remaining_balance, daily_installment, start_date, notes, status, last_payment_date,
                 total_paid, rep_name, created_at, completed_at, updated_at, is_edited
-              ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24)
+              ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25)
               ON CONFLICT (id) DO UPDATE SET
+                record_number = COALESCE(NULLIF(sales.record_number, 0), EXCLUDED.record_number),
                 customer_name = EXCLUDED.customer_name,
                 customer_phone = EXCLUDED.customer_phone,
                 customer_address = EXCLUDED.customer_address,
@@ -5058,6 +5498,7 @@ async function startServer() {
                 is_edited = EXCLUDED.is_edited`;
             const vals = [
               saved.id,
+              saved.recordNumber,
               saved.customerName,
               saved.customerPhone,
               saved.customerAddress,
@@ -5086,10 +5527,77 @@ async function startServer() {
           })
         );
       }
-      await syncCustomersTableInPg().catch(() => {
-      });
+      if (paymentsList.length > 0) {
+        for (let i = 0; i < paymentsList.length; i += CHUNK_SIZE) {
+          const chunk = paymentsList.slice(i, i + CHUNK_SIZE);
+          await Promise.all(
+            chunk.map(async (p) => {
+              if (!p) return;
+              const amt = Number(p.amountPaid ?? p.amount_paid ?? p.amount) || 0;
+              if (amt <= 0) return;
+              const pid = p.id || `pay_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`;
+              importedIdsToUnmark.push(pid);
+              const contractId = p.contractId || p.contract_id || "";
+              const customerName = p.customerName || p.customer_name || "";
+              const paymentDate = p.paymentDate || p.payment_date || (/* @__PURE__ */ new Date()).toISOString().split("T")[0];
+              const repName = p.repName || p.rep_name || "";
+              const note = p.note || "";
+              const createdAt = p.createdAt || p.created_at || (/* @__PURE__ */ new Date()).toISOString();
+              const resolvedFundId = await resolveFundIdForPayment(p.fundId || p.fund_id, contractId);
+              const savedP = fileDb.upsert("payments", {
+                id: pid,
+                contractId,
+                customerName,
+                amount: amt,
+                amountPaid: amt,
+                paymentDate,
+                repName,
+                note,
+                fundId: resolvedFundId,
+                updatedAt: p.updatedAt || null,
+                createdAt,
+                isEdited: Boolean(p.isEdited ?? p.is_edited)
+              });
+              savedPayments.push(savedP);
+              await executePg(
+                `INSERT INTO payments (id, contract_id, customer_name, amount, amount_paid, payment_date, rep_name, note, fund_id, updated_at, created_at, is_edited)
+                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
+                 ON CONFLICT (id) DO UPDATE SET
+                   contract_id = EXCLUDED.contract_id,
+                   customer_name = EXCLUDED.customer_name,
+                   amount = EXCLUDED.amount,
+                   amount_paid = EXCLUDED.amount_paid,
+                   payment_date = EXCLUDED.payment_date,
+                   rep_name = EXCLUDED.rep_name,
+                   note = EXCLUDED.note,
+                   fund_id = EXCLUDED.fund_id`,
+                [pid, contractId, customerName, amt, amt, paymentDate, repName, note, resolvedFundId, p.updatedAt || null, createdAt, Boolean(p.isEdited ?? p.is_edited)]
+              ).catch((e) => console.warn("Bulk payment insert error:", e));
+            })
+          );
+        }
+      }
+      if (importedIdsToUnmark.length > 0 && isPgConfigured()) {
+        await executePg(`DELETE FROM deleted_records WHERE record_id = ANY($1)`, [importedIdsToUnmark]).catch(() => {
+        });
+      }
+      if (savedPayments.length > 0) {
+        await recalculateAllFundBalancesInPg().catch(() => {
+        });
+        await syncContractBalancesInPgAndFileDb().catch(() => {
+        });
+      } else {
+        await syncCustomersTableInPg().catch(() => {
+        });
+      }
+      await resequenceRecordNumbersInPgAndFileDb();
       bumpSyncVersion();
-      res.json({ success: true, count: savedList.length, message: `Successfully imported ${savedList.length} contracts` });
+      res.json({
+        success: true,
+        count: savedList.length,
+        paymentsCount: savedPayments.length,
+        message: `Successfully imported ${savedList.length} contracts and ${savedPayments.length} payments`
+      });
     } catch (err) {
       console.error("[POST /api/contracts/import] Error:", err);
       res.status(500).json({ error: err.message });
@@ -5105,6 +5613,8 @@ async function startServer() {
       await ensureLocationSchemaInPg();
       const updates = req.body || {};
       const fieldMap = {
+        recordNumber: "record_number",
+        record_number: "record_number",
         customerName: "customer_name",
         customerPhone: "customer_phone",
         customerAddress: "customer_address",
@@ -5281,6 +5791,9 @@ async function startServer() {
           });
         }
       }
+      if (updates.listId !== void 0 || updates.list_id !== void 0 || updates.listName !== void 0 || updates.list_name !== void 0 || updates.createdAt !== void 0 || updates.created_at !== void 0) {
+        await resequenceRecordNumbersInPgAndFileDb();
+      }
       bumpSyncVersion();
       res.json({ success: true });
     } catch (err) {
@@ -5390,6 +5903,7 @@ async function startServer() {
       });
       await recalculateAllFundBalancesInPg().catch(() => {
       });
+      await resequenceRecordNumbersInPgAndFileDb();
       bumpSyncVersion();
       res.json({ success: true });
     } catch (err) {
@@ -6342,6 +6856,7 @@ async function startServer() {
          ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, fund_id = EXCLUDED.fund_id, order_index = COALESCE(EXCLUDED.order_index, customer_lists.order_index), receipt_template = COALESCE(EXCLUDED.receipt_template, customer_lists.receipt_template)`,
         [id, saved.name, saved.fundId || null, saved.description, orderIndexVal, receiptTemplateVal]
       );
+      await resequenceRecordNumbersInPgAndFileDb();
       bumpSyncVersion();
       res.json({ success: true, list: saved });
     } catch (err) {
@@ -6364,6 +6879,7 @@ async function startServer() {
         if (pgUpdates.length > 0) {
           await Promise.all(pgUpdates);
         }
+        await resequenceRecordNumbersInPgAndFileDb();
         bumpSyncVersion();
       }
       res.json({ success: true });
@@ -6417,6 +6933,7 @@ async function startServer() {
          WHERE id = $6`,
         [updates.name, fundIdVal, updates.description, orderIndexToSet !== void 0 ? orderIndexToSet : null, receiptTemplateVal ?? null, id]
       );
+      await resequenceRecordNumbersInPgAndFileDb();
       bumpSyncVersion();
       res.json({ success: true });
     } catch (err) {
@@ -6430,6 +6947,7 @@ async function startServer() {
       await executePg(`INSERT INTO deleted_records (record_id, table_name) VALUES ($1, 'customer_lists') ON CONFLICT (record_id) DO NOTHING`, [id]).catch(() => {
       });
       await executePg(`DELETE FROM customer_lists WHERE id = $1`, [id]);
+      await resequenceRecordNumbersInPgAndFileDb();
       bumpSyncVersion();
       res.json({ success: true });
     } catch (err) {
@@ -8206,11 +8724,20 @@ async function startServer() {
               WHERE TRIM(COALESCE(contract_id, '')) != ''
               GROUP BY TRIM(contract_id)
             ),
+            first_sale_by_name AS (
+              SELECT DISTINCT ON (${pgNormName("s2.customer_name")})
+                TRIM(s2.id) AS contract_id,
+                ${pgNormName("s2.customer_name")} AS norm_name
+              FROM sales s2
+              WHERE ${pgActiveSalesWhere("s2")}
+              ORDER BY ${pgNormName("s2.customer_name")}, s2.created_at ASC, s2.id ASC
+            ),
             by_name AS (
-              SELECT norm_name, SUM(amt)::float AS sum_paid
-              FROM active_payments
-              WHERE TRIM(COALESCE(contract_id, '')) = '' AND norm_name != ''
-              GROUP BY norm_name
+              SELECT fs.contract_id, SUM(ap.amt)::float AS sum_paid
+              FROM active_payments ap
+              JOIN first_sale_by_name fs ON fs.norm_name = ap.norm_name
+              WHERE TRIM(COALESCE(ap.contract_id, '')) = '' AND ap.norm_name != ''
+              GROUP BY fs.contract_id
             ),
             live_sales AS (
               SELECT
@@ -8221,7 +8748,7 @@ async function startServer() {
                 (COALESCE(bc.sum_paid, 0) + COALESCE(bn.sum_paid, 0))::float AS live_paid_sum
               FROM sales s
               LEFT JOIN by_contract bc ON bc.contract_id = TRIM(s.id)
-              LEFT JOIN by_name bn ON bn.norm_name = ${pgNormName("s.customer_name")}
+              LEFT JOIN by_name bn ON bn.contract_id = TRIM(s.id)
               WHERE ${pgActiveSalesWhere("s")}
             ),
             computed_sales AS (
@@ -8351,11 +8878,20 @@ async function startServer() {
               WHERE TRIM(COALESCE(contract_id, '')) != ''
               GROUP BY TRIM(contract_id)
             ),
+            first_sale_by_name AS (
+              SELECT DISTINCT ON (${pgNormName("s2.customer_name")})
+                TRIM(s2.id) AS contract_id,
+                ${pgNormName("s2.customer_name")} AS norm_name
+              FROM sales s2
+              WHERE ${pgActiveSalesWhere("s2")}
+              ORDER BY ${pgNormName("s2.customer_name")}, s2.created_at ASC, s2.id ASC
+            ),
             by_name AS (
-              SELECT norm_name, SUM(amt)::float AS sum_paid
-              FROM active_payments
-              WHERE TRIM(COALESCE(contract_id, '')) = '' AND norm_name != ''
-              GROUP BY norm_name
+              SELECT fs.contract_id, SUM(ap.amt)::float AS sum_paid
+              FROM active_payments ap
+              JOIN first_sale_by_name fs ON fs.norm_name = ap.norm_name
+              WHERE TRIM(COALESCE(ap.contract_id, '')) = '' AND ap.norm_name != ''
+              GROUP BY fs.contract_id
             ),
             live_cust_sales AS (
               SELECT
@@ -8364,7 +8900,7 @@ async function startServer() {
                 (COALESCE(bc.sum_paid, 0) + COALESCE(bn.sum_paid, 0))::float AS live_paid_sum
               FROM sales s
               LEFT JOIN by_contract bc ON bc.contract_id = TRIM(s.id)
-              LEFT JOIN by_name bn ON bn.norm_name = ${pgNormName("s.customer_name")}
+              LEFT JOIN by_name bn ON bn.contract_id = TRIM(s.id)
               WHERE ${pgActiveSalesWhere("s")}
             )
             SELECT 
@@ -8654,9 +9190,11 @@ async function startServer() {
           const locAddr = hasValidCoords ? payload.locationAddress ?? payload.location_address ?? null : null;
           const locUpAt = hasValidCoords ? payload.locationUpdatedAt ?? payload.location_updated_at ?? (/* @__PURE__ */ new Date()).toISOString() : null;
           const locClrAt = hasValidCoords ? null : payload.locationClearedAt ?? payload.location_cleared_at ?? null;
+          const recNum = await resolveUniqueRecordNumber(pId, payload.recordNumber ?? payload.record_number);
           const contractObj = {
             ...payload,
             id: payload.id,
+            recordNumber: recNum,
             customerName: cName,
             customerPhone: cPhone,
             customerAddress: cAddress,
@@ -8690,6 +9228,7 @@ async function startServer() {
           await ensureLocationSchemaInPg();
           const vals = [
             payload.id,
+            recNum,
             cName,
             cPhone,
             cAddress,
@@ -8720,9 +9259,10 @@ async function startServer() {
             locClrAt
           ];
           await executePg(
-            `INSERT INTO sales (id, customer_name, customer_phone, customer_address, item_id, item_name, item_quantity, purchase_price, list_id, list_name, total_price, advance_payment, remaining_balance, daily_installment, start_date, notes, status, last_payment_date, total_paid, rep_name, created_at, completed_at, updated_at, is_edited, latitude, longitude, location_address, location_updated_at, location_cleared_at)
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29)
+            `INSERT INTO sales (id, record_number, customer_name, customer_phone, customer_address, item_id, item_name, item_quantity, purchase_price, list_id, list_name, total_price, advance_payment, remaining_balance, daily_installment, start_date, notes, status, last_payment_date, total_paid, rep_name, created_at, completed_at, updated_at, is_edited, latitude, longitude, location_address, location_updated_at, location_cleared_at)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30)
              ON CONFLICT (id) DO UPDATE SET
+               record_number=COALESCE(NULLIF(sales.record_number, 0), EXCLUDED.record_number),
                customer_name=COALESCE(NULLIF(EXCLUDED.customer_name, ''), sales.customer_name),
                customer_phone=COALESCE(NULLIF(EXCLUDED.customer_phone, ''), sales.customer_phone),
                customer_address=COALESCE(EXCLUDED.customer_address, sales.customer_address),
@@ -8754,6 +9294,9 @@ async function startServer() {
           ).catch((err) => console.warn("Error upserting contract in sync:", err));
           await upsertCustomerFromSaleInPg(contractObj).catch(() => {
           });
+          if (!skipBalanceRecalc) {
+            await resequenceRecordNumbersInPgAndFileDb();
+          }
           return true;
         }
         case "UPDATE_CONTRACT": {
@@ -8797,6 +9340,8 @@ async function startServer() {
           const vals = [];
           let idx = 1;
           const colMap = {
+            recordNumber: "record_number",
+            record_number: "record_number",
             customerName: "customer_name",
             customerPhone: "customer_phone",
             customerAddress: "customer_address",
@@ -8920,6 +9465,9 @@ async function startServer() {
               });
             }
           }
+          if (!skipBalanceRecalc && (payload.listId !== void 0 || payload.list_id !== void 0 || payload.listName !== void 0 || payload.list_name !== void 0 || payload.createdAt !== void 0 || payload.created_at !== void 0)) {
+            await resequenceRecordNumbersInPgAndFileDb();
+          }
           bumpSyncVersion();
           return true;
         }
@@ -9000,6 +9548,9 @@ async function startServer() {
           });
           await recalculateAllFundBalancesInPg().catch(() => {
           });
+          if (!skipBalanceRecalc) {
+            await resequenceRecordNumbersInPgAndFileDb();
+          }
           bumpSyncVersion();
           return true;
         }
@@ -9450,6 +10001,9 @@ async function startServer() {
                receipt_template = COALESCE(EXCLUDED.receipt_template, customer_lists.receipt_template)`,
             [id, listName, description, color, fundId, orderIndex !== void 0 ? orderIndex : null, receiptTemplate, createdAt]
           ).catch((err) => console.warn("Error upserting customer list in PG sync:", err));
+          if (!skipBalanceRecalc) {
+            await resequenceRecordNumbersInPgAndFileDb();
+          }
           return true;
         }
         case "REORDER_CUSTOMER_LISTS": {
@@ -9459,6 +10013,9 @@ async function startServer() {
               fileDb.update("customer_lists", orderedIds[i], { orderIndex: i });
               await executePg("UPDATE customer_lists SET order_index = $1 WHERE id = $2", [i, orderedIds[i]]).catch(() => {
               });
+            }
+            if (!skipBalanceRecalc) {
+              await resequenceRecordNumbersInPgAndFileDb();
             }
           }
           return true;
@@ -9471,6 +10028,9 @@ async function startServer() {
           fileDb.delete("customer_lists", id);
           await executePg(`DELETE FROM customer_lists WHERE id = $1`, [id]).catch(() => {
           });
+          if (!skipBalanceRecalc) {
+            await resequenceRecordNumbersInPgAndFileDb();
+          }
           return true;
         }
         case "CREATE_EMPLOYEE":
@@ -9991,14 +10551,23 @@ async function startServer() {
               WHERE TRIM(COALESCE(contract_id, '')) != ''
               GROUP BY TRIM(contract_id)
             ),
+            first_sale_by_name AS (
+              SELECT DISTINCT ON (${pgNormName("s2.customer_name")})
+                TRIM(s2.id) AS contract_id,
+                ${pgNormName("s2.customer_name")} AS norm_name
+              FROM sales s2
+              WHERE ${pgActiveSalesWhere("s2")}
+              ORDER BY ${pgNormName("s2.customer_name")}, s2.created_at ASC, s2.id ASC
+            ),
             by_name AS (
-              SELECT norm_name,
+              SELECT fs.contract_id,
                      COUNT(*)::int AS cnt,
-                     SUM(amt)::float AS total_amt,
-                     MAX(payment_date) AS max_date
-              FROM active_payments
-              WHERE TRIM(COALESCE(contract_id, '')) = '' AND norm_name != ''
-              GROUP BY norm_name
+                     SUM(ap.amt)::float AS total_amt,
+                     MAX(ap.payment_date) AS max_date
+              FROM active_payments ap
+              JOIN first_sale_by_name fs ON fs.norm_name = ap.norm_name
+              WHERE TRIM(COALESCE(ap.contract_id, '')) = '' AND ap.norm_name != ''
+              GROUP BY fs.contract_id
             )
             SELECT
               c.*,
@@ -10012,7 +10581,7 @@ async function startServer() {
               END AS actual_last_payment_date
             FROM sales c
             LEFT JOIN by_contract bc ON bc.contract_id = TRIM(c.id)
-            LEFT JOIN by_name bn ON bn.norm_name = ${pgNormName("c.customer_name")}
+            LEFT JOIN by_name bn ON bn.contract_id = TRIM(c.id)
             WHERE ${pgActiveSalesWhere("c")}
             ORDER BY c.created_at ASC, c.id ASC
           `).catch(() => []),
@@ -10192,16 +10761,18 @@ async function startServer() {
         await syncFromUpstreamServer(false).catch(() => {
         });
       }
+      const fallbackLists = (fileDb.get("customer_lists") || []).map(mapCustomerListRow).sort(compareEntitiesByOrderIndex);
+      const fallbackContracts = assignListOrderedRecordNumbers(fileDb.get("contracts") || [], fallbackLists);
       res.json({
         success: true,
         serverTimestamp: (/* @__PURE__ */ new Date()).toISOString(),
-        contracts: fileDb.get("contracts") || [],
+        contracts: fallbackContracts,
         customers: fileDb.get("customers") || [],
         payments: fileDb.get("payments") || [],
         inventory: fileDb.get("inventory_items") || fileDb.get("inventory") || [],
         reps: preserveRealRepCodes(fileDb.get("reps") || []),
         funds: (fileDb.get("cash_funds") || fileDb.get("funds") || []).map(mapFundRow).sort(compareEntitiesByOrderIndex),
-        customerLists: (fileDb.get("customer_lists") || []).map(mapCustomerListRow).sort(compareEntitiesByOrderIndex),
+        customerLists: fallbackLists,
         employees: fileDb.get("employees") || [],
         fundTransactions: fileDb.get("fund_transactions") || [],
         employeeTransactions: fileDb.get("employee_transactions") || [],
@@ -10384,6 +10955,9 @@ async function startServer() {
         }
       }
       if (contractActions.length > 0) {
+        const batchRecNums = await allocateBatchRecordNumbers(
+          contractActions.map((act) => act?.payload).filter((c) => c && c.id).map((c) => ({ id: String(c.id), preferred: c.recordNumber ?? c.record_number }))
+        );
         const contractRows = contractActions.map((act) => {
           const c = act.payload || {};
           if (c.id && (String(c.id).startsWith("pay_") || String(c.id).startsWith("ft_") || String(c.id).startsWith("emptx_") || String(c.id).startsWith("conflict_"))) {
@@ -10395,10 +10969,12 @@ async function startServer() {
           const rem = Math.max(0, totalPrice - adv - paid);
           const daily = Number(c.dailyInstallment ?? c.daily_installment) || 0;
           const stat = rem <= 0 ? "completed" : c.status || "active";
+          const recNum = batchRecNums.get(String(c.id)) || (Number(c.recordNumber ?? c.record_number) || 1);
           if (c.id) affectedContractIds.add(c.id);
           try {
             fileDb.upsert("contracts", {
               ...c,
+              recordNumber: recNum,
               totalPrice,
               advancePayment: adv,
               totalPaid: paid,
@@ -10410,6 +10986,7 @@ async function startServer() {
           }
           return {
             id: String(c.id),
+            record_number: recNum,
             customer_name: String(c.customerName ?? c.customer_name ?? ""),
             customer_phone: String(c.customerPhone ?? c.customer_phone ?? ""),
             customer_address: c.customerAddress ?? c.customer_address ?? null,
@@ -10446,7 +11023,7 @@ async function startServer() {
           try {
             await executePg(`
               INSERT INTO sales (
-                id, customer_name, customer_phone, customer_address,
+                id, record_number, customer_name, customer_phone, customer_address,
                 item_id, item_name, item_quantity, purchase_price,
                 list_id, list_name, total_price, advance_payment,
                 remaining_balance, daily_installment, start_date, notes,
@@ -10454,14 +11031,14 @@ async function startServer() {
                 created_at, completed_at, updated_at, is_edited
               )
               SELECT
-                x.id, x.customer_name, x.customer_phone, x.customer_address,
+                x.id, x.record_number, x.customer_name, x.customer_phone, x.customer_address,
                 x.item_id, x.item_name, COALESCE(x.item_quantity, 1), COALESCE(x.purchase_price, 0),
                 x.list_id, x.list_name, COALESCE(x.total_price, 0), COALESCE(x.advance_payment, 0),
                 COALESCE(x.remaining_balance, 0), COALESCE(x.daily_installment, 0), COALESCE(x.start_date, NOW()::date::text), x.notes,
                 COALESCE(x.status, 'active'), x.last_payment_date, COALESCE(x.total_paid, 0), x.rep_name,
                 COALESCE(x.created_at, NOW()::text), x.completed_at, x.updated_at, COALESCE(x.is_edited, false)
               FROM jsonb_to_recordset($1::jsonb) AS x(
-                id text, customer_name text, customer_phone text, customer_address text,
+                id text, record_number integer, customer_name text, customer_phone text, customer_address text,
                 item_id text, item_name text, item_quantity integer, purchase_price double precision,
                 list_id text, list_name text, total_price double precision, advance_payment double precision,
                 remaining_balance double precision, daily_installment double precision, start_date text, notes text,
@@ -10469,6 +11046,7 @@ async function startServer() {
                 created_at text, completed_at text, updated_at text, is_edited boolean
               )
               ON CONFLICT (id) DO UPDATE SET
+                record_number = COALESCE(NULLIF(sales.record_number, 0), EXCLUDED.record_number),
                 customer_name = COALESCE(NULLIF(EXCLUDED.customer_name, ''), sales.customer_name),
                 customer_phone = COALESCE(NULLIF(EXCLUDED.customer_phone, ''), sales.customer_phone),
                 customer_address = COALESCE(EXCLUDED.customer_address, sales.customer_address),
@@ -10567,6 +11145,12 @@ async function startServer() {
       if (affectedContractIds.size > 0 || otherActions.some((a) => String(a?.type || "").includes("CONTRACT") || String(a?.type || "").includes("CUSTOMER"))) {
         await syncCustomersTableInPg().catch(() => {
         });
+      }
+      if (contractActions.length > 0 || otherActions.some((a) => {
+        const t = String(a?.type || "");
+        return t.includes("CONTRACT") || t.includes("CUSTOMER_LIST");
+      })) {
+        await resequenceRecordNumbersInPgAndFileDb();
       }
       bumpSyncVersion();
       res.json({ success: true, processedIds, totalCount: actions.length });
@@ -10735,6 +11319,7 @@ async function startServer() {
       });
       await syncCustomersTableInPg().catch(() => {
       });
+      await resequenceRecordNumbersInPgAndFileDb();
       bumpSyncVersion();
       res.json({ success: true, totalInserted, message: "Reconciliation complete" });
     } catch (err) {
@@ -11080,6 +11665,9 @@ async function startServer() {
         }
       }
       if (contractActions.length > 0) {
+        const batchRecNums = await allocateBatchRecordNumbers(
+          contractActions.map((act) => act?.payload).filter((c) => c && c.id).map((c) => ({ id: String(c.id), preferred: c.recordNumber ?? c.record_number }))
+        );
         const contractRows = contractActions.map((act) => {
           const c = act.payload || {};
           if (c.id && (String(c.id).startsWith("pay_") || String(c.id).startsWith("ft_") || String(c.id).startsWith("emptx_") || String(c.id).startsWith("conflict_"))) {
@@ -11091,10 +11679,12 @@ async function startServer() {
           const rem = Math.max(0, totalPrice - adv - paid);
           const daily = Number(c.dailyInstallment ?? c.daily_installment) || 0;
           const stat = rem <= 0 ? "completed" : c.status || "active";
+          const recNum = batchRecNums.get(String(c.id)) || (Number(c.recordNumber ?? c.record_number) || 1);
           if (c.id) affectedContractIds.add(c.id);
           try {
             fileDb.upsert("contracts", {
               ...c,
+              recordNumber: recNum,
               totalPrice,
               advancePayment: adv,
               totalPaid: paid,
@@ -11106,6 +11696,7 @@ async function startServer() {
           }
           return {
             id: String(c.id),
+            record_number: recNum,
             customer_name: String(c.customerName ?? c.customer_name ?? ""),
             customer_phone: String(c.customerPhone ?? c.customer_phone ?? ""),
             customer_address: c.customerAddress ?? c.customer_address ?? null,
@@ -11130,7 +11721,7 @@ async function startServer() {
             updated_at: c.updatedAt ?? c.updated_at ?? (/* @__PURE__ */ new Date()).toISOString(),
             is_edited: Boolean(c.isEdited ?? c.is_edited)
           };
-        }).filter((r) => r.id);
+        }).filter((r) => Boolean(r && r.id));
         const uniqueContractRowsMap = /* @__PURE__ */ new Map();
         for (const row of contractRows) {
           if (row && row.id) {
@@ -11142,7 +11733,7 @@ async function startServer() {
           try {
             await executePg(`
               INSERT INTO sales (
-                id, customer_name, customer_phone, customer_address,
+                id, record_number, customer_name, customer_phone, customer_address,
                 item_id, item_name, item_quantity, purchase_price,
                 list_id, list_name, total_price, advance_payment,
                 remaining_balance, daily_installment, start_date, notes,
@@ -11150,14 +11741,14 @@ async function startServer() {
                 created_at, completed_at, updated_at, is_edited
               )
               SELECT
-                x.id, x.customer_name, x.customer_phone, x.customer_address,
+                x.id, x.record_number, x.customer_name, x.customer_phone, x.customer_address,
                 x.item_id, x.item_name, COALESCE(x.item_quantity, 1), COALESCE(x.purchase_price, 0),
                 x.list_id, x.list_name, COALESCE(x.total_price, 0), COALESCE(x.advance_payment, 0),
                 COALESCE(x.remaining_balance, 0), COALESCE(x.daily_installment, 0), COALESCE(x.start_date, NOW()::date::text), x.notes,
                 COALESCE(x.status, 'active'), x.last_payment_date, COALESCE(x.total_paid, 0), x.rep_name,
                 COALESCE(x.created_at, NOW()::text), x.completed_at, x.updated_at, COALESCE(x.is_edited, false)
               FROM jsonb_to_recordset($1::jsonb) AS x(
-                id text, customer_name text, customer_phone text, customer_address text,
+                id text, record_number integer, customer_name text, customer_phone text, customer_address text,
                 item_id text, item_name text, item_quantity integer, purchase_price double precision,
                 list_id text, list_name text, total_price double precision, advance_payment double precision,
                 remaining_balance double precision, daily_installment double precision, start_date text, notes text,
@@ -11165,6 +11756,7 @@ async function startServer() {
                 created_at text, completed_at text, updated_at text, is_edited boolean
               )
               ON CONFLICT (id) DO UPDATE SET
+                record_number = COALESCE(NULLIF(sales.record_number, 0), EXCLUDED.record_number),
                 customer_name = COALESCE(NULLIF(EXCLUDED.customer_name, ''), sales.customer_name),
                 customer_phone = COALESCE(NULLIF(EXCLUDED.customer_phone, ''), sales.customer_phone),
                 customer_address = COALESCE(EXCLUDED.customer_address, sales.customer_address),
@@ -11249,6 +11841,12 @@ async function startServer() {
           });
         } catch (balErr) {
         }
+      }
+      if (contractActions.length > 0 || otherActions.some((a) => {
+        const t = String(a?.type || "");
+        return t.includes("CONTRACT") || t.includes("CUSTOMER_LIST");
+      })) {
+        await resequenceRecordNumbersInPgAndFileDb();
       }
       bumpSyncVersion();
       res.json({ success: true, count: processedIds.length, processedIds });

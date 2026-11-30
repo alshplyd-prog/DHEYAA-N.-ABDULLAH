@@ -167,7 +167,10 @@ export const CustomerStatementModal: React.FC<CustomerStatementModalProps> = ({
     }
     if (searchQuery.trim()) {
       const q = searchQuery.toLowerCase().trim();
-      return (c.customerName || '').toLowerCase().includes(q);
+      const numericQ = q.replace(/^#/, '');
+      const matchName = (c.customerName || '').toLowerCase().includes(q);
+      const matchRec = Boolean(numericQ && /^\d+$/.test(numericQ)) && c.recordNumber != null && String(c.recordNumber) === numericQ;
+      return matchName || matchRec;
     }
     return true;
   });
@@ -1065,7 +1068,7 @@ export const CustomerStatementModal: React.FC<CustomerStatementModalProps> = ({
               type="text"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder={isAr ? 'بحث عن اسم زبون...' : 'Search customer...'}
+              placeholder={isAr ? 'بحث بالاسم أو رقم السجل (#)...' : 'Search customer or #record...'}
               className="w-full bg-transparent font-semibold text-slate-800 dark:text-slate-200 focus:outline-none placeholder:text-slate-400 text-[11px]"
             />
           </div>
@@ -1125,7 +1128,9 @@ export const CustomerStatementModal: React.FC<CustomerStatementModalProps> = ({
                   ) : (
                     dateFilteredTransactions.map((tx) => {
                       const isInvoice = tx.type === 'invoice';
-                      const contract = safeContracts.find((c) => c.id === tx.contractId || (tx.customerName && c.customerName.trim().toLowerCase() === tx.customerName.trim().toLowerCase()));
+                      const contract = tx.contractId
+                        ? safeContracts.find((c) => c.id === tx.contractId)
+                        : safeContracts.find((c) => Boolean(tx.customerName && c.customerName.trim().toLowerCase() === tx.customerName.trim().toLowerCase()));
                       const customerPhone = contract?.customerPhone;
 
                       return (
@@ -1143,7 +1148,14 @@ export const CustomerStatementModal: React.FC<CustomerStatementModalProps> = ({
                                 title={isAr ? `اتصال بجهات الاتصال: ${customerPhone}` : `Dial: ${customerPhone}`}
                                 className="text-blue-700 dark:text-blue-400 hover:underline font-black cursor-pointer text-right block w-full text-xs sm:text-sm"
                               >
-                                <span className="block truncate">{tx.customerName}</span>
+                                <span className="flex items-center gap-1 truncate">
+                                  {contract?.recordNumber != null && contract.recordNumber > 0 && (
+                                    <span className="text-[10px] font-black px-1 py-0.2 rounded bg-slate-200 dark:bg-slate-700 text-slate-800 dark:text-slate-100 font-mono dir-ltr shrink-0">
+                                      #{contract.recordNumber}
+                                    </span>
+                                  )}
+                                  <span className="truncate">{tx.customerName}</span>
+                                </span>
                                 {contract && <ZeroBalanceCountdown contract={contract} isAr={isAr} />}
                               </a>
                             ) : (
@@ -1152,7 +1164,14 @@ export const CustomerStatementModal: React.FC<CustomerStatementModalProps> = ({
                                 onClick={() => contract && setHistoryModalContract(contract)}
                                 className="text-blue-700 dark:text-blue-400 hover:underline font-black cursor-pointer text-right block w-full text-xs sm:text-sm"
                               >
-                                <span className="block truncate">{tx.customerName}</span>
+                                <span className="flex items-center gap-1 truncate">
+                                  {contract?.recordNumber != null && contract.recordNumber > 0 && (
+                                    <span className="text-[10px] font-black px-1 py-0.2 rounded bg-slate-200 dark:bg-slate-700 text-slate-800 dark:text-slate-100 font-mono dir-ltr shrink-0">
+                                      #{contract.recordNumber}
+                                    </span>
+                                  )}
+                                  <span className="truncate">{tx.customerName}</span>
+                                </span>
                                 {contract && <ZeroBalanceCountdown contract={contract} isAr={isAr} />}
                               </button>
                             )}
@@ -1266,7 +1285,14 @@ export const CustomerStatementModal: React.FC<CustomerStatementModalProps> = ({
                               title={isAr ? `اتصال بجهات الاتصال: ${contract.customerPhone}` : `Dial: ${contract.customerPhone}`}
                               className="text-blue-700 dark:text-blue-400 hover:underline font-black text-right block w-full cursor-pointer text-xs sm:text-sm"
                             >
-                              <span className="block truncate">{contract.customerName}</span>
+                              <span className="flex items-center gap-1 truncate">
+                                {contract.recordNumber != null && contract.recordNumber > 0 && (
+                                  <span className="text-[10px] font-black px-1 py-0.2 rounded bg-slate-200 dark:bg-slate-700 text-slate-800 dark:text-slate-100 font-mono dir-ltr shrink-0">
+                                    #{contract.recordNumber}
+                                  </span>
+                                )}
+                                <span className="truncate">{contract.customerName}</span>
+                              </span>
                               <ZeroBalanceCountdown contract={contract} isAr={isAr} />
                             </a>
                           ) : (
@@ -1275,7 +1301,14 @@ export const CustomerStatementModal: React.FC<CustomerStatementModalProps> = ({
                               onClick={() => setHistoryModalContract(contract)}
                               className="text-blue-700 dark:text-blue-400 hover:underline font-black text-right block w-full cursor-pointer text-xs sm:text-sm"
                             >
-                              <span className="block truncate">{contract.customerName}</span>
+                              <span className="flex items-center gap-1 truncate">
+                                {contract.recordNumber != null && contract.recordNumber > 0 && (
+                                  <span className="text-[10px] font-black px-1 py-0.2 rounded bg-slate-200 dark:bg-slate-700 text-slate-800 dark:text-slate-100 font-mono dir-ltr shrink-0">
+                                    #{contract.recordNumber}
+                                  </span>
+                                )}
+                                <span className="truncate">{contract.customerName}</span>
+                              </span>
                               <ZeroBalanceCountdown contract={contract} isAr={isAr} />
                             </button>
                           )}
@@ -1395,7 +1428,14 @@ export const CustomerStatementModal: React.FC<CustomerStatementModalProps> = ({
                                 title={isAr ? `اتصال بجهات الاتصال: ${c.customerPhone}` : `Dial: ${c.customerPhone}`}
                                 className="hover:text-blue-600 dark:hover:text-blue-400 hover:underline cursor-pointer text-[10px] sm:text-xs md:text-sm font-black text-right block w-full"
                               >
-                                <span className="block truncate">{c.customerName}</span>
+                                <span className="flex items-center gap-1 truncate">
+                                  {c.recordNumber != null && c.recordNumber > 0 && (
+                                    <span className="text-[9px] sm:text-[10px] font-black px-1 py-0.2 rounded bg-slate-200 dark:bg-slate-700 text-slate-800 dark:text-slate-100 font-mono dir-ltr shrink-0">
+                                      #{c.recordNumber}
+                                    </span>
+                                  )}
+                                  <span className="truncate">{c.customerName}</span>
+                                </span>
                                 <ZeroBalanceCountdown contract={c} isAr={isAr} />
                               </a>
                             ) : (
@@ -1404,7 +1444,14 @@ export const CustomerStatementModal: React.FC<CustomerStatementModalProps> = ({
                                 onClick={() => setHistoryModalContract(c)}
                                 className="hover:text-blue-600 dark:hover:text-blue-400 hover:underline cursor-pointer text-[10px] sm:text-xs md:text-sm font-black text-right block w-full"
                               >
-                                <span className="block truncate">{c.customerName}</span>
+                                <span className="flex items-center gap-1 truncate">
+                                  {c.recordNumber != null && c.recordNumber > 0 && (
+                                    <span className="text-[9px] sm:text-[10px] font-black px-1 py-0.2 rounded bg-slate-200 dark:bg-slate-700 text-slate-800 dark:text-slate-100 font-mono dir-ltr shrink-0">
+                                      #{c.recordNumber}
+                                    </span>
+                                  )}
+                                  <span className="truncate">{c.customerName}</span>
+                                </span>
                                 <ZeroBalanceCountdown contract={c} isAr={isAr} />
                               </button>
                             )}
@@ -1514,8 +1561,13 @@ export const CustomerStatementModal: React.FC<CustomerStatementModalProps> = ({
                   <Calendar className="w-5 h-5" />
                 </div>
                 <div>
-                  <h3 className="text-sm font-black text-slate-900 dark:text-slate-100">
-                    {isAr ? `سجل دفعات العميل: ${historyModalContract.customerName}` : `Payment History: ${historyModalContract.customerName}`}
+                  <h3 className="text-sm font-black text-slate-900 dark:text-slate-100 flex items-center gap-1.5 flex-wrap">
+                    {historyModalContract.recordNumber != null && historyModalContract.recordNumber > 0 && (
+                      <span className="text-[11px] font-black px-1.5 py-0.5 rounded bg-emerald-100 dark:bg-emerald-900 text-emerald-800 dark:text-emerald-200 font-mono dir-ltr">
+                        #{historyModalContract.recordNumber}
+                      </span>
+                    )}
+                    <span>{isAr ? `سجل دفعات العميل: ${historyModalContract.customerName}` : `Payment History: ${historyModalContract.customerName}`}</span>
                   </h3>
                   <p className="text-[11px] font-bold text-slate-500">
                     {isAr ? `المادة: ${historyModalContract.itemName || '—'}` : `Item: ${historyModalContract.itemName || '—'}`}

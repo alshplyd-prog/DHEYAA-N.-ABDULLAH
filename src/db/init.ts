@@ -161,6 +161,7 @@ export async function initializeDatabaseSchema() {
         -- جدول المبيعات (sales)
         CREATE TABLE IF NOT EXISTS sales (
           id TEXT PRIMARY KEY,
+          record_number INTEGER,
           sale_number TEXT,
           customer_id TEXT,
           customer_name TEXT NOT NULL,
@@ -204,11 +205,14 @@ export async function initializeDatabaseSchema() {
         ALTER TABLE customers ADD COLUMN IF NOT EXISTS location_updated_at TEXT;
         ALTER TABLE customers ADD COLUMN IF NOT EXISTS location_cleared_at TEXT;
 
+        ALTER TABLE sales ADD COLUMN IF NOT EXISTS record_number INTEGER;
+        CREATE INDEX IF NOT EXISTS idx_sales_record_number ON sales (record_number);
+
         -- Create compatibility view contracts -> sales so that any legacy/external calls never fail
         DROP VIEW IF EXISTS contracts CASCADE;
         CREATE VIEW contracts AS 
         SELECT 
-          id, customer_id, customer_name, customer_phone, customer_address,
+          id, record_number, customer_id, customer_name, customer_phone, customer_address,
           latitude, longitude, location_address, location_updated_at, location_cleared_at,
           item_id, item_name, item_quantity, purchase_price,
           list_id, list_name, total_price, advance_payment,
@@ -475,6 +479,44 @@ export async function initializeDatabaseSchema() {
         ALTER TABLE sales ADD COLUMN IF NOT EXISTS completed_at TEXT;
         ALTER TABLE sales ADD COLUMN IF NOT EXISTS updated_at TEXT;
         ALTER TABLE sales ADD COLUMN IF NOT EXISTS is_edited BOOLEAN DEFAULT FALSE;
+        ALTER TABLE sales ADD COLUMN IF NOT EXISTS record_number INTEGER;
+        CREATE INDEX IF NOT EXISTS idx_sales_record_number ON sales (record_number);
+
+        -- Ensure list-ordered sequential record_number for all sales records (List 1 -> 1..N1, List 2 -> N1+1.., etc.)
+        WITH ordered_lists AS (
+          SELECT
+            id,
+            LOWER(TRIM(REGEXP_REPLACE(REGEXP_REPLACE(REPLACE(COALESCE(name, ''), CHR(160), ' '), CHR(8203)||'|'||CHR(8204)||'|'||CHR(8205)||'|'||CHR(8206)||'|'||CHR(8207)||'|'||CHR(65279), '', 'g'), '\s+', ' ', 'g'))) AS norm_name,
+            ROW_NUMBER() OVER (ORDER BY COALESCE(order_index, 0) ASC, created_at ASC NULLS LAST, id ASC) - 1 AS list_rank
+          FROM customer_lists
+          WHERE NOT EXISTS (SELECT 1 FROM deleted_records dr WHERE dr.record_id = customer_lists.id AND dr.table_name = 'customer_lists')
+            AND TRIM(COALESCE(name, '')) != ''
+            AND TRIM(name) != 'قائمة بدون اسم'
+            AND id NOT LIKE 'pay_%' AND id NOT LIKE 'contract_%' AND id NOT LIKE 'emp_%' AND id NOT LIKE 'item_%' AND id NOT LIKE 'fundtx_%'
+        ),
+        ranked_sales AS (
+          SELECT
+            s.id,
+            ROW_NUMBER() OVER (
+              ORDER BY COALESCE(
+                (SELECT MIN(ol_id.list_rank) FROM ordered_lists ol_id WHERE ol_id.id = s.list_id),
+                (SELECT MIN(ol_name.list_rank) FROM ordered_lists ol_name WHERE ol_name.norm_name = LOWER(TRIM(REGEXP_REPLACE(REGEXP_REPLACE(REPLACE(COALESCE(s.list_name, ''), CHR(160), ' '), CHR(8203)||'|'||CHR(8204)||'|'||CHR(8205)||'|'||CHR(8206)||'|'||CHR(8207)||'|'||CHR(65279), '', 'g'), '\s+', ' ', 'g')))),
+                999999
+              ) ASC,
+              NULLIF(TRIM(s.created_at), '') ASC NULLS LAST,
+              s.id ASC
+            ) AS new_rn
+          FROM sales s
+          WHERE s.customer_name IS NOT NULL
+            AND TRIM(s.customer_name) != ''
+            AND s.id NOT LIKE 'pay_%' AND s.id NOT LIKE 'ft_%' AND s.id NOT LIKE 'emptx_%' AND s.id NOT LIKE 'conflict_%'
+            AND NOT EXISTS (SELECT 1 FROM deleted_records dr WHERE dr.record_id = s.id AND dr.table_name IN ('sales', 'contracts'))
+        )
+        UPDATE sales s
+        SET record_number = rs.new_rn
+        FROM ranked_sales rs
+        WHERE s.id = rs.id
+          AND s.record_number IS DISTINCT FROM rs.new_rn;
 
         -- Ensure compatibility views are clean and match latest table columns
         DROP VIEW IF EXISTS invoices CASCADE;

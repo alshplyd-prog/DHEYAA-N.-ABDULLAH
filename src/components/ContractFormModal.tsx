@@ -516,13 +516,18 @@ const ContractFormModalInner: React.FC<ContractFormModalProps> = ({
       >
         {/* Modal Header */}
         <div className="flex items-center justify-between px-4 py-2.5 border-b border-slate-100 dark:border-slate-700 bg-slate-50/50 dark:bg-slate-800/50">
-          <h2 className="text-sm sm:text-base font-extrabold text-slate-900 dark:text-slate-100 flex items-center gap-2">
+          <h2 className="text-sm sm:text-base font-extrabold text-slate-900 dark:text-slate-100 flex items-center gap-2 flex-wrap">
             <User className="w-4 h-4 text-teal-600 dark:text-teal-400" />
             <span>
               {editingContract
                 ? isAr ? 'تعديل بيانات مبيع الزبون' : 'Edit Customer Sale'
                 : isAr ? 'إضافة زبون جديد وتسجيل بيع بالتقسيط' : 'Add New Customer & Installment Sale'}
             </span>
+            {editingContract?.recordNumber != null && editingContract.recordNumber > 0 && (
+              <span className="text-[11px] font-black px-2 py-0.5 rounded-lg bg-teal-100 dark:bg-teal-900/60 text-teal-800 dark:text-teal-200 border border-teal-300 dark:border-teal-700 font-mono dir-ltr">
+                {isAr ? `رقم السجل: #${editingContract.recordNumber}` : `Record #${editingContract.recordNumber}`}
+              </span>
+            )}
           </h2>
           <button
             type="button"

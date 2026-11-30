@@ -234,7 +234,7 @@ export const ContractDetailsModal: React.FC<ContractDetailsModalProps> = ({
   const contractPayments = safePayments.filter((p) => {
     if (!p) return false;
     if (p.contractId && typeof p.contractId === 'string' && p.contractId.trim()) {
-      return p.contractId === contract.id;
+      return p.contractId.trim() === String(contract.id || '').trim();
     }
     if (p.customerName && cNameNorm && normalizeEntityName(p.customerName) === cNameNorm) {
       return true;
@@ -402,9 +402,14 @@ _الكرار للموبايل والتقسيط_`.trim();
             <X className="w-5 h-5" />
           </button>
 
-          <div className="flex items-center gap-2 mb-1 text-blue-400 text-xs font-bold uppercase tracking-wider">
+          <div className="flex items-center gap-2 mb-1 text-blue-400 text-xs font-bold uppercase tracking-wider flex-wrap">
             <Sparkles className="w-4 h-4" />
             <span>{isAr ? 'عقد مبيعات بالتقسيط اليومي' : 'Daily Installment Contract'}</span>
+            {contract.recordNumber != null && contract.recordNumber > 0 && (
+              <span className="px-2 py-0.5 rounded-md bg-white/15 text-white border border-white/25 font-mono text-[11px] font-black normal-case tracking-normal dir-ltr">
+                {isAr ? `رقم السجل: #${contract.recordNumber}` : `Record #${contract.recordNumber}`}
+              </span>
+            )}
           </div>
 
           <h2 className="text-xl font-extrabold text-white mb-1">{contract.customerName}</h2>

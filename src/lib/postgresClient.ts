@@ -13,6 +13,7 @@ import {
 } from '../data/initialContracts';
 import { AppointmentRecord } from '../types';
 import { normalizeEntityName } from './nameHelpers';
+import { assignListOrderedRecordNumbers } from './recordNumbers';
 
 export function generateUniqueId(prefix = 'pay') {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
@@ -680,7 +681,8 @@ function mergeRemoteWithPendingLocal<T extends { id?: string; name?: string }>(t
       const allPayments = getLocalCache<any>('payments');
       const recalculated = recalculateAllContractsFromPayments(items, allPayments, false);
       recalculated.sort((a: any, b: any) => new Date(a.createdAt || a.created_at || 0).getTime() - new Date(b.createdAt || b.created_at || 0).getTime());
-      return recalculated as unknown as T[];
+      const cachedLists = getLocalCache<any>('customer_lists');
+      return assignListOrderedRecordNumbers(recalculated, cachedLists) as unknown as T[];
     }
 
     if (tableName === 'payments') {
@@ -788,13 +790,32 @@ export function recalculateAllContractsFromPayments(
       }
     }
 
+    const firstContractIdByNormName = new Map<string, string>();
+    const sortedContractsForOrphans = [...contracts]
+      .filter((c: any) => c && c.id && c.customerName)
+      .sort((a: any, b: any) => {
+        const ta = new Date(a.createdAt || a.created_at || 0).getTime();
+        const tb = new Date(b.createdAt || b.created_at || 0).getTime();
+        if (ta !== tb) return ta - tb;
+        return String(a.id).localeCompare(String(b.id));
+      });
+    for (const sc of sortedContractsForOrphans) {
+      const nk = normName(sc.customerName);
+      if (nk && !firstContractIdByNormName.has(nk)) {
+        firstContractIdByNormName.set(nk, String(sc.id).trim());
+      }
+    }
+
     let modifiedCount = 0;
     const updatedContracts = contracts.map((c: any) => {
       if (!c || !c.id) return c;
+      const cIdTrim = String(c.id).trim();
+      const cNorm = c.customerName ? normName(c.customerName) : '';
+      const isEarliestForName = Boolean(cNorm && firstContractIdByNormName.get(cNorm) === cIdTrim);
 
       const cPayments: any[] = [
-        ...(paymentsByContractId.get(String(c.id).trim()) || []),
-        ...(c.customerName ? paymentsByCustomerName.get(normName(c.customerName)) || [] : []),
+        ...(paymentsByContractId.get(cIdTrim) || []),
+        ...(isEarliestForName ? (paymentsByCustomerName.get(cNorm) || []) : []),
       ];
 
       // De-duplicate payments by id
@@ -1538,8 +1559,10 @@ function mapRow(tableName: string, r: any): any {
     const status = (remainingBalance === 0 && (netFinanced === 0 || rawTotalPaid > 0)) ? 'completed' : 'active';
     const lastPaymentDate = r.actual_last_payment_date !== undefined ? r.actual_last_payment_date : (r.last_payment_date ?? r.lastPaymentDate ?? null);
 
+    const parsedRecNum = Number(r.record_number ?? r.recordNumber);
     return {
       id: r.id,
+      recordNumber: Number.isInteger(parsedRecNum) && parsedRecNum > 0 ? parsedRecNum : undefined,
       customerName: r.customer_name ?? r.customerName ?? '',
       customerPhone: r.customer_phone ?? r.customerPhone ?? '',
       customerAddress: r.customer_address ?? r.customerAddress ?? '',
@@ -1753,6 +1776,10 @@ export function toDbRow(tableName: string, data: any): any {
   const nowIso = new Date().toISOString();
 
   if (tableName === 'contracts' || tableName === 'sales') {
+    if (data.recordNumber !== undefined || data.record_number !== undefined) {
+      const rn = Number(data.recordNumber ?? data.record_number);
+      if (Number.isInteger(rn) && rn > 0) row.record_number = rn;
+    }
     if (data.customerName !== undefined || data.customer_name !== undefined) row.customer_name = data.customerName ?? data.customer_name;
     if (data.customerPhone !== undefined || data.customer_phone !== undefined) row.customer_phone = data.customerPhone ?? data.customer_phone;
     if (data.customerAddress !== undefined || data.customer_address !== undefined) row.customer_address = data.customerAddress ?? data.customer_address;
@@ -1779,6 +1806,7 @@ export function toDbRow(tableName: string, data: any): any {
     if (data.locationAddress !== undefined || data.location_address !== undefined) row.location_address = data.locationAddress ?? data.location_address;
     if (data.locationUpdatedAt !== undefined || data.location_updated_at !== undefined) row.location_updated_at = data.locationUpdatedAt ?? data.location_updated_at;
 
+    delete row.recordNumber;
     delete row.customerName;
     delete row.customerPhone;
     delete row.customerAddress;
@@ -3082,6 +3110,28 @@ async function autoHealMismatchedCustomersOnServer(contractsList: any[], custome
 }
 
 // --- Contracts ---
+export const resequenceLocalContractsCache = (notify: boolean = false): any[] => {
+  const currentContracts = getLocalCache<any>('contracts');
+  const currentLists = getLocalCache<any>('customer_lists');
+  if (!Array.isArray(currentContracts) || currentContracts.length === 0) return currentContracts || [];
+  const resequenced = assignListOrderedRecordNumbers(currentContracts, currentLists);
+  setLocalCache('contracts', resequenced);
+  if (notify) {
+    notifySubscribersRefresh();
+  }
+  return resequenced;
+};
+
+export const getNextLocalRecordNumber = (extraContracts: any[] = []): number => {
+  const existing = getLocalCache<any>('contracts');
+  let maxRec = 0;
+  for (const c of [...existing, ...extraContracts]) {
+    const rn = Number(c?.recordNumber ?? c?.record_number);
+    if (Number.isInteger(rn) && rn > maxRec) maxRec = rn;
+  }
+  return maxRec + 1;
+};
+
 export const addContractToDatabase = async (contract: any, quantityDeducted: number = 1) => {
   if (!contract) return;
   const id = contract.id || generateUniqueId('contract');
@@ -3094,9 +3144,14 @@ export const addContractToDatabase = async (contract: any, quantityDeducted: num
     existingLocalCust?.id ||
     (cleanName ? makeDeterministicCustomerIdClient(cleanName) : undefined);
 
+  const parsedRecNum = Number(contract.recordNumber ?? contract.record_number);
+  const resolvedRecordNumber =
+    Number.isInteger(parsedRecNum) && parsedRecNum > 0 ? parsedRecNum : getNextLocalRecordNumber();
+
   const payload = {
     ...contract,
     id,
+    recordNumber: resolvedRecordNumber,
     customerId: resolvedCustId,
     customerName: contract.customerName || '',
     customerPhone: contract.customerPhone || '',
@@ -3121,6 +3176,7 @@ export const addContractToDatabase = async (contract: any, quantityDeducted: num
 
   unmarkRecordAsDeleted(id);
   updateLocalCacheItem('contracts', payload);
+  resequenceLocalContractsCache(true);
   const qPromise = addToPendingQueue('CREATE_CONTRACT', payload);
   const savePromise = saveToPostgres('contracts', 'POST', payload, qPromise);
   const custSyncPromise = cleanName ? syncCustomerSummaryToPostgres(cleanName) : Promise.resolve();
@@ -3200,7 +3256,11 @@ export const updateContractInDatabase = async (id: string | any, updates?: any, 
       const localPayments = getLocalCache<any>('payments');
       let payChanged = false;
       const updatedPayments = localPayments.map((p: any) => {
-        if (p.contractId === docId || (targetName && p.customerName && normName(p.customerName) === normName(targetName))) {
+        const pCid = p.contractId ? String(p.contractId).trim() : '';
+        const matchesContract = pCid
+          ? pCid === String(docId).trim()
+          : Boolean(targetName && p.customerName && normName(p.customerName) === normName(targetName));
+        if (matchesContract) {
           if (p.latitude != null || p.longitude != null) {
             payChanged = true;
             return { ...p, latitude: null, longitude: null };
@@ -3241,6 +3301,17 @@ export const updateContractInDatabase = async (id: string | any, updates?: any, 
       ? syncCustomerSummaryToPostgres(prevCustName, undefined, { deleteIfNoContracts: true })
       : Promise.resolve();
 
+  if (
+    rawPayload.listId !== undefined ||
+    rawPayload.list_id !== undefined ||
+    rawPayload.listName !== undefined ||
+    rawPayload.list_name !== undefined ||
+    rawPayload.createdAt !== undefined ||
+    rawPayload.created_at !== undefined
+  ) {
+    resequenceLocalContractsCache(true);
+  }
+
   await Promise.race([
     Promise.all([saveToPostgres(`contracts/${docId}`, 'PUT', payload, qPromise), custPromise, custSummaryPromise, prevCustSyncPromise]),
     new Promise((resolve) => setTimeout(resolve, hasLocationChange ? 8000 : 2000)),
@@ -3258,6 +3329,7 @@ export const deleteContractFromDatabase = async (id: string | any, ..._rest: any
   markRecordAsDeleted(docId, 'contracts');
   markRecordAsDeleted(docId, 'sales');
   removeLocalCacheItem('contracts', docId);
+  resequenceLocalContractsCache(true);
 
   // Clean up local cached payments associated with this contract and tombstone them
   try {
@@ -3606,7 +3678,7 @@ export const deletePaymentFromDatabase = async (id: string | any, _contracts?: a
     const l = lists.find((lst: any) => lst.id === c?.listId || (lst.name && c?.listName && normName(lst.name) === normName(c?.listName)));
     fundId = l?.fundId || l?.fund_id;
   }
-  if (!fundId && paymentObj?.customerName) {
+  if (!fundId && !contractId && paymentObj?.customerName) {
     const c = contracts.find((ct: any) => ct.customerName && normName(ct.customerName) === normName(paymentObj.customerName));
     const l = lists.find((lst: any) => lst.id === c?.listId || (lst.name && c?.listName && normName(lst.name) === normName(c?.listName)));
     fundId = l?.fundId || l?.fund_id;
@@ -3643,17 +3715,19 @@ export const deletePaymentFromDatabase = async (id: string | any, _contracts?: a
   let saveContractPromise: any = null;
 
   if (paymentObj && allContracts.length > 0) {
-    const target = allContracts.find(
-      (c: any) =>
-        (paymentObj.contractId && c.id && String(paymentObj.contractId).trim() === String(c.id).trim()) ||
-        (paymentObj.customerName && c.customerName && normName(paymentObj.customerName) === normName(c.customerName))
-    );
+    const payCid = paymentObj.contractId ? String(paymentObj.contractId).trim() : '';
+    const target = payCid
+      ? allContracts.find((c: any) => c.id && String(c.id).trim() === payCid)
+      : allContracts.find(
+          (c: any) => paymentObj.customerName && c.customerName && normName(paymentObj.customerName) === normName(c.customerName)
+        );
     if (target) {
-      const cPayments = remainingPayments.filter(
-        (p: any) =>
-          (p.contractId && target.id && String(p.contractId).trim() === String(target.id).trim()) ||
-          (p.customerName && target.customerName && normName(p.customerName) === normName(target.customerName))
-      );
+      const targetIdTrim = String(target.id || '').trim();
+      const cPayments = remainingPayments.filter((p: any) => {
+        const pCid = p.contractId ? String(p.contractId).trim() : '';
+        if (pCid) return pCid === targetIdTrim;
+        return Boolean(p.customerName && target.customerName && normName(p.customerName) === normName(target.customerName));
+      });
       const newTotalPaid = cPayments.reduce((sum: number, p: any) => sum + (Number(p.amountPaid ?? p.amount) || 0), 0);
       const netFinanced = Math.max(0, (Number(target.totalPrice) || 0) - (Number(target.advancePayment) || 0));
       const newRemaining = Math.max(0, netFinanced - newTotalPaid);
@@ -3715,7 +3789,7 @@ export const deleteMultiplePaymentsFromDatabase = async (payments: any[], _contr
       const l = lists.find((lst: any) => lst.id === c?.listId || (lst.name && c?.listName && normName(lst.name) === normName(c?.listName)));
       fundId = l?.fundId || l?.fund_id;
     }
-    if (!fundId && paymentObj?.customerName) {
+    if (!fundId && !contractId && paymentObj?.customerName) {
       const c = allContracts.find((ct: any) => ct.customerName && normName(ct.customerName) === normName(paymentObj.customerName));
       const l = lists.find((lst: any) => lst.id === c?.listId || (lst.name && c?.listName && normName(lst.name) === normName(c?.listName)));
       fundId = l?.fundId || l?.fund_id;
@@ -3746,7 +3820,10 @@ export const deleteMultiplePaymentsFromDatabase = async (payments: any[], _contr
     saveToPostgres(`payments/${docId}`, 'DELETE', undefined, qPromise);
 
     if (paymentObj && allContracts.length > 0) {
-      const target = allContracts.find((ct: any) => ct.id === contractId || (ct.customerName && paymentObj.customerName && normName(ct.customerName) === normName(paymentObj.customerName)));
+      const cIdTrim = contractId ? String(contractId).trim() : '';
+      const target = cIdTrim
+        ? allContracts.find((ct: any) => ct.id && String(ct.id).trim() === cIdTrim)
+        : allContracts.find((ct: any) => ct.customerName && paymentObj.customerName && normName(ct.customerName) === normName(paymentObj.customerName));
       if (target && target.id) {
         affectedContractMap.set(target.id, target);
       }
@@ -4118,6 +4195,7 @@ export const addCustomerListToDatabase = async (list: any, ..._rest: any[]) => {
   const orderIndex = list.orderIndex !== undefined ? Number(list.orderIndex) : current.length;
   const payload = { ...list, id, orderIndex };
   updateLocalCacheItem('customer_lists', payload);
+  resequenceLocalContractsCache(true);
   const qPromise = addToPendingQueue('CREATE_CUSTOMER_LIST', payload);
   saveToPostgres('customer-lists', 'POST', payload, qPromise);
 };
@@ -4136,6 +4214,7 @@ export const updateCustomerListInDatabase = async (id: string | any, updates?: a
     : { ...payload, receiptTemplate: tpl, receipt_template: tpl };
 
   updateLocalCacheItem('customer_lists', merged);
+  resequenceLocalContractsCache(false);
   const qPromise = addToPendingQueue('UPDATE_CUSTOMER_LIST', merged);
   saveToPostgres(`customer-lists/${docId}`, 'PUT', merged, qPromise);
   notifySubscribersRefresh();
@@ -4158,6 +4237,7 @@ export const reorderCustomerListsInDatabase = async (orderedIds: string[]) => {
     }
   });
   setLocalCache('customer_lists', reordered);
+  resequenceLocalContractsCache(false);
   notifySubscribersRefresh();
   const qPromise = addToPendingQueue('REORDER_CUSTOMER_LISTS', { orderedIds });
   saveToPostgres('customer-lists/reorder', 'POST', { orderedIds }, qPromise);
@@ -4168,6 +4248,7 @@ export const deleteCustomerListFromDatabase = async (id: string | any, ..._rest:
   if (!docId) return;
   markRecordAsDeleted(docId, 'customer_lists');
   removeLocalCacheItem('customer_lists', docId);
+  resequenceLocalContractsCache(true);
   const qPromise = addToPendingQueue('DELETE_CUSTOMER_LIST', { id: docId });
   saveToPostgres(`customer-lists/${docId}`, 'DELETE', undefined, qPromise);
 };
@@ -4906,7 +4987,11 @@ export const updateCustomerLocation = async (
     const localPayments = getLocalCache<any>('payments');
     let payChanged = false;
     const updatedPayments = localPayments.map((p: any) => {
-      if (p.contractId === contractId || (contract?.customerName && p.customerName && normName(p.customerName) === normName(contract.customerName))) {
+      const pCid = p.contractId ? String(p.contractId).trim() : '';
+      const matches = pCid
+        ? pCid === String(contractId).trim()
+        : Boolean(contract?.customerName && p.customerName && normName(p.customerName) === normName(contract.customerName));
+      if (matches) {
         if (p.latitude != null || p.longitude != null) {
           payChanged = true;
           return { ...p, latitude: null, longitude: null };
@@ -4963,5 +5048,244 @@ export const updateCustomerLocation = async (
   reconcileAllLocalWithDatabase({ force: true }).catch(() => {});
   return resOk;
 };
+
+/**
+ * Bulk non-destructive import of contracts and optional first-day payments from Excel / CSV.
+ * Updates local caches, recalculates funds & customer summaries, queues offline safety entries,
+ * and posts atomically to /api/contracts/import (overwrite: false).
+ */
+export async function importExcelContractsAndPayments(
+  contractsToImport: any[],
+  paymentsToImport: any[]
+): Promise<{ syncedOnline: boolean; contractsCount: number; paymentsCount: number }> {
+  if (!Array.isArray(contractsToImport) || contractsToImport.length === 0) {
+    return { syncedOnline: true, contractsCount: 0, paymentsCount: 0 };
+  }
+
+  const cachedLists = getLocalCache<any>('customer_lists');
+  const cachedFunds = getLocalCache<any>('funds');
+  const defaultFundId = cachedFunds && cachedFunds.length > 0 ? cachedFunds[0].id : null;
+
+  let nextRec = getNextLocalRecordNumber(contractsToImport);
+  const preparedContracts = contractsToImport.map((c) => {
+    const cleanName = String(c.customerName || '').trim();
+    const custId = c.customerId || (cleanName ? makeDeterministicCustomerIdClient(cleanName) : undefined);
+    if (c.id) unmarkRecordAsDeleted(String(c.id));
+    if (custId) unmarkRecordAsDeleted(String(custId));
+    const parsedRn = Number(c.recordNumber ?? c.record_number);
+    const resolvedRn = Number.isInteger(parsedRn) && parsedRn > 0 ? parsedRn : nextRec++;
+    return {
+      ...c,
+      recordNumber: resolvedRn,
+      customerId: custId,
+      customerName: cleanName,
+      customerPhone: String(c.customerPhone || '').trim(),
+      customerAddress: String(c.customerAddress || ''),
+      itemName: String(c.itemName || '').trim(),
+      itemQuantity: Number(c.itemQuantity) || 1,
+      purchasePrice: Number(c.purchasePrice) || 0,
+      totalPrice: Number(c.totalPrice) || 0,
+      advancePayment: Number(c.advancePayment) || 0,
+      dailyInstallment: Number(c.dailyInstallment) || 0,
+      totalPaid: Number(c.totalPaid) || 0,
+      remainingBalance: Math.max(0, Number(c.remainingBalance) || 0),
+      status: c.status || 'active',
+      _unsynced: true,
+      _syncStatus: 'pending',
+    };
+  });
+
+  const contractById = new Map<string, any>();
+  for (const c of preparedContracts) {
+    if (c.id) contractById.set(String(c.id), c);
+  }
+
+  const preparedPayments = (paymentsToImport || [])
+    .filter((p) => p && (Number(p.amountPaid ?? p.amount) || 0) > 0)
+    .map((p) => {
+      if (p.id) unmarkRecordAsDeleted(String(p.id));
+      const amt = Number(p.amountPaid ?? p.amount) || 0;
+      const linkedContract = p.contractId ? contractById.get(String(p.contractId)) : undefined;
+      let resolvedFundId = p.fundId || null;
+      if (!resolvedFundId && linkedContract) {
+        const matchedList = cachedLists.find(
+          (l: any) =>
+            (linkedContract.listId && l.id === linkedContract.listId) ||
+            (linkedContract.listName && l.name === linkedContract.listName)
+        );
+        if (matchedList?.fundId || matchedList?.fund_id) {
+          resolvedFundId = matchedList.fundId || matchedList.fund_id;
+        }
+      }
+      if (!resolvedFundId) {
+        resolvedFundId = defaultFundId;
+      }
+      return {
+        ...p,
+        amount: amt,
+        amountPaid: amt,
+        fundId: resolvedFundId,
+        _unsynced: true,
+        _syncStatus: 'pending',
+      };
+    });
+
+  // 1. Batch-update local contracts cache (prepend newly imported contracts cleanly and resequence)
+  const existingContracts = getLocalCache<any>('contracts');
+  const importedContractIds = new Set(preparedContracts.map((c) => String(c.id)));
+  const mergedContracts = assignListOrderedRecordNumbers(
+    [
+      ...preparedContracts,
+      ...existingContracts.filter((c: any) => !importedContractIds.has(String(c.id))),
+    ],
+    cachedLists
+  );
+  setLocalCache('contracts', mergedContracts);
+
+  // 2. Batch-update local payments & fund_transactions cache
+  const importedPaymentIds = new Set(preparedPayments.map((p) => String(p.id)));
+  if (preparedPayments.length > 0) {
+    const existingPayments = getLocalCache<any>('payments');
+    const mergedPayments = [
+      ...preparedPayments,
+      ...existingPayments.filter((p: any) => !importedPaymentIds.has(String(p.id))),
+    ];
+    setLocalCache('payments', mergedPayments);
+
+    const existingFts = getLocalCache<any>('fund_transactions');
+    const newFts: any[] = [];
+    const newFtIds = new Set<string>();
+    for (const p of preparedPayments) {
+      if (p.fundId && p.amountPaid > 0) {
+        const ftId = `ft_pay_${p.id}`;
+        newFtIds.add(ftId);
+        newFts.push({
+          id: ftId,
+          fundId: p.fundId,
+          type: 'installment',
+          amount: p.amountPaid,
+          note: `تسديد قسط زبون: ${p.customerName || ''}`,
+          repName: p.repName || '',
+          createdAt: p.paymentDate || p.createdAt || new Date().toISOString(),
+        });
+      }
+    }
+    if (newFts.length > 0) {
+      setLocalCache('fund_transactions', [
+        ...newFts,
+        ...existingFts.filter((ft: any) => !newFtIds.has(String(ft.id))),
+      ]);
+      recalculateLocalFundBalances(true);
+    }
+  }
+
+  // 3. Batch-update local customers summary cache for affected customer names
+  const affectedCustNames = new Map<string, string>();
+  for (const c of preparedContracts) {
+    const nk = normName(c.customerName);
+    if (nk && !affectedCustNames.has(nk)) {
+      affectedCustNames.set(nk, c.customerName);
+    }
+  }
+  if (affectedCustNames.size > 0) {
+    const existingCusts = getLocalCache<any>('customers');
+    const custByNorm = new Map<string, any>();
+    for (const cu of existingCusts) {
+      const nk = normName(cu?.name || cu?.customerName || '');
+      if (nk && !custByNorm.has(nk)) custByNorm.set(nk, cu);
+    }
+    const contractsByNorm = new Map<string, any[]>();
+    for (const c of mergedContracts) {
+      const nk = normName(c?.customerName || c?.customer_name || '');
+      if (nk && affectedCustNames.has(nk)) {
+        if (!contractsByNorm.has(nk)) contractsByNorm.set(nk, []);
+        contractsByNorm.get(nk)!.push(c);
+      }
+    }
+    const updatedCustMap = new Map<string, any>();
+    for (const [nk, cleanName] of affectedCustNames.entries()) {
+      const matching = contractsByNorm.get(nk) || [];
+      if (matching.length > 0) {
+        const agg = buildCustomerAggregatePayload(cleanName, matching, custByNorm.get(nk));
+        unmarkRecordAsDeleted(String(agg.payload.id));
+        updatedCustMap.set(String(agg.payload.id), agg.payload);
+      }
+    }
+    if (updatedCustMap.size > 0) {
+      const preservedCusts = existingCusts.filter((cu: any) => !updatedCustMap.has(String(cu.id)));
+      setLocalCache('customers', [...Array.from(updatedCustMap.values()), ...preservedCusts]);
+    }
+  }
+
+  // 4. Queue offline actions first for zero-data-loss resilience
+  for (const c of preparedContracts) {
+    await addToPendingQueue('CREATE_CONTRACT', c);
+  }
+  for (const p of preparedPayments) {
+    await addToPendingQueue('CREATE_PAYMENT', p);
+  }
+
+  mirrorLocalSnapshotToIndexedDb(true);
+  notifySubscribersRefresh();
+
+  // 5. Attempt immediate atomic bulk upload to server
+  let syncedOnline = false;
+  if (typeof navigator === 'undefined' || navigator.onLine !== false) {
+    try {
+      const res = await fetchWithFallback(
+        '/api/contracts/import',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            contracts: preparedContracts,
+            payments: preparedPayments,
+            overwrite: false,
+          }),
+        },
+        25000
+      );
+
+      if (res && res.ok) {
+        syncedOnline = true;
+        // Mark local items synced and clear their pending queue actions
+        const nowContracts = getLocalCache<any>('contracts').map((c: any) =>
+          importedContractIds.has(String(c.id))
+            ? { ...c, _unsynced: false, _syncStatus: 'synced' }
+            : c
+        );
+        setLocalCache('contracts', nowContracts);
+
+        if (importedPaymentIds.size > 0) {
+          const nowPayments = getLocalCache<any>('payments').map((p: any) =>
+            importedPaymentIds.has(String(p.id))
+              ? { ...p, _unsynced: false, _syncStatus: 'synced' }
+              : p
+          );
+          setLocalCache('payments', nowPayments);
+        }
+
+        await clearPendingActionsByFilter((act) => {
+          const pid = String(act?.payload?.id || '');
+          if (act.type === 'CREATE_CONTRACT' && importedContractIds.has(pid)) return true;
+          if (act.type === 'CREATE_PAYMENT' && importedPaymentIds.has(pid)) return true;
+          return false;
+        });
+
+        mirrorLocalSnapshotToIndexedDb(true);
+        notifySubscribersRefresh();
+      }
+    } catch (err) {
+      console.warn('[importExcelContractsAndPayments] Offline/bulk sync deferred to queue:', err);
+    }
+  }
+
+  return {
+    syncedOnline,
+    contractsCount: preparedContracts.length,
+    paymentsCount: preparedPayments.length,
+  };
+}
+
 
 

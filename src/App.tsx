@@ -74,10 +74,12 @@ import { AddAppointmentModal } from './components/AddAppointmentModal';
 import { AppointmentsBoxModal } from './components/AppointmentsBoxModal';
 import { CustomerMapsModal } from './components/CustomerMapsModal';
 import { precacheMapTilesForLocations } from './lib/offlineTileLayer';
-import { CalendarClock, MapPinned, MapPin, LocateFixed } from 'lucide-react';
+import { CalendarClock, MapPinned, MapPin, LocateFixed, FileSpreadsheet } from 'lucide-react';
 import { PrinterSettingsModal } from './components/PrinterSettingsModal';
 import { BackgroundSyncModal } from './components/BackgroundSyncModal';
 import { ServerQueriesModal } from './components/ServerQueriesModal';
+import { ImportExcelModal } from './components/ImportExcelModal';
+import type { ParsedImportRow } from './lib/excelImportHelper';
 import { executeBackAction, hasActiveBackHandlers } from './lib/backButtonManager';
 import { silentAutoPrintReceipt, directPrintReceipt, openThermalPrintWindow, printOrQueueInvoice, processPrintQueue, getSavedPrinterConfig, ThermalReceiptData, Platform } from './lib/bluetoothPrinter';
 import { App as CapApp } from '@capacitor/app';
@@ -164,12 +166,14 @@ import {
   subscribeToAppointments,
   getLocalCache,
   updateLocalCacheItem,
-  run5DayPruneAndPollingInspection
+  run5DayPruneAndPollingInspection,
+  importExcelContractsAndPayments
 } from './lib/postgresClient';
 
 import { universalApiFetch } from './lib/apiConfig';
 import { subscribeToQueueChange, getPendingQueue, getPendingQueueSync, flushPendingQueue, scheduleIdleVerification, isUserActivelyTypingOrInputFocused } from './lib/offlineQueue';
 import { hasDuplicateName, deduplicateEntitiesByName, normalizeEntityName } from './lib/nameHelpers';
+import { assignListOrderedRecordNumbers } from './lib/recordNumbers';
 import { normalizePin } from './lib/pinUtils';
 
 const LANG_STORAGE_KEY = 'sami_installments_lang';
@@ -361,6 +365,7 @@ export default function App() {
   const [autoTriggerReceiptPrint, setAutoTriggerReceiptPrint] = useState(false);
   const [editingContract, setEditingContract] = useState<InstallmentContract | null>(null);
   const [isFormModalOpen, setIsFormModalOpen] = useState(false);
+  const [isImportExcelModalOpen, setIsImportExcelModalOpen] = useState(false);
   const [isInventoryModalOpen, setIsInventoryModalOpen] = useState(false);
   const [isDatabaseSchemaOpen, setIsDatabaseSchemaOpen] = useState(false);
   const [isPaymentsHistoryOpen, setIsPaymentsHistoryOpen] = useState(false);
@@ -780,6 +785,7 @@ export default function App() {
       addPaymentModalContract ||
       isAddAppointmentModalOpen ||
       isFormModalOpen ||
+      isImportExcelModalOpen ||
       selectedContract ||
       isCustomerMapsModalOpen ||
       isAppointmentsBoxModalOpen ||
@@ -833,6 +839,10 @@ export default function App() {
       if (isFormModalOpen) {
         setIsFormModalOpen(false);
         setEditingContract(null);
+        return true;
+      }
+      if (isImportExcelModalOpen) {
+        setIsImportExcelModalOpen(false);
         return true;
       }
       if (selectedContract) {
@@ -967,6 +977,7 @@ export default function App() {
     addPaymentModalContract,
     isAddAppointmentModalOpen,
     isFormModalOpen,
+    isImportExcelModalOpen,
     selectedContract,
     isCustomerMapsModalOpen,
     isAppointmentsBoxModalOpen,
@@ -1281,8 +1292,8 @@ export default function App() {
           updatedAppointments.forEach((a) => {
             if (!knownApptIdsRef.current.has(a.id)) {
               knownApptIdsRef.current.add(a.id);
-              const matchedC = (contractsRef.current || []).find(
-                (c) => c.id === a.contractId || (a.customerName && c.customerName === a.customerName)
+              const matchedC = (contractsRef.current || []).find((c) =>
+                a.contractId ? c.id === a.contractId : Boolean(a.customerName && c.customerName === a.customerName)
               );
               const effectiveListId = a.listId || matchedC?.listId;
               const rep = currentRepRef.current;
@@ -1360,8 +1371,8 @@ export default function App() {
       if (knownConflictStatusRef.current.has(statusKey)) return;
 
       // Filter notification based on who has access to the list of the contract or is the assigned rep
-      const associatedContract = contracts.find(
-        (con) => con.id === c.contractId || con.customerName === c.customerName
+      const associatedContract = contracts.find((con) =>
+        c.contractId ? con.id === c.contractId : Boolean(c.customerName && con.customerName === c.customerName)
       );
       const isSupervisorOrAdmin = !currentRep || currentRep.role === 'admin' || currentRep.role === 'supervisor';
       const isAssociatedRep = Boolean(currentRep && (c.repName === currentRep.name || associatedContract?.repName === currentRep.name));
@@ -1470,9 +1481,24 @@ export default function App() {
 
   // Dynamically reconcile contracts with live payments so deletion/update always instantly updates totalPaid, remainingBalance, and status
   const contractsWithLiveBalances = useMemo(() => {
-    return contracts.map((c) => {
+    const firstContractIdByName = new Map<string, string>();
+    const sortedForOrphans = [...contracts].sort((a, b) => {
+      const ta = new Date(a.createdAt || 0).getTime();
+      const tb = new Date(b.createdAt || 0).getTime();
+      if (ta !== tb) return ta - tb;
+      return String(a.id || '').localeCompare(String(b.id || ''));
+    });
+    for (const sc of sortedForOrphans) {
+      const nk = normalizeEntityName(sc.customerName);
+      if (nk && !firstContractIdByName.has(nk)) {
+        firstContractIdByName.set(nk, String(sc.id || '').trim());
+      }
+    }
+
+    const liveContracts = contracts.map((c) => {
       const cNameNorm = normalizeEntityName(c.customerName);
       const cIdTrim = String(c.id || '').trim();
+      const isEarliestForName = Boolean(cNameNorm && firstContractIdByName.get(cNameNorm) === cIdTrim);
       const cPayments = payments.filter((p: any) => {
         const amt = Number(p?.amountPaid) || Number(p?.amount_paid) || Number(p?.amount) || 0;
         if (
@@ -1490,7 +1516,7 @@ export default function App() {
         if (pCid) {
           return pCid === cIdTrim;
         }
-        if (p.customerName && cNameNorm && normalizeEntityName(p.customerName) === cNameNorm) {
+        if (isEarliestForName && p.customerName && cNameNorm && normalizeEntityName(p.customerName) === cNameNorm) {
           return true;
         }
         return false;
@@ -1550,7 +1576,8 @@ export default function App() {
         status,
       } as InstallmentContract;
     });
-  }, [contracts, payments, customers]);
+    return assignListOrderedRecordNumbers(liveContracts, customerLists);
+  }, [contracts, payments, customers, customerLists]);
 
   const liveSelectedContract = useMemo(() => {
     if (!selectedContract) return null;
@@ -1673,7 +1700,11 @@ export default function App() {
         if (app.status === 'completed' || app.status === 'cancelled') return;
 
         // Check if representative is allowed to see this appointment's list
-        const matchedContract = contractsWithLiveBalances.find((c) => c.id === app.contractId || (app.customerName && c.customerName.trim().toLowerCase() === app.customerName.trim().toLowerCase()));
+        const matchedContract = contractsWithLiveBalances.find((c) =>
+          app.contractId
+            ? c.id === app.contractId
+            : Boolean(app.customerName && c.customerName.trim().toLowerCase() === app.customerName.trim().toLowerCase())
+        );
         const effectiveListId = app.listId || matchedContract?.listId;
 
         if (currentRep && currentRep.role !== 'admin' && currentRep.role !== 'supervisor') {
@@ -2312,11 +2343,12 @@ export default function App() {
     try {
       setPayments((prev) => prev.filter((p) => p.id !== payment.id));
 
-      const targetContract = contracts.find(
-        (c) =>
-          (payment.contractId && c.id && String(payment.contractId).trim() === String(c.id).trim()) ||
-          (payment.customerName && c.customerName && normalizeEntityName(payment.customerName) === normalizeEntityName(c.customerName))
-      );
+      const payCid = payment.contractId ? String(payment.contractId).trim() : '';
+      const targetContract = payCid
+        ? contracts.find((c) => c.id && String(c.id).trim() === payCid)
+        : contracts.find(
+            (c) => payment.customerName && c.customerName && normalizeEntityName(payment.customerName) === normalizeEntityName(c.customerName)
+          );
 
       // Immediately deduct from React funds and remove from fund transactions
       let targetFundId = payment.fundId;
@@ -2396,11 +2428,11 @@ export default function App() {
 
       // Find affected contracts and recalculate balances
       const affectedContracts = contracts.filter((c) =>
-        paymentsToDelete.some(
-          (p) =>
-            (p.contractId && c.id && String(p.contractId).trim() === String(c.id).trim()) ||
-            (p.customerName && c.customerName && normalizeEntityName(p.customerName) === normalizeEntityName(c.customerName))
-        )
+        paymentsToDelete.some((p) => {
+          const pCid = p.contractId ? String(p.contractId).trim() : '';
+          if (pCid) return Boolean(c.id && String(c.id).trim() === pCid);
+          return Boolean(p.customerName && c.customerName && normalizeEntityName(p.customerName) === normalizeEntityName(c.customerName));
+        })
       );
 
       if (affectedContracts.length > 0) {
@@ -2444,7 +2476,7 @@ export default function App() {
           const list = customerLists.find((l) => l.id === c?.listId || (l.name && c?.listName && normalizeEntityName(l.name) === normalizeEntityName(c?.listName)));
           tFundId = list?.fundId;
         }
-        if (!tFundId && p.customerName) {
+        if (!tFundId && !(p.contractId && String(p.contractId).trim()) && p.customerName) {
           const c = contracts.find((ct) => ct.customerName && normalizeEntityName(ct.customerName) === normalizeEntityName(p.customerName));
           const list = customerLists.find((l) => l.id === c?.listId || (l.name && c?.listName && normalizeEntityName(l.name) === normalizeEntityName(c?.listName)));
           tFundId = list?.fundId;
@@ -2550,15 +2582,17 @@ export default function App() {
         );
       } else {
         const id = `contract_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
+        const maxRecNum = contracts.reduce((m, c) => Math.max(m, Number(c.recordNumber) || 0), 0);
         const newContract: InstallmentContract = {
           ...finalData,
           id,
+          recordNumber: finalData.recordNumber || (maxRecNum + 1),
           totalPaid: 0,
           createdAt: new Date().toISOString(),
         } as InstallmentContract;
 
         knownContractIdsRef.current.add(id);
-        setContracts((prev) => [newContract, ...prev]);
+        setContracts((prev) => assignListOrderedRecordNumbers([newContract, ...prev], customerLists));
         await addContractToFirestore(newContract, quantityDeducted);
 
         const priceFmt = Number(newContract.totalPrice || 0).toLocaleString('en-US');
@@ -2601,6 +2635,9 @@ export default function App() {
 
   const handleMoveCustomer = async (contractId: string, newListId: string, newListName: string) => {
     try {
+      setContracts((prev) =>
+        prev.map((c) => (c.id === contractId ? { ...c, listId: newListId, listName: newListName } : c))
+      );
       await updateContractInFirestore(contractId, {
         listId: newListId,
         listName: newListName,
@@ -2658,6 +2695,130 @@ export default function App() {
     } catch (err) {
       console.error('Failed to import data:', err);
     }
+  };
+
+  // Non-destructive Excel / CSV import (appends customers + first payment dated today)
+  const handleImportExcelRows = async ({
+    rows,
+    listId,
+    listName,
+  }: {
+    rows: ParsedImportRow[];
+    listId: string;
+    listName: string;
+  }) => {
+    if (!isAdmin) {
+      showToast(isAr ? 'عذراً، استيراد الملفات مخصص للمدير فقط' : 'Import is restricted to Admin only');
+      return;
+    }
+    if (!rows || rows.length === 0) return;
+
+    const todayDate = getLocalDateString();
+    const nowIso = new Date().toISOString();
+    const repName = effectiveRep?.name || currentRep?.name || 'المدير';
+    const matchedList = customerLists.find(
+      (l) => (listId && l.id === listId) || (listName && l.name === listName)
+    );
+    const resolvedFundId = matchedList?.fundId || funds[0]?.id || undefined;
+    const batchStamp = Date.now();
+
+    const newContracts: InstallmentContract[] = [];
+    const newPayments: PaymentRecord[] = [];
+
+    let nextRecNum = contracts.reduce((m, c) => Math.max(m, Number(c.recordNumber) || 0), 0) + 1;
+
+    rows.forEach((row, idx) => {
+      const randSuffix = Math.random().toString(36).substring(2, 7);
+      const contractId = `contract_${batchStamp}_${idx}_${randSuffix}`;
+      const paid = Math.max(0, Number(row.paidAmount) || 0);
+      const totalPrice = Math.max(0, Number(row.totalPrice) || 0);
+      const effectiveTotalPaid = totalPrice > 0 ? Math.min(totalPrice, paid) : paid;
+      const remainingBalance = Math.max(0, totalPrice - paid);
+      const status: 'active' | 'completed' = remainingBalance === 0 && totalPrice > 0 ? 'completed' : 'active';
+
+      const contractObj: InstallmentContract = {
+        id: contractId,
+        recordNumber: nextRecNum++,
+        customerName: row.customerName,
+        customerPhone: row.customerPhone || '',
+        customerAddress: '',
+        itemName: row.itemName || '',
+        itemQuantity: 1,
+        purchasePrice: 0,
+        listId: listId || undefined,
+        listName: listName || undefined,
+        totalPrice,
+        advancePayment: 0,
+        dailyInstallment: Math.max(0, Number(row.dailyInstallment) || 0),
+        remainingBalance,
+        totalPaid: effectiveTotalPaid,
+        startDate: todayDate,
+        lastPaymentDate: paid > 0 ? todayDate : undefined,
+        status,
+        repName,
+        createdAt: new Date(batchStamp + idx).toISOString(),
+        completedAt: status === 'completed' ? nowIso : null,
+      };
+      newContracts.push(contractObj);
+      knownContractIdsRef.current.add(contractId);
+
+      if (paid > 0) {
+        const payId = `pay_${batchStamp}_${idx}_${randSuffix}`;
+        const payObj: PaymentRecord = {
+          id: payId,
+          contractId,
+          customerName: row.customerName,
+          amountPaid: paid,
+          amount: paid,
+          paymentDate: todayDate,
+          repName,
+          note: 'دفعة أولى (استيراد ملف)',
+          fundId: resolvedFundId,
+          totalPaidSnapshot: effectiveTotalPaid,
+          remainingBalanceSnapshot: remainingBalance,
+          createdAt: nowIso,
+        };
+        newPayments.push(payObj);
+        knownPaymentIdsRef.current.add(payId);
+      }
+    });
+
+    // Update React state immediately so newly imported rows & today's payments appear right away
+    setContracts((prev) => [...newContracts, ...prev]);
+    if (newPayments.length > 0) {
+      setPayments((prev) => [...newPayments, ...prev]);
+      if (resolvedFundId) {
+        const totalPaidSum = newPayments.reduce((s, p) => s + (Number(p.amountPaid) || 0), 0);
+        setFunds((prev) =>
+          prev.map((f) =>
+            f.id === resolvedFundId ? { ...f, balance: (Number(f.balance) || 0) + totalPaidSum } : f
+          )
+        );
+        const newFts: FundTransaction[] = newPayments.map((p) => ({
+          id: `ft_pay_${p.id}`,
+          fundId: resolvedFundId,
+          type: 'installment',
+          amount: p.amountPaid,
+          note: `تسديد قسط زبون: ${p.customerName || ''}`,
+          repName: p.repName || repName,
+          createdAt: nowIso,
+        }));
+        setFundTransactions((prev) => [...newFts, ...prev]);
+      }
+    }
+
+    const res = await importExcelContractsAndPayments(newContracts, newPayments);
+    if (listId && selectedListId !== 'all' && selectedListId !== listId) {
+      handleSelectListId(listId);
+    }
+
+    showToast(
+      isAr
+        ? res.syncedOnline
+          ? `تم استيراد ${res.contractsCount} زبون وتسجيل ${res.paymentsCount} دفعة أولى بتاريخ اليوم بنجاح!`
+          : `تم استيراد ${res.contractsCount} زبون محلياً وسيتم رفعهم تلقائياً فور توفر الإنترنت`
+        : `Imported ${res.contractsCount} customers and ${res.paymentsCount} initial payments!`
+    );
   };
 
   // Representative Management Handlers
@@ -2833,7 +2994,13 @@ export default function App() {
       }
 
       if (activeFilter === 'dueToday') {
-        if (c.status === 'completed' || payments.some(p => (p.contractId === c.id || p.customerName === c.customerName) && p.paymentDate === todayStr)) {
+        const paidTodayForContract = payments.some((p) => {
+          if (p.paymentDate !== todayStr) return false;
+          const pCid = p.contractId ? String(p.contractId).trim() : '';
+          if (pCid) return pCid === String(c.id).trim();
+          return Boolean(p.customerName && normalizeEntityName(p.customerName) === normalizeEntityName(c.customerName));
+        });
+        if (c.status === 'completed' || paidTodayForContract) {
           continue;
         }
       } else if (activeFilter === 'active') {
@@ -2883,9 +3050,14 @@ export default function App() {
         }
       }
 
-      // 3. Fallback to natural numerical order (karbala-1-1, karbala-1-2, ...)
+      // 3. Fallback to natural numerical order (karbala-1-1, karbala-1-2, ...) or list-ordered recordNumber
       if (a.naturalNum !== null && b.naturalNum !== null) {
         return a.naturalNum - b.naturalNum;
+      }
+      const recA = a.contract.recordNumber ?? 999999;
+      const recB = b.contract.recordNumber ?? 999999;
+      if (recA !== recB) {
+        return recA - recB;
       }
       return 0;
     });
@@ -3525,11 +3697,13 @@ export default function App() {
     }
 
     try {
-      const contract = contractsWithLiveBalances.find(
-        (c) => c.id === conflict.contractId || normalizeEntityName(c.customerName) === normalizeEntityName(conflict.customerName)
-      ) || contracts.find(
-        (c) => c.id === conflict.contractId || normalizeEntityName(c.customerName) === normalizeEntityName(conflict.customerName)
-      );
+      const conflictCid = conflict.contractId ? String(conflict.contractId).trim() : '';
+      const contract =
+        (conflictCid
+          ? (contractsWithLiveBalances.find((c) => c.id === conflictCid) || contracts.find((c) => c.id === conflictCid))
+          : undefined) ||
+        contractsWithLiveBalances.find((c) => normalizeEntityName(c.customerName) === normalizeEntityName(conflict.customerName)) ||
+        contracts.find((c) => normalizeEntityName(c.customerName) === normalizeEntityName(conflict.customerName));
 
       if (!contract) {
         showToast(isAr ? 'عفواً، لم يتم العثور على عقد الزبون المرتبط بهذا التعارض' : 'Customer contract not found for this conflict');
@@ -3537,7 +3711,12 @@ export default function App() {
       }
 
       const netFinanced = Math.max(0, (Number(contract.totalPrice) || 0) - (Number(contract.advancePayment) || 0));
-      const currentContractPayments = payments.filter((p) => p.contractId === contract.id || normalizeEntityName(p.customerName) === normalizeEntityName(contract.customerName));
+      const contractIdTrim = String(contract.id || '').trim();
+      const currentContractPayments = payments.filter((p) => {
+        const pCid = p.contractId ? String(p.contractId).trim() : '';
+        if (pCid) return pCid === contractIdTrim;
+        return Boolean(p.customerName && normalizeEntityName(p.customerName) === normalizeEntityName(contract.customerName));
+      });
       const currentPaidSum = currentContractPayments.reduce((s, p) => s + (Number(p.amountPaid ?? p.amount ?? (p as any).amount_paid) || 0), 0);
       const trueRemaining = Math.max(0, netFinanced - currentPaidSum);
 
@@ -3579,7 +3758,7 @@ export default function App() {
 
         setContracts((prev) =>
           prev.map((c) =>
-            c.id === contract.id || normalizeEntityName(c.customerName) === normalizeEntityName(contract.customerName)
+            c.id === contract.id
               ? {
                   ...c,
                   totalPaid: newTotalPaid,
@@ -3651,9 +3830,12 @@ export default function App() {
     }
 
     try {
-      const targetContract = contractsWithLiveBalances.find(
-        (c) => c.id === contractId || (customerName && normalizeEntityName(c.customerName) === normalizeEntityName(customerName))
-      );
+      const targetCid = contractId ? String(contractId).trim() : '';
+      const targetContract =
+        (targetCid ? contractsWithLiveBalances.find((c) => c.id === targetCid) : undefined) ||
+        (customerName
+          ? contractsWithLiveBalances.find((c) => normalizeEntityName(c.customerName) === normalizeEntityName(customerName))
+          : undefined);
 
       if (!targetContract) {
         showToast(isAr ? 'لم يتم العثور على عقد الزبون' : 'Customer contract not found');
@@ -3663,8 +3845,10 @@ export default function App() {
       // Check if there is a pending conflict for this contract
       const pendingConflict = paymentConflicts.find(
         (c) =>
-          (c.contractId === targetContract.id || normalizeEntityName(c.customerName) === normalizeEntityName(targetContract.customerName)) &&
-          c.status === 'pending_review'
+          c.status === 'pending_review' &&
+          (c.contractId
+            ? c.contractId === targetContract.id
+            : normalizeEntityName(c.customerName) === normalizeEntityName(targetContract.customerName))
       );
 
       if (pendingConflict) {
@@ -3673,11 +3857,12 @@ export default function App() {
       }
 
       // Find all payments for this contract
-      const contractPayments = payments.filter(
-        (p) =>
-          (p.contractId && p.contractId === targetContract.id) ||
-          (p.customerName && normalizeEntityName(p.customerName) === normalizeEntityName(targetContract.customerName))
-      );
+      const targetContractIdTrim = String(targetContract.id || '').trim();
+      const contractPayments = payments.filter((p) => {
+        const pCid = p.contractId ? String(p.contractId).trim() : '';
+        if (pCid) return pCid === targetContractIdTrim;
+        return Boolean(p.customerName && normalizeEntityName(p.customerName) === normalizeEntityName(targetContract.customerName));
+      });
 
       if (contractPayments.length === 0) {
         showToast(isAr ? 'لا توجد دفعات مسجلة لهذا العقد' : 'No payments found for this contract');
@@ -4628,13 +4813,23 @@ export default function App() {
         {activeTab === 'customers' && (
           <div className="space-y-3">
             {searchQuery ? (
-              <div className="flex items-center justify-between px-1 text-xs font-bold">
+              <div className="flex items-center justify-between gap-2 px-1 text-xs font-bold flex-wrap">
                 <span className="text-[10px] text-amber-600 dark:text-amber-400 font-extrabold bg-amber-50 dark:bg-amber-950/50 px-2 py-0.5 rounded-lg border border-amber-200 dark:border-amber-800">
                   {isAr ? `نتائج البحث عن: "${searchQuery}"` : `Search: "${searchQuery}"`}
                 </span>
+                {isAdmin && (
+                  <button
+                    type="button"
+                    onClick={() => setIsImportExcelModalOpen(true)}
+                    className="inline-flex items-center gap-1 text-[10px] font-extrabold text-emerald-700 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/50 hover:bg-emerald-100 dark:hover:bg-emerald-900/60 px-2.5 py-1 rounded-lg border border-emerald-200 dark:border-emerald-800 transition-colors cursor-pointer"
+                  >
+                    <FileSpreadsheet className="w-3.5 h-3.5 shrink-0" />
+                    <span>{isAr ? 'استيراد Excel / CSV' : 'Import Excel / CSV'}</span>
+                  </button>
+                )}
               </div>
             ) : (
-              <div className="flex items-center justify-between px-1 text-xs font-bold">
+              <div className="flex items-center justify-between gap-2 px-1 text-xs font-bold flex-wrap">
                 <span className="inline-flex items-center gap-1 text-[10px] text-emerald-700 dark:text-emerald-300 font-extrabold bg-emerald-50 dark:bg-emerald-950/50 px-2 py-0.5 rounded-lg border border-emerald-200 dark:border-emerald-800">
                   <MapPin className="w-3 h-3 shrink-0" />
                   <span>
@@ -4645,15 +4840,27 @@ export default function App() {
                         : (isAr ? 'اضغط تحديث الموقع لترتيب الأقرب' : 'Tap Refresh GPS to sort nearest')}
                   </span>
                 </span>
-                <button
-                  type="button"
-                  onClick={() => refreshUserLocationForSort(true)}
-                  disabled={isRefreshingUserLoc}
-                  className="inline-flex items-center gap-1 text-[10px] font-extrabold text-teal-700 dark:text-teal-300 bg-teal-50 dark:bg-teal-950/50 hover:bg-teal-100 dark:hover:bg-teal-900/60 px-2 py-0.5 rounded-lg border border-teal-200 dark:border-teal-800 transition-colors cursor-pointer disabled:opacity-60"
-                >
-                  <LocateFixed className={`w-3 h-3 ${isRefreshingUserLoc ? 'animate-spin' : ''}`} />
-                  <span>{isAr ? 'تحديث الموقع' : 'Refresh GPS'}</span>
-                </button>
+                <div className="flex items-center gap-1.5">
+                  {isAdmin && (
+                    <button
+                      type="button"
+                      onClick={() => setIsImportExcelModalOpen(true)}
+                      className="inline-flex items-center gap-1 text-[10px] font-extrabold text-emerald-700 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/50 hover:bg-emerald-100 dark:hover:bg-emerald-900/60 px-2.5 py-0.5 rounded-lg border border-emerald-200 dark:border-emerald-800 transition-colors cursor-pointer"
+                    >
+                      <FileSpreadsheet className="w-3 h-3 shrink-0" />
+                      <span>{isAr ? 'استيراد Excel / CSV' : 'Import Excel / CSV'}</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => refreshUserLocationForSort(true)}
+                    disabled={isRefreshingUserLoc}
+                    className="inline-flex items-center gap-1 text-[10px] font-extrabold text-teal-700 dark:text-teal-300 bg-teal-50 dark:bg-teal-950/50 hover:bg-teal-100 dark:hover:bg-teal-900/60 px-2 py-0.5 rounded-lg border border-teal-200 dark:border-teal-800 transition-colors cursor-pointer disabled:opacity-60"
+                  >
+                    <LocateFixed className={`w-3 h-3 ${isRefreshingUserLoc ? 'animate-spin' : ''}`} />
+                    <span>{isAr ? 'تحديث الموقع' : 'Refresh GPS'}</span>
+                  </button>
+                </div>
               </div>
             )}
 
@@ -4711,6 +4918,7 @@ export default function App() {
                   setEditingContract(null);
                   setIsFormModalOpen(true);
                 }}
+                onOpenImportExcel={isAdmin ? () => setIsImportExcelModalOpen(true) : undefined}
                 onClearSearch={() => setSearchQuery('')}
               />
             )}
@@ -4806,6 +5014,16 @@ export default function App() {
         onDeleteInventoryItem={handleDeleteInventoryItem}
       />
 
+      <ImportExcelModal
+        isOpen={isAdmin && isImportExcelModalOpen}
+        onClose={() => setIsImportExcelModalOpen(false)}
+        lang={lang}
+        customerLists={customerLists}
+        defaultListId={selectedListId !== 'all' ? selectedListId : customerLists[0]?.id}
+        currentRep={effectiveRep}
+        onConfirmImport={handleImportExcelRows}
+      />
+
       <InventoryModal
         isOpen={isInventoryModalOpen}
         onClose={() => setIsInventoryModalOpen(false)}
@@ -4827,22 +5045,26 @@ export default function App() {
         customerFilterId={customerPaymentsFilter}
         payments={
           customerPaymentsFilter
-            ? payments.filter((p) => {
-                if (p.contractId && String(p.contractId).trim() === String(customerPaymentsFilter).trim()) return true;
+            ? (() => {
+                const filterTrim = String(customerPaymentsFilter).trim();
                 const normFilter = normalizeEntityName(customerPaymentsFilter);
-                if (p.customerName && normFilter && normalizeEntityName(p.customerName) === normFilter) return true;
-                const targetC = contractsWithLiveBalances.find(
-                  (c) => c.id === customerPaymentsFilter || (c.customerName && normalizeEntityName(c.customerName) === normFilter)
-                );
-                if (targetC) {
-                  if (p.contractId && String(p.contractId).trim() === String(targetC.id).trim()) return true;
-                  if (p.customerName && targetC.customerName && (
-                    normalizeEntityName(p.customerName) === normalizeEntityName(targetC.customerName) ||
-                    p.customerName.trim().toLowerCase() === targetC.customerName.trim().toLowerCase()
-                  )) return true;
+                const exactContractById = contractsWithLiveBalances.find((c) => String(c.id).trim() === filterTrim);
+                if (exactContractById) {
+                  const targetCid = String(exactContractById.id).trim();
+                  const targetNorm = normalizeEntityName(exactContractById.customerName);
+                  return payments.filter((p) => {
+                    const pCid = p.contractId ? String(p.contractId).trim() : '';
+                    if (pCid) return pCid === targetCid;
+                    return Boolean(p.customerName && targetNorm && normalizeEntityName(p.customerName) === targetNorm);
+                  });
                 }
-                return false;
-              })
+                return payments.filter((p) => {
+                  const pCid = p.contractId ? String(p.contractId).trim() : '';
+                  if (pCid && pCid === filterTrim) return true;
+                  if (p.customerName && normFilter && normalizeEntityName(p.customerName) === normFilter) return true;
+                  return false;
+                });
+              })()
             : payments
         }
         contracts={contractsWithLiveBalances}

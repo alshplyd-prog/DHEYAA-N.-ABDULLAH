@@ -54,11 +54,17 @@ export function getPaymentReceiptBalances(
   const normCustomerName = contract.customerName ? normalizeEntityName(contract.customerName) : '';
   const safePayments = Array.isArray(allPayments) ? allPayments.filter(Boolean) : [];
 
-  // Filter payments belonging to this contract
+  // Filter payments belonging strictly to this contract
+  const targetContractId = contract.id ? String(contract.id).trim() : '';
   const contractPayments = safePayments.filter((p) => {
     if (!p) return false;
-    if (p.contractId && contract.id && p.contractId === contract.id) return true;
-    if (p.customerName && normCustomerName && normalizeEntityName(p.customerName) === normCustomerName) return true;
+    const pCid = p.contractId ? String(p.contractId).trim() : '';
+    if (pCid) {
+      return Boolean(targetContractId && pCid === targetContractId);
+    }
+    if (p.customerName && normCustomerName && normalizeEntityName(p.customerName) === normCustomerName) {
+      return true;
+    }
     return false;
   });
 

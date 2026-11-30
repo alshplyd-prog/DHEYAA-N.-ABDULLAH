@@ -52,6 +52,7 @@ export interface SearchScoreResult<T> {
  */
 export function calculateCustomerSearchScore(
   contract: {
+    recordNumber?: number | null;
     customerName?: string;
     customerPhone?: string;
     itemName?: string;
@@ -65,6 +66,17 @@ export function calculateCustomerSearchScore(
 
   const normQ = normalizeArabicText(rawQuery);
   if (!normQ) return 1;
+
+  const rawRecQuery = rawQuery.trim().replace(/^#/, '').trim();
+  if (contract.recordNumber != null && contract.recordNumber > 0 && /^\d+$/.test(rawRecQuery)) {
+    const recStr = String(contract.recordNumber);
+    if (recStr === rawRecQuery) {
+      return 12000;
+    }
+    if (recStr.startsWith(rawRecQuery)) {
+      return 4800;
+    }
+  }
 
   const rawPhoneQ = normalizePhone(rawQuery);
 
@@ -151,6 +163,7 @@ export function calculateCustomerSearchScore(
  * Generic customer search filter & priority sorter
  */
 export function filterAndSortByCustomerSearch<T extends {
+  recordNumber?: number | null;
   customerName?: string;
   customerPhone?: string;
   itemName?: string;

@@ -174,23 +174,33 @@ export const ContractCard: React.FC<ContractCardProps> = ({
       </div>
 
       {/* Customer Header Info */}
-      <div className="flex items-center justify-between gap-2">
-        <div className="min-w-0 flex-1">
-          <h3 className="text-xs sm:text-[13px] font-bold text-slate-900 dark:text-slate-100 break-words leading-snug">
+      <div className="space-y-1">
+        <div className="flex items-center justify-between gap-2">
+          <h3 className="text-xs sm:text-[13px] font-bold text-slate-900 dark:text-slate-100 break-words leading-snug min-w-0 flex-1">
             {contract.customerName}
           </h3>
-          <p className="text-[10px] text-slate-500 dark:text-slate-400 font-semibold truncate mt-0.5">
+          <div className="text-left shrink-0 dir-ltr">
+            <a
+              href={`tel:${contract.customerPhone}`}
+              onClick={(e) => e.stopPropagation()}
+              className="text-[10px] sm:text-[11px] font-bold text-blue-600 dark:text-blue-400 bg-blue-50 dark:bg-blue-950/60 px-2 py-0.5 sm:py-1 rounded-lg border border-blue-200 dark:border-blue-800 hover:bg-blue-100 transition-colors inline-block"
+            >
+              {contract.customerPhone}
+            </a>
+          </div>
+        </div>
+        <div className="flex items-center justify-between gap-2">
+          <p className="text-[10px] text-slate-500 dark:text-slate-400 font-semibold truncate min-w-0 flex-1">
             {contract.customerAddress || (isAr ? 'العنوان: غير محدد' : 'No address')}
           </p>
-        </div>
-        <div className="text-left shrink-0 dir-ltr">
-          <a
-            href={`tel:${contract.customerPhone}`}
-            onClick={(e) => e.stopPropagation()}
-            className="text-[10px] sm:text-[11px] font-bold text-blue-600 dark:text-blue-400 bg-blue-50 dark:bg-blue-950/60 px-2 py-0.5 sm:py-1 rounded-lg border border-blue-200 dark:border-blue-800 hover:bg-blue-100 transition-colors inline-block"
-          >
-            {contract.customerPhone}
-          </a>
+          {contract.recordNumber != null && contract.recordNumber > 0 && (
+            <span
+              className="text-[10px] font-extrabold px-1.5 py-0.5 rounded-md bg-slate-100 dark:bg-slate-700/80 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-600 shrink-0 font-mono dir-ltr leading-none"
+              title={isAr ? `رقم السجل: ${contract.recordNumber}` : `Record #${contract.recordNumber}`}
+            >
+              {isAr ? `سجل #${contract.recordNumber}` : `#${contract.recordNumber}`}
+            </span>
+          )}
         </div>
       </div>
 

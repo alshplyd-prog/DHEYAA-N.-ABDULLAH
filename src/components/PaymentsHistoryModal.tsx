@@ -122,17 +122,33 @@ export const PaymentsHistoryModal: React.FC<PaymentsHistoryModalProps> = ({
   const canDelete = isAdmin || currentRep?.canDelete === true;
   const canSelectPayments = canDelete || canEditPayment;
 
-  // Map contract to fast lookup
-  const contractMap = new Map<string, InstallmentContract>();
+  // Separate ID lookup from Name lookup so a payment with contractId NEVER falls back to a same-name contract
+  const contractByIdMap = new Map<string, InstallmentContract>();
+  const contractByNameMap = new Map<string, InstallmentContract>();
   (contracts || []).forEach((c) => {
     if (!c) return;
-    if (c.id) contractMap.set(c.id, c);
+    if (c.id) contractByIdMap.set(String(c.id).trim(), c);
     if (c.customerName) {
-      contractMap.set(c.customerName, c);
+      if (!contractByNameMap.has(c.customerName)) {
+        contractByNameMap.set(c.customerName, c);
+      }
       const norm = normalizeEntityName(c.customerName);
-      if (norm) contractMap.set(norm, c);
+      if (norm && !contractByNameMap.has(norm)) {
+        contractByNameMap.set(norm, c);
+      }
     }
   });
+
+  const resolveContractForPayment = (p: PaymentRecord): InstallmentContract | null => {
+    const pCid = p.contractId ? String(p.contractId).trim() : '';
+    if (pCid) {
+      return contractByIdMap.get(pCid) || null;
+    }
+    if (p.customerName) {
+      return contractByNameMap.get(p.customerName) || contractByNameMap.get(normalizeEntityName(p.customerName)) || null;
+    }
+    return null;
+  };
 
   const listMap = new Map<string, CustomerList>();
   (customerLists || []).forEach((l) => {
@@ -144,11 +160,10 @@ export const PaymentsHistoryModal: React.FC<PaymentsHistoryModalProps> = ({
   // Filter logic
   const filtered = safePayments.filter((p) => {
     if (!p) return false;
+    const contract = resolveContractForPayment(p);
+
     // 1. List filter
     if (filterListId !== 'all') {
-      const contract = (p.contractId ? contractMap.get(p.contractId) : null) || 
-                       (p.customerName ? contractMap.get(p.customerName) : null) ||
-                       (p.customerName ? contractMap.get(normalizeEntityName(p.customerName)) : null);
       if (!contract || contract.listId !== filterListId) {
         return false;
       }
@@ -165,14 +180,16 @@ export const PaymentsHistoryModal: React.FC<PaymentsHistoryModalProps> = ({
     // 3. Search query filter
     if (filterQuery && filterQuery.trim()) {
       const q = filterQuery.trim().toLowerCase();
-      const contract = (p.contractId ? contractMap.get(p.contractId) : null) || 
-                       (p.customerName ? contractMap.get(p.customerName) : null) ||
-                       (p.customerName ? contractMap.get(normalizeEntityName(p.customerName)) : null);
+      const numericQ = q.replace(/^#/, '');
       const custName = p.customerName || contract?.customerName || '';
       const matchCustomer = custName.toLowerCase().includes(q);
       const matchNote = p.note && (p.note || '').toLowerCase().includes(q);
       const matchRep = p.repName && (p.repName || '').toLowerCase().includes(q);
-      if (!matchCustomer && !matchNote && !matchRep) return false;
+      const matchRecordNum =
+        Boolean(numericQ && /^\d+$/.test(numericQ)) &&
+        contract?.recordNumber != null &&
+        String(contract.recordNumber) === numericQ;
+      if (!matchCustomer && !matchNote && !matchRep && !matchRecordNum) return false;
     }
 
     return true;
@@ -237,11 +254,12 @@ export const PaymentsHistoryModal: React.FC<PaymentsHistoryModalProps> = ({
   const totalSum = filtered.reduce((sum, p) => sum + (Number(p.amountPaid ?? (p as any).amount ?? 0) || 0), 0);
 
   const normFilterId = normalizeEntityName(customerFilterId);
+  const filterIdTrim = customerFilterId ? String(customerFilterId).trim() : '';
   const activeContract = customerFilterId
-    ? contracts.find(
+    ? contractByIdMap.get(filterIdTrim) ||
+      contracts.find(
         (c) =>
           c && (
-            c.id === customerFilterId ||
             c.customerName === customerFilterId ||
             (c.customerName && normalizeEntityName(c.customerName) === normFilterId)
           )
@@ -291,8 +309,13 @@ export const PaymentsHistoryModal: React.FC<PaymentsHistoryModalProps> = ({
         {/* Filters Bar or Customer Info Header */}
         {customerFilterId ? (
           <div className="p-3 bg-teal-50/80 dark:bg-teal-950/40 border-b border-teal-200 dark:border-teal-800 flex flex-wrap items-center justify-between gap-2 text-xs font-black text-teal-900 dark:text-teal-100">
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-2 flex-wrap">
               <span className="w-2.5 h-2.5 rounded-full bg-teal-500 animate-pulse" />
+              {activeContract?.recordNumber != null && activeContract.recordNumber > 0 && (
+                <span className="px-2 py-0.5 rounded-md bg-white/80 dark:bg-slate-800 text-teal-800 dark:text-teal-200 border border-teal-300 dark:border-teal-700 font-mono text-[11px] font-black dir-ltr">
+                  {isAr ? `سجل #${activeContract.recordNumber}` : `#${activeContract.recordNumber}`}
+                </span>
+              )}
               <span>
                 {isAr
                   ? `التسديدات الخاصة بالزبون: ${activeContract?.customerName || payments[0]?.customerName || customerFilterId || 'المحدد'}`
@@ -421,7 +444,7 @@ export const PaymentsHistoryModal: React.FC<PaymentsHistoryModalProps> = ({
                   type="text"
                   value={filterQuery}
                   onChange={(e) => setFilterQuery(e.target.value)}
-                  placeholder={isAr ? 'بحث عن اسم زبون، ملاحظة...' : 'Search...'}
+                  placeholder={isAr ? 'بحث بالاسم، رقم السجل (#)، ملاحظة...' : 'Search name, #record, note...'}
                   className="w-full bg-transparent font-semibold text-slate-800 dark:text-slate-200 focus:outline-none placeholder:text-slate-400 text-[11px]"
                 />
               </div>
@@ -666,9 +689,7 @@ export const PaymentsHistoryModal: React.FC<PaymentsHistoryModalProps> = ({
                 <tbody className="divide-y divide-slate-100 dark:divide-slate-800 font-semibold text-slate-800 dark:text-slate-200">
                   {filtered.map((p) => {
                     const isDeletingThis = deletingPaymentId === p.id;
-                    const contract = (p.contractId ? contractMap.get(p.contractId) : null) || 
-                                     (p.customerName ? contractMap.get(p.customerName) : null) ||
-                                     (p.customerName ? contractMap.get(normalizeEntityName(p.customerName)) : null);
+                    const contract = resolveContractForPayment(p);
                     const listName = contract?.listName || (contract?.listId ? listMap.get(contract.listId)?.name : '');
                     const customerDisplayName = p.customerName || contract?.customerName || (isAr ? 'غير محدد' : 'Unassigned');
 
@@ -734,7 +755,14 @@ export const PaymentsHistoryModal: React.FC<PaymentsHistoryModalProps> = ({
 
                         {/* Customer */}
                         <td className="py-2.5 px-3.5 font-bold text-slate-900 dark:text-slate-100 whitespace-nowrap">
-                          {customerDisplayName}
+                          <div className="flex items-center gap-1.5">
+                            {contract?.recordNumber != null && contract.recordNumber > 0 && (
+                              <span className="text-[10px] font-black px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-700 text-slate-700 dark:text-slate-200 font-mono dir-ltr shrink-0">
+                                #{contract.recordNumber}
+                              </span>
+                            )}
+                            <span>{customerDisplayName}</span>
+                          </div>
                         </td>
 
                         {/* Amount (NO + sign) */}
@@ -888,7 +916,11 @@ export const PaymentsHistoryModal: React.FC<PaymentsHistoryModalProps> = ({
                     {isAr ? 'اسم الزبون:' : 'Customer:'}
                   </span>
                   <span className="font-black text-slate-800 dark:text-slate-100">
-                    {editingPayment.customerName || contractMap.get(editingPayment.contractId)?.customerName || (isAr ? 'غير محدد' : 'Unassigned')}
+                    {(() => {
+                      const editContract = resolveContractForPayment(editingPayment);
+                      const recPrefix = editContract?.recordNumber ? `#${editContract.recordNumber} - ` : '';
+                      return `${recPrefix}${editingPayment.customerName || editContract?.customerName || (isAr ? 'غير محدد' : 'Unassigned')}`;
+                    })()}
                   </span>
                 </div>
 

@@ -1,5 +1,5 @@
 import React from 'react';
-import { ShoppingBag, Plus } from 'lucide-react';
+import { ShoppingBag, Plus, FileSpreadsheet } from 'lucide-react';
 import { Language } from '../types';
 
 interface EmptyStateProps {
@@ -7,6 +7,7 @@ interface EmptyStateProps {
   lang: Language;
   onOpenAddModal: () => void;
   onClearSearch: () => void;
+  onOpenImportExcel?: () => void;
   canSell?: boolean;
 }
 
@@ -15,6 +16,7 @@ export const EmptyState: React.FC<EmptyStateProps> = ({
   lang,
   onOpenAddModal,
   onClearSearch,
+  onOpenImportExcel,
   canSell = false,
 }) => {
   const isAr = lang === 'ar';
@@ -40,10 +42,10 @@ export const EmptyState: React.FC<EmptyStateProps> = ({
             : `No clients matched "${searchQuery}". Try searching with different terms.`
           : isAr
             ? (canSell
-                ? 'اضغط على زر (بيع جديد) لإضافة أول زبون ومبيع بالتقسيط اليومي.'
+                ? 'اضغط على زر (تسجيل بيع جديد) أو استورد ملف Excel / CSV لإضافة الزبائن.'
                 : 'لا توجد عقود أو زبائن مسجلين ضمن هذه القائمة حالياً.')
             : (canSell
-                ? 'Click the add button to record your first client and daily installment sale.'
+                ? 'Click add or import an Excel / CSV file to record clients.'
                 : 'No contracts or customers registered in this list currently.')}
       </p>
 
@@ -55,13 +57,24 @@ export const EmptyState: React.FC<EmptyStateProps> = ({
           {isAr ? 'مسح تصفية البحث' : 'Clear Search'}
         </button>
       ) : canSell ? (
-        <button
-          onClick={onOpenAddModal}
-          className="flex items-center gap-2 px-5 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold shadow-md transition-all cursor-pointer"
-        >
-          <Plus className="w-4 h-4" />
-          <span>{isAr ? 'تسجيل بيع جديد' : 'Add First Installment Sale'}</span>
-        </button>
+        <div className="flex flex-wrap items-center justify-center gap-2">
+          <button
+            onClick={onOpenAddModal}
+            className="flex items-center gap-2 px-5 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold shadow-md transition-all cursor-pointer"
+          >
+            <Plus className="w-4 h-4" />
+            <span>{isAr ? 'تسجيل بيع جديد' : 'Add First Installment Sale'}</span>
+          </button>
+          {onOpenImportExcel && (
+            <button
+              onClick={onOpenImportExcel}
+              className="flex items-center gap-2 px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold shadow-md transition-all cursor-pointer"
+            >
+              <FileSpreadsheet className="w-4 h-4" />
+              <span>{isAr ? 'استيراد Excel / CSV' : 'Import Excel / CSV'}</span>
+            </button>
+          )}
+        </div>
       ) : null}
     </div>
   );

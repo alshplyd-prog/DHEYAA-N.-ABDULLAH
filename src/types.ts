@@ -13,6 +13,7 @@ export interface InventoryItem {
 
 export interface InstallmentContract {
   id: string;
+  recordNumber?: number;
   customerName: string;
   customerPhone: string;
   customerAddress?: string;
@@ -88,6 +89,7 @@ export interface Customer {
 export interface PaymentRecord {
   id: string;
   contractId: string;
+  recordNumber?: number;
   customerName: string;
   amountPaid: number;
   amount?: number;

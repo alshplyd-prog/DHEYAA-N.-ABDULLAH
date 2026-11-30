@@ -58,14 +58,17 @@ export function calculateCustomerStatement(
   const normalizedTargetId = normalizeEntityName(customerId);
   const normalizedTargetName = contract?.customerName ? normalizeEntityName(contract.customerName) : '';
 
+  const trimmedTargetId = String(customerId || '').trim();
+  const trimmedContractId = contract?.id ? String(contract.id).trim() : '';
+
   for (const p of safePayments) {
     if (!p) continue;
-    const isMatch =
-      p.contractId === customerId ||
-      p.id === customerId ||
-      (contract && p.contractId === contract.id) ||
-      (p.customerName && normalizedTargetId && normalizeEntityName(p.customerName) === normalizedTargetId) ||
-      (p.customerName && normalizedTargetName && normalizeEntityName(p.customerName) === normalizedTargetName);
+    const pCid = p.contractId ? String(p.contractId).trim() : '';
+    const isMatch = pCid
+      ? pCid === trimmedTargetId || (Boolean(trimmedContractId) && pCid === trimmedContractId)
+      : p.id === customerId ||
+        (Boolean(p.customerName) && Boolean(normalizedTargetId) && normalizeEntityName(p.customerName) === normalizedTargetId) ||
+        (Boolean(p.customerName) && Boolean(normalizedTargetName) && normalizeEntityName(p.customerName) === normalizedTargetName);
 
     if (isMatch) {
       const payDate = p.paymentDate ? p.paymentDate.split('T')[0] : '';
@@ -144,12 +147,15 @@ export async function fetchCustomerSubCollectionStatement(
     const normTarget = normalizeEntityName(customerId);
     const normFallbackName = fallbackContract?.customerName ? normalizeEntityName(fallbackContract.customerName) : '';
 
+    const trimmedTarget = String(customerId || '').trim();
+    const trimmedFallbackId = fallbackContract?.id ? String(fallbackContract.id).trim() : '';
+
     fallbackPayments.forEach((p) => {
-      const isMatch =
-        p.contractId === customerId ||
-        (fallbackContract && p.contractId === fallbackContract.id) ||
-        (p.customerName && normTarget && normalizeEntityName(p.customerName) === normTarget) ||
-        (p.customerName && normFallbackName && normalizeEntityName(p.customerName) === normFallbackName);
+      const pCid = p?.contractId ? String(p.contractId).trim() : '';
+      const isMatch = pCid
+        ? pCid === trimmedTarget || (Boolean(trimmedFallbackId) && pCid === trimmedFallbackId)
+        : (Boolean(p?.customerName) && Boolean(normTarget) && normalizeEntityName(p.customerName) === normTarget) ||
+          (Boolean(p?.customerName) && Boolean(normFallbackName) && normalizeEntityName(p.customerName) === normFallbackName);
 
       if (isMatch) {
         rawDocs.push({
