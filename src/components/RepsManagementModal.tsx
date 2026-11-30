@@ -366,29 +366,37 @@ export const RepsManagementModal: React.FC<RepsManagementModalProps> = ({
                         </div>
 
                         <div className="space-y-1 flex-1 min-w-0">
-                          <div className="flex items-center gap-2 flex-wrap">
-                            <h4 className="font-extrabold text-slate-900 dark:text-slate-100 text-sm truncate">
-                              {rep.name}
-                            </h4>
-                            {isActive && (
-                              <span className="px-2 py-0.5 rounded-md text-[10px] font-black bg-indigo-600 text-white flex items-center gap-1 shrink-0">
-                                <Smartphone className="w-3 h-3" />
-                                <span>{isAr ? 'هذا الجهاز (أنت)' : 'This Device (You)'}</span>
-                              </span>
-                            )}
-                            {rep.role === 'admin' ? (
-                              <span className="px-2 py-0.5 rounded-md text-[10px] font-black bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300 border border-amber-300 dark:border-amber-700 shrink-0">
-                                {isAr ? 'مدير التطبيق' : 'Admin'}
-                              </span>
-                            ) : rep.role === 'supervisor' ? (
-                              <span className="px-2 py-0.5 rounded-md text-[10px] font-black bg-rose-100 text-rose-800 dark:bg-rose-950 dark:text-rose-300 border border-rose-300 dark:border-rose-700 shrink-0">
-                                {isAr ? 'مسؤول' : 'Supervisor'}
-                              </span>
-                            ) : (
-                              <span className="px-2 py-0.5 rounded-md text-[10px] font-black bg-slate-200 text-slate-700 dark:bg-slate-700 dark:text-slate-300 shrink-0">
-                                {isAr ? 'مندوب' : 'Sales Rep'}
-                              </span>
-                            )}
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="flex items-center gap-2 flex-wrap min-w-0">
+                              <h4 className="font-extrabold text-slate-900 dark:text-slate-100 text-sm truncate">
+                                {rep.name}
+                              </h4>
+                              {isActive && (
+                                <span className="px-2 py-0.5 rounded-md text-[10px] font-black bg-indigo-600 text-white flex items-center gap-1 shrink-0">
+                                  <Smartphone className="w-3 h-3" />
+                                  <span>{isAr ? 'هذا الجهاز (أنت)' : 'This Device (You)'}</span>
+                                </span>
+                              )}
+                              {rep.role === 'admin' ? (
+                                <span className="px-2 py-0.5 rounded-md text-[10px] font-black bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300 border border-amber-300 dark:border-amber-700 shrink-0">
+                                  {isAr ? 'مدير التطبيق' : 'Admin'}
+                                </span>
+                              ) : rep.role === 'supervisor' ? (
+                                <span className="px-2 py-0.5 rounded-md text-[10px] font-black bg-rose-100 text-rose-800 dark:bg-rose-950 dark:text-rose-300 border border-rose-300 dark:border-rose-700 shrink-0">
+                                  {isAr ? 'مسؤول' : 'Supervisor'}
+                                </span>
+                              ) : (
+                                <span className="px-2 py-0.5 rounded-md text-[10px] font-black bg-slate-200 text-slate-700 dark:bg-slate-700 dark:text-slate-300 shrink-0">
+                                  {isAr ? 'مندوب' : 'Sales Rep'}
+                                </span>
+                              )}
+                            </div>
+
+                            <ActionMenu
+                              isAr={isAr}
+                              onEdit={() => handleOpenForm(rep)}
+                              onDelete={() => setDeletingId(rep.id)}
+                            />
                           </div>
 
                           {rep.phone && (
@@ -462,12 +470,6 @@ export const RepsManagementModal: React.FC<RepsManagementModalProps> = ({
                             {isAr ? 'الدخول بهذا الحساب' : 'Switch to Account'}
                           </button>
                         )}
-
-                        <ActionMenu
-                          isAr={isAr}
-                          onEdit={() => handleOpenForm(rep)}
-                          onDelete={() => setDeletingId(rep.id)}
-                        />
                       </div>
 
                       {/* Confirm Delete Sub-box */}
