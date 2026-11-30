@@ -1,5 +1,5 @@
 {
-  "timestamp": 1796041926911,
+  "timestamp": 1796047857307,
   "contracts": [
     {
       "id": "contract_1790064700810_j6w5e",
@@ -1227,15 +1227,15 @@
       "listName": "هيثم",
       "totalPrice": 3500000,
       "advancePayment": 0,
-      "remainingBalance": 2000000,
+      "remainingBalance": 1850000,
       "dailyInstallment": 30000,
       "startDate": "2026-10-09",
       "notes": "",
       "status": "active",
-      "lastPaymentDate": "2026-11-24",
-      "totalPaid": 1500000,
+      "lastPaymentDate": "2026-11-30",
+      "totalPaid": 1650000,
       "excessAmount": 0,
-      "rawTotalPaid": 1500000,
+      "rawTotalPaid": 1650000,
       "repName": "ضياء المحاسب",
       "latitude": 31.986118,
       "longitude": 44.9214731,
@@ -1771,15 +1771,15 @@
       "listName": "هيثم",
       "totalPrice": 980000,
       "advancePayment": 0,
-      "remainingBalance": 760000,
+      "remainingBalance": 750000,
       "dailyInstallment": 10000,
       "startDate": "2026-11-04",
       "notes": "",
       "status": "active",
-      "lastPaymentDate": "2026-11-29",
-      "totalPaid": 220000,
+      "lastPaymentDate": "2026-11-30",
+      "totalPaid": 230000,
       "excessAmount": 0,
-      "rawTotalPaid": 220000,
+      "rawTotalPaid": 230000,
       "repName": "ضياء المحاسب",
       "latitude": 31.9829403,
       "longitude": 44.9213836,
@@ -2202,6 +2202,32 @@
     }
   ],
   "payments": [
+    {
+      "id": "pay_40d1d086-63f9-461f-ad6d-1b7e7d58989a",
+      "contractId": "contract_1791618917978_uc19n",
+      "customerName": "احمد حسن عبيد",
+      "amountPaid": 150000,
+      "paymentDate": "2026-11-30",
+      "repName": "هيثم",
+      "note": "",
+      "fundId": "fund_1791618782897_u79cy",
+      "updatedAt": null,
+      "createdAt": "2026-11-30T12:46:46.574Z",
+      "isEdited": false
+    },
+    {
+      "id": "pay_8910d356-69d4-497c-bc86-0b614642e856",
+      "contractId": "contract_1793855731176_w9zse",
+      "customerName": "زهراء جفات جواد",
+      "amountPaid": 10000,
+      "paymentDate": "2026-11-30",
+      "repName": "هيثم",
+      "note": "",
+      "fundId": "fund_1791618782897_u79cy",
+      "updatedAt": null,
+      "createdAt": "2026-11-30T12:39:04.356Z",
+      "isEdited": false
+    },
     {
       "id": "pay_bcb45211-4274-4348-8832-8e317e1c1bee",
       "contractId": "contract_1795811060867_a1elu",
@@ -22994,6 +23020,15 @@
       "createdAt": "2026-08-21T22:21:32.852Z"
     },
     {
+      "id": "list_1787350121291_e186z",
+      "name": "كربلاء الاولى",
+      "fundId": "fund_1787412692389_0x4u5",
+      "description": "",
+      "orderIndex": 0,
+      "receiptTemplate": "template_1",
+      "createdAt": "2026-08-22T16:44:31.734Z"
+    },
+    {
       "id": "list-1",
       "name": "كربلاء الثانية",
       "fundId": "fund_1787412701870_5rh61",
@@ -23039,15 +23074,6 @@
       "createdAt": "2026-09-21T10:40:55.564Z"
     },
     {
-      "id": "list_1787350121291_e186z",
-      "name": "كربلاء الاولى",
-      "fundId": "fund_1787412692389_0x4u5",
-      "description": "",
-      "orderIndex": 0,
-      "receiptTemplate": "template_1",
-      "createdAt": "2026-08-22T16:44:31.734Z"
-    },
-    {
       "id": "list_1791618798751_j2o66",
       "name": "هيثم",
       "fundId": "fund_1791618782897_u79cy",
@@ -23078,7 +23104,7 @@
     {
       "id": "fund_1791618782897_u79cy",
       "name": "هيثم",
-      "balance": 636000,
+      "balance": 796000,
       "description": "",
       "orderIndex": 1,
       "createdAt": "2026-10-10T07:53:02.897Z"
