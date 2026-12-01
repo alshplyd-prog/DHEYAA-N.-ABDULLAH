@@ -425,9 +425,9 @@ export async function showBrowserNotification(
   return false;
 }
 
-export async function requestExternalNotificationPermission(): Promise<boolean> {
+export async function requestExternalNotificationPermission(currentRep?: any): Promise<boolean> {
   const { requestExternalNotificationPermission: req } = await import('./capacitorPush');
-  return await req();
+  return await req(currentRep);
 }
 
 export const WEEK_DAYS_AR = [

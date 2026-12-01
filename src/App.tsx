@@ -45,7 +45,7 @@ import {
   AppointmentRecord
 } from './types';
 import { getLocalDateString, playNotificationSound, showBrowserNotification, isAppointmentDueForNotification } from './lib/dateUtils';
-import { initCapacitorPush } from './lib/capacitorPush';
+import { initCapacitorPush, registerWebPushSubscription, requestExternalNotificationPermission, isExternalNotificationEnabled } from './lib/capacitorPush';
 import { INITIAL_CONTRACTS, DEFAULT_REPS, INITIAL_FUNDS, INITIAL_CUSTOMER_LISTS, INITIAL_EMPLOYEES } from './data/initialContracts';
 import { HeaderAndStats } from './components/HeaderAndStats';
 import { ContractCard } from './components/ContractCard';
@@ -1109,6 +1109,32 @@ export default function App() {
           valid.forEach((p) => {
             if (!knownPaymentIdsRef.current.has(p.id)) {
               knownPaymentIdsRef.current.add(p.id);
+              const matchedC = (contractsRef.current || []).find((c) =>
+                p.contractId ? c.id === p.contractId : Boolean(p.customerName && c.customerName === p.customerName)
+              );
+              const effectiveListId = matchedC?.listId;
+              const rep = currentRepRef.current;
+              const hasAccess =
+                !rep ||
+                rep.role === 'admin' ||
+                rep.role === 'supervisor' ||
+                (rep.name && rep.name.includes('ضياء')) ||
+                rep.id === 'rep-1' ||
+                (rep.allowedListIds &&
+                  (rep.allowedListIds.includes('all') || (effectiveListId && rep.allowedListIds.includes(effectiveListId))));
+              if (hasAccess) {
+                const amtVal = Number(p.amountPaid ?? (p as any).amount ?? 0);
+                const amtFmt = amtVal.toLocaleString('en-US');
+                const cName = p.customerName || matchedC?.customerName || 'زبون';
+                const rName = p.repName || matchedC?.repName || 'مندوب';
+                showBrowserNotification(
+                  isArRef.current ? '💰 إشعار تسديد قسط' : '💰 Installment Payment Received',
+                  isArRef.current
+                    ? `تم تسديد مبلغ (${amtFmt} د.ع) للزبون "${cName}" بواسطة (${rName})`
+                    : `Payment of (${amtFmt} IQD) received for "${cName}" by ${rName}`,
+                  { tag: `payment_${p.id}`, requiredListId: effectiveListId }
+                );
+              }
             }
           });
         }
@@ -1355,10 +1381,29 @@ export default function App() {
     }
   }, [currentRep]);
 
-  // External push notifications disabled per user request
+  // Enable & sync external notifications (Android APK + Web/PWA Push) whenever rep logs in
+  const currentRepListsKey = JSON.stringify(currentRep?.allowedListIds || []);
   useEffect(() => {
-    // Disabled external push notifications
-  }, []);
+    if (!currentRep) return;
+    let cancelled = false;
+    const setupExternalPush = async () => {
+      try {
+        await initCapacitorPush(undefined, undefined, currentRep);
+        const alreadyEnabled = await isExternalNotificationEnabled();
+        if (!alreadyEnabled && !cancelled) {
+          await requestExternalNotificationPermission(currentRep);
+        } else if (!cancelled) {
+          await registerWebPushSubscription(currentRep);
+        }
+      } catch (err) {
+        console.warn('[Push] setupExternalPush notice:', err);
+      }
+    };
+    setupExternalPush();
+    return () => {
+      cancelled = true;
+    };
+  }, [currentRep?.id, currentRep?.role, currentRep?.name, currentRepListsKey]);
 
   // Real-time listener for payment conflicts:
   // 1. Alerts managers when a new pending conflict appears
@@ -2033,6 +2078,7 @@ export default function App() {
       }
 
       // 3. Record in database / local cache & offline sync queue
+      knownPaymentIdsRef.current.add(newPaymentId);
       let res: { isConflict: boolean; conflictRecord?: PaymentConflictRecord } | undefined;
       try {
         res = await recordPaymentInFirestore(newPaymentRecord);
@@ -2068,7 +2114,13 @@ export default function App() {
         return;
       }
 
-      knownPaymentIdsRef.current.add(newPaymentId);
+      showBrowserNotification(
+        isAr ? '💰 إشعار تسديد قسط' : '💰 Installment Payment Received',
+        isAr
+          ? `تم تسديد مبلغ (${amount.toLocaleString('en-US')} د.ع) للزبون "${contract.customerName}" بواسطة (${currentRep?.name || 'مندوب'})`
+          : `Payment of (${amount.toLocaleString('en-US')} IQD) recorded for "${contract.customerName}" by ${currentRep?.name || 'Rep'}`,
+        { tag: `payment_${newPaymentId}`, requiredListId: contract.listId }
+      );
 
       showToast(
         hasGpsLocation

@@ -223,6 +223,7 @@ export const HeaderAndStats: React.FC<HeaderAndStatsProps> = ({
   const [isExternalNotifGranted, setIsExternalNotifGranted] = useState<boolean>(() => {
     return typeof window !== 'undefined' && 'Notification' in window && Notification.permission === 'granted';
   });
+  const [notifFeedback, setNotifFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
   useEffect(() => {
     let isMounted = true;
@@ -241,21 +242,30 @@ export const HeaderAndStats: React.FC<HeaderAndStatsProps> = ({
     return () => {
       isMounted = false;
     };
-  }, [isNotificationsOpen]);
+  }, [isNotificationsOpen, currentRep?.id]);
 
   const handleEnableExternalNotifications = async () => {
     try {
-      const granted = await requestExternalNotificationPermission();
+      setNotifFeedback(null);
+      const granted = await requestExternalNotificationPermission(currentRep);
       setIsExternalNotifGranted(granted);
       if (granted) {
         await showBrowserNotification(
           isAr ? 'الكرار للتقسيط' : 'Al-Karrar Installments',
           isAr
             ? 'تم تفعيل الإشعارات الخارجية على جهازك بنجاح! ستصلك تنبيهات المبيعات والمواعيد والتسديدات.'
-            : 'External device notifications enabled successfully!'
+            : 'External device notifications enabled successfully!',
+          { tag: `enable_notif_${Date.now()}` }
         );
+        setNotifFeedback({
+          type: 'success',
+          text: isAr ? 'تم تفعيل الإشعارات الخارجية على جهازك بنجاح ✓' : 'External notifications enabled ✓',
+        });
       } else {
-        alert(isAr ? 'يرجى السماح بصلاحية الإشعارات من إعدادات جهازك' : 'Please allow notification permission in your device settings');
+        setNotifFeedback({
+          type: 'error',
+          text: isAr ? 'يرجى السماح بصلاحية الإشعارات من إعدادات جهازك أو المتصفح' : 'Please allow notification permission in device settings',
+        });
       }
     } catch (e) {
       console.warn('handleEnableExternalNotifications error:', e);
@@ -263,14 +273,30 @@ export const HeaderAndStats: React.FC<HeaderAndStatsProps> = ({
   };
 
   const handleTestExternalNotification = async () => {
+    setNotifFeedback(null);
+    const { isExternalNotificationEnabled, registerWebPushSubscription } = await import('../lib/capacitorPush');
+    const currentlyEnabled = await isExternalNotificationEnabled();
+    setIsExternalNotifGranted(currentlyEnabled);
+    if (currentlyEnabled && currentRep) {
+      registerWebPushSubscription(currentRep).catch(() => {});
+    }
     const success = await showBrowserNotification(
       isAr ? '🔔 إشعار خارجي تجريبي' : '🔔 Test External Notification',
       isAr
         ? 'تم استلام الإشعار الخارجي على شاشة جهازك بنجاح! نظام الإشعارات نشط ومستعد.'
-        : 'External device notification received successfully!'
+        : 'External device notification received successfully!',
+      { tag: `test_notif_${Date.now()}` }
     );
-    if (!success && !isExternalNotifGranted) {
-      alert(isAr ? 'يرجى الضغط على زر تفعيل الإشعارات أولاً للسماح بها' : 'Please enable notifications first');
+    if (success) {
+      setNotifFeedback({
+        type: 'success',
+        text: isAr ? 'تم إرسال الإشعار التجريبي لشريط الإشعارات وشاشة الجهاز ✓' : 'Test notification sent ✓',
+      });
+    } else if (!currentlyEnabled) {
+      setNotifFeedback({
+        type: 'error',
+        text: isAr ? 'يرجى الضغط على زر تفعيل الآن أولاً للسماح بالإشعارات' : 'Please enable notifications first',
+      });
     }
   };
 
@@ -959,38 +985,45 @@ export const HeaderAndStats: React.FC<HeaderAndStatsProps> = ({
                     </div>
 
                     {/* External Notification Status Bar (تنبيهات شاشة الجهاز وقفل الشاشة) */}
-                    <div className="px-3 py-2 bg-slate-100/90 dark:bg-slate-800/80 border-b border-slate-200 dark:border-slate-700/80 flex items-center justify-between gap-2 text-[11px]">
-                      <div className="flex items-center gap-1.5 min-w-0">
-                        <span className={`w-2 h-2 rounded-full shrink-0 ${isExternalNotifGranted ? 'bg-emerald-500 animate-pulse' : 'bg-amber-500'}`} />
-                        <span className="font-bold truncate text-slate-700 dark:text-slate-300">
-                          {isExternalNotifGranted
-                            ? (isAr ? 'الإشعارات الخارجية (الجهاز): نشطة' : 'Device alerts: Active')
-                            : (isAr ? 'الإشعارات الخارجية: غير مفعلة' : 'Device alerts: Inactive')}
-                        </span>
+                    <div className="bg-slate-100/90 dark:bg-slate-800/80 border-b border-slate-200 dark:border-slate-700/80">
+                      <div className="px-3 py-2 flex items-center justify-between gap-2 text-[11px]">
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <span className={`w-2 h-2 rounded-full shrink-0 ${isExternalNotifGranted ? 'bg-emerald-500 animate-pulse' : 'bg-amber-500'}`} />
+                          <span className="font-bold truncate text-slate-700 dark:text-slate-300">
+                            {isExternalNotifGranted
+                              ? (isAr ? 'الإشعارات الخارجية (الجهاز): نشطة' : 'Device alerts: Active')
+                              : (isAr ? 'الإشعارات الخارجية: غير مفعلة' : 'Device alerts: Inactive')}
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          {isExternalNotifGranted ? (
+                            <button
+                              type="button"
+                              onClick={handleTestExternalNotification}
+                              className="px-2 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-black text-[10px] inline-flex items-center gap-1 shadow-2xs transition-all cursor-pointer"
+                              title={isAr ? 'إرسال إشعار تجريبي للجهاز للتأكد من عمله' : 'Send test notification to device'}
+                            >
+                              <BellRing className="w-3 h-3" />
+                              <span>{isAr ? 'تجربة إشعار' : 'Test'}</span>
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={handleEnableExternalNotifications}
+                              className="px-2.5 py-1 rounded-lg bg-teal-600 hover:bg-teal-700 text-white font-black text-[10px] inline-flex items-center gap-1 shadow-2xs transition-all cursor-pointer animate-pulse"
+                              title={isAr ? 'تفعيل ظهور الإشعارات على شاشة الجهاز' : 'Enable device notifications'}
+                            >
+                              <Bell className="w-3 h-3" />
+                              <span>{isAr ? 'تفعيل الآن' : 'Enable'}</span>
+                            </button>
+                          )}
+                        </div>
                       </div>
-                      <div className="flex items-center gap-1.5 shrink-0">
-                        {isExternalNotifGranted ? (
-                          <button
-                            type="button"
-                            onClick={handleTestExternalNotification}
-                            className="px-2 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-black text-[10px] inline-flex items-center gap-1 shadow-2xs transition-all cursor-pointer"
-                            title={isAr ? 'إرسال إشعار تجريبي للجهاز للتأكد من عمله' : 'Send test notification to device'}
-                          >
-                            <BellRing className="w-3 h-3" />
-                            <span>{isAr ? 'تجربة إشعار' : 'Test'}</span>
-                          </button>
-                        ) : (
-                          <button
-                            type="button"
-                            onClick={handleEnableExternalNotifications}
-                            className="px-2.5 py-1 rounded-lg bg-teal-600 hover:bg-teal-700 text-white font-black text-[10px] inline-flex items-center gap-1 shadow-2xs transition-all cursor-pointer animate-pulse"
-                            title={isAr ? 'تفعيل ظهور الإشعارات على شاشة الجهاز' : 'Enable device notifications'}
-                          >
-                            <Bell className="w-3 h-3" />
-                            <span>{isAr ? 'تفعيل الآن' : 'Enable'}</span>
-                          </button>
-                        )}
-                      </div>
+                      {notifFeedback && (
+                        <div className={`px-3 pb-2 text-[10px] font-bold ${notifFeedback.type === 'success' ? 'text-emerald-700 dark:text-emerald-400' : 'text-amber-700 dark:text-amber-400'}`}>
+                          {notifFeedback.text}
+                        </div>
+                      )}
                     </div>
 
                     {/* Notifications List */}

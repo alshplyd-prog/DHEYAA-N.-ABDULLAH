@@ -10,14 +10,21 @@ export interface PushNotificationPayload {
 
 const CHANNEL_ID = 'alkarrar_main_channel';
 let isChannelCreated = false;
+let isListenerRegistered = false;
 const notifiedTagsCache = new Map<string, number>();
 
+function getAndroidBridge(): any {
+  if (typeof window === 'undefined') return null;
+  return (window as any).AndroidInterface || (window as any).AndroidPrinter || (window as any).Android || null;
+}
+
 /**
- * Initializes native notification channels and permissions
+ * Initializes native notification channels and permissions, or Web/PWA Service Worker Push
  */
 export async function initCapacitorPush(
   onNotification?: (notification: PushNotificationPayload) => void,
-  onToken?: (token: string) => void
+  onToken?: (token: string) => void,
+  currentRep?: any
 ): Promise<boolean> {
   try {
     if (Capacitor.isNativePlatform()) {
@@ -51,27 +58,35 @@ export async function initCapacitorPush(
         console.warn('[Push] Permission check notice:', permErr);
       }
 
-      // Also request permissions via Android bridge if available
+      // Also request permissions via Android bridge if available and not yet granted
       try {
-        const bridge = (window as any).AndroidInterface || (window as any).AndroidPrinter || (window as any).Android;
-        if (bridge && typeof bridge.requestPermissions === 'function') {
-          bridge.requestPermissions();
+        const bridge = getAndroidBridge();
+        if (bridge) {
+          const hasPerm = typeof bridge.hasNotificationPermission === 'function' ? bridge.hasNotificationPermission() : false;
+          if (!hasPerm && typeof bridge.requestNotificationPermission === 'function') {
+            bridge.requestNotificationPermission();
+          } else if (!hasPerm && typeof bridge.requestPermissions === 'function') {
+            bridge.requestPermissions();
+          }
         }
       } catch (e) {}
 
-      // 3. Register click listener to bring app to front or navigate
-      try {
-        await LocalNotifications.addListener('localNotificationActionPerformed', (notification) => {
-          if (onNotification) {
-            onNotification({
-              title: notification.notification.title,
-              body: notification.notification.body,
-              data: notification.notification.extra,
-            });
-          }
-        });
-      } catch (listenerErr) {
-        // Listener might already be active
+      // 3. Register click listener once to bring app to front or navigate
+      if (!isListenerRegistered) {
+        try {
+          await LocalNotifications.addListener('localNotificationActionPerformed', (notification) => {
+            if (onNotification) {
+              onNotification({
+                title: notification.notification.title,
+                body: notification.notification.body,
+                data: notification.notification.extra,
+              });
+            }
+          });
+          isListenerRegistered = true;
+        } catch (listenerErr) {
+          // Listener might already be active
+        }
       }
 
       return true;
@@ -79,10 +94,11 @@ export async function initCapacitorPush(
       // In Web / PWA browser: ensure service worker is active for web notifications & push subscription
       if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
         try {
-          if (!navigator.serviceWorker.controller) {
+          const regs = await navigator.serviceWorker.getRegistrations().catch(() => []);
+          if (!regs || regs.length === 0) {
             await navigator.serviceWorker.register('/sw.js').catch(() => null);
           }
-          await registerWebPushSubscription();
+          await registerWebPushSubscription(currentRep);
         } catch (swErr) {
           console.warn('[Push] Web SW init notice:', swErr);
         }
@@ -109,9 +125,13 @@ function urlBase64ToUint8Array(base64String: string) {
 export async function registerWebPushSubscription(currentRep?: any): Promise<void> {
   if (typeof window === 'undefined' || Capacitor.isNativePlatform()) return;
   if (!('serviceWorker' in navigator) || !('PushManager' in window)) return;
-  if (Notification.permission !== 'granted') return;
+  if (!('Notification' in window) || Notification.permission !== 'granted') return;
 
   try {
+    const regs = await navigator.serviceWorker.getRegistrations().catch(() => []);
+    if (!regs || regs.length === 0) {
+      await navigator.serviceWorker.register('/sw.js').catch(() => null);
+    }
     const reg = await navigator.serviceWorker.ready;
     let sub = await reg.pushManager.getSubscription();
     if (!sub) {
@@ -147,10 +167,20 @@ export async function registerWebPushSubscription(currentRep?: any): Promise<voi
  */
 export async function isExternalNotificationEnabled(): Promise<boolean> {
   try {
+    const androidBridge = getAndroidBridge();
+    if (androidBridge && typeof androidBridge.hasNotificationPermission === 'function') {
+      try {
+        if (androidBridge.hasNotificationPermission()) {
+          return true;
+        }
+      } catch (e) {}
+    }
+
     if (Capacitor.isNativePlatform()) {
       const perm = await LocalNotifications.checkPermissions();
       return perm.display === 'granted';
     }
+
     if (typeof window !== 'undefined' && 'Notification' in window) {
       return Notification.permission === 'granted';
     }
@@ -163,22 +193,42 @@ export async function isExternalNotificationEnabled(): Promise<boolean> {
 /**
  * Requests external device notification permission from the operating system
  */
-export async function requestExternalNotificationPermission(): Promise<boolean> {
+export async function requestExternalNotificationPermission(currentRep?: any): Promise<boolean> {
   try {
+    const androidBridge = getAndroidBridge();
+
     if (Capacitor.isNativePlatform()) {
-      const res = await LocalNotifications.requestPermissions();
-      if (res.display === 'granted') {
-        // Ensure channel exists
-        await initCapacitorPush();
-        return true;
+      let granted = false;
+      try {
+        const res = await LocalNotifications.requestPermissions();
+        granted = res.display === 'granted';
+      } catch (e) {}
+
+      if (!granted && androidBridge && typeof androidBridge.requestNotificationPermission === 'function') {
+        try {
+          androidBridge.requestNotificationPermission();
+          await new Promise((r) => setTimeout(r, 400));
+        } catch (e) {}
       }
-      return false;
+
+      await initCapacitorPush(undefined, undefined, currentRep);
+      return await isExternalNotificationEnabled();
+    }
+
+    if (androidBridge && typeof androidBridge.hasNotificationPermission === 'function') {
+      if (!androidBridge.hasNotificationPermission() && typeof androidBridge.requestNotificationPermission === 'function') {
+        androidBridge.requestNotificationPermission();
+        await new Promise((r) => setTimeout(r, 400));
+      }
+      if (androidBridge.hasNotificationPermission()) return true;
     }
 
     if (typeof window !== 'undefined' && 'Notification' in window) {
-      const perm = await Notification.requestPermission().catch(() => 'denied');
+      const perm = Notification.permission === 'granted'
+        ? 'granted'
+        : await Notification.requestPermission().catch(() => 'denied');
       if (perm === 'granted') {
-        await registerWebPushSubscription();
+        await registerWebPushSubscription(currentRep);
         return true;
       }
       return false;
@@ -221,7 +271,7 @@ export async function sendExternalNotification(
 
     // 1. Native Capacitor Android / iOS (APK) or Android Javascript Interface
     try {
-      const androidBridge = (window as any).AndroidInterface || (window as any).AndroidPrinter || (window as any).Android;
+      const androidBridge = getAndroidBridge();
       if (androidBridge && typeof androidBridge.showNotification === 'function') {
         const ok = androidBridge.showNotification(title || 'الكرار للتقسيط', body || '');
         if (ok) return true;

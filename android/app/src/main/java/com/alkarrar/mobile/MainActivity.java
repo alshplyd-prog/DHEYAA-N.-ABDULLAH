@@ -28,6 +28,7 @@ import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import androidx.core.app.NotificationCompat;
+import androidx.core.app.NotificationManagerCompat;
 import androidx.core.app.ActivityCompat;
 import androidx.core.content.ContextCompat;
 import androidx.core.content.FileProvider;
@@ -40,6 +41,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
@@ -47,6 +49,8 @@ public class MainActivity extends BridgeActivity {
     private static final String TAG = "AlkarrarNativeBT";
     private static final UUID SPP_UUID = UUID.fromString("00001101-0000-1000-8000-00805F9B34FB");
     private static final int PERMISSION_REQUEST_CODE = 404;
+    private static final String MAIN_NOTIF_CHANNEL_ID = "alkarrar_main_channel";
+    private static final AtomicInteger notifIdCounter = new AtomicInteger(2000);
 
     private BluetoothAdapter bluetoothAdapter;
     private BroadcastReceiver syncReceiver;
@@ -97,8 +101,33 @@ public class MainActivity extends BridgeActivity {
             Log.w(TAG, "SyncWorker init error: " + e.getMessage());
         }
 
+        // Ensure main notification channel is registered immediately on launch
+        ensureMainNotificationChannel();
+
         // Request all necessary permissions (Bluetooth, Location, Notifications) on startup
         checkAndRequestPermissions();
+    }
+
+    private void ensureMainNotificationChannel() {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                NotificationManager manager = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+                if (manager != null) {
+                    NotificationChannel channel = new NotificationChannel(
+                        MAIN_NOTIF_CHANNEL_ID,
+                        "تنبيهات الكرار للتقسيط",
+                        NotificationManager.IMPORTANCE_HIGH
+                    );
+                    channel.setDescription("إشعارات وتنبيهات المبيعات والمواعيد والتعارضات المالية والتسديدات");
+                    channel.enableVibration(true);
+                    channel.enableLights(true);
+                    channel.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
+                    manager.createNotificationChannel(channel);
+                }
+            }
+        } catch (Throwable e) {
+            Log.w(TAG, "ensureMainNotificationChannel error: " + e.getMessage());
+        }
     }
 
     @Override
@@ -445,46 +474,96 @@ public class MainActivity extends BridgeActivity {
         }
 
         @JavascriptInterface
+        public boolean hasNotificationPermission() {
+            try {
+                boolean enabled = NotificationManagerCompat.from(MainActivity.this).areNotificationsEnabled();
+                if (!enabled) return false;
+                if (Build.VERSION.SDK_INT >= 33) {
+                    return ContextCompat.checkSelfPermission(MainActivity.this, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED;
+                }
+                return true;
+            } catch (Throwable e) {
+                Log.w(TAG, "hasNotificationPermission error: " + e.getMessage());
+                return false;
+            }
+        }
+
+        @JavascriptInterface
+        public void requestNotificationPermission() {
+            ensureMainNotificationChannel();
+            runOnUiThread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        if (Build.VERSION.SDK_INT >= 33) {
+                            if (ContextCompat.checkSelfPermission(MainActivity.this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                                ActivityCompat.requestPermissions(
+                                    MainActivity.this,
+                                    new String[]{Manifest.permission.POST_NOTIFICATIONS},
+                                    PERMISSION_REQUEST_CODE
+                                );
+                                return;
+                            }
+                        }
+                        if (!NotificationManagerCompat.from(MainActivity.this).areNotificationsEnabled()) {
+                            Intent intent = new Intent();
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                                intent.setAction(Settings.ACTION_APP_NOTIFICATION_SETTINGS);
+                                intent.putExtra(Settings.EXTRA_APP_PACKAGE, getPackageName());
+                            } else {
+                                intent.setAction(Settings.ACTION_APPLICATION_DETAILS_SETTINGS);
+                                intent.setData(android.net.Uri.parse("package:" + getPackageName()));
+                            }
+                            intent.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                            startActivity(intent);
+                        }
+                    } catch (Throwable e) {
+                        Log.w(TAG, "requestNotificationPermission error: " + e.getMessage());
+                    }
+                }
+            });
+        }
+
+        @JavascriptInterface
         public boolean showNotification(String title, String body) {
             try {
+                if (!hasNotificationPermission()) {
+                    return false;
+                }
                 NotificationManager manager = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
                 if (manager == null) return false;
 
-                String channelId = "alkarrar_main_channel";
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    NotificationChannel channel = new NotificationChannel(
-                        channelId,
-                        "تنبيهات الكرار للتقسيط",
-                        NotificationManager.IMPORTANCE_HIGH
-                    );
-                    channel.setDescription("إشعارات وتنبيهات المبيعات والمواعيد والتعارضات المالية والتسديدات");
-                    channel.enableVibration(true);
-                    channel.enableLights(true);
-                    manager.createNotificationChannel(channel);
-                }
+                ensureMainNotificationChannel();
 
                 Intent intent = getPackageManager().getLaunchIntentForPackage(getPackageName());
                 if (intent == null) {
                     intent = new Intent(MainActivity.this, MainActivity.class);
                 }
                 intent.setFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+                int notifId = notifIdCounter.incrementAndGet();
                 PendingIntent pendingIntent = PendingIntent.getActivity(
                     MainActivity.this,
-                    (int) (System.currentTimeMillis() % 100000),
+                    notifId,
                     intent,
                     PendingIntent.FLAG_UPDATE_CURRENT | (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M ? PendingIntent.FLAG_IMMUTABLE : 0)
                 );
 
-                NotificationCompat.Builder builder = new NotificationCompat.Builder(MainActivity.this, channelId)
-                    .setContentTitle(title != null && !title.isEmpty() ? title : "الكرار للتقسيط")
-                    .setContentText(body != null ? body : "")
+                String safeTitle = (title != null && !title.trim().isEmpty()) ? title : "الكرار للتقسيط";
+                String safeBody = body != null ? body : "";
+
+                NotificationCompat.Builder builder = new NotificationCompat.Builder(MainActivity.this, MAIN_NOTIF_CHANNEL_ID)
+                    .setContentTitle(safeTitle)
+                    .setContentText(safeBody)
+                    .setStyle(new NotificationCompat.BigTextStyle().bigText(safeBody))
                     .setSmallIcon(R.mipmap.ic_launcher)
                     .setAutoCancel(true)
                     .setPriority(NotificationCompat.PRIORITY_HIGH)
+                    .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+                    .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
                     .setDefaults(Notification.DEFAULT_ALL)
                     .setContentIntent(pendingIntent);
 
-                manager.notify((int) (System.currentTimeMillis() % 100000), builder.build());
+                manager.notify(notifId, builder.build());
                 return true;
             } catch (Throwable e) {
                 Log.w(TAG, "Native showNotification error: " + e.getMessage());

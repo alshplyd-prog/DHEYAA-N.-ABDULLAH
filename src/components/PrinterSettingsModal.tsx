@@ -50,7 +50,7 @@ import {
   sendToRawBTDirectly,
   Platform,
 } from '../lib/bluetoothPrinter';
-import { initCapacitorPush } from '../lib/capacitorPush';
+import { initCapacitorPush, requestExternalNotificationPermission } from '../lib/capacitorPush';
 import {
   flushPendingQueue,
   requestAllBackgroundAndSyncPermissions,
@@ -398,7 +398,8 @@ export const PrinterSettingsModal: React.FC<PrinterSettingsModalProps> = ({
     }
 
     try {
-      await initCapacitorPush();
+      await initCapacitorPush(undefined, undefined, currentRep);
+      await requestExternalNotificationPermission(currentRep);
     } catch (e) {}
 
     try {
@@ -410,8 +411,8 @@ export const PrinterSettingsModal: React.FC<PrinterSettingsModalProps> = ({
     setIsRequestingPerms(false);
     setStatusMessage({
       text: isAr
-        ? 'تم تفعيل اتصال البلوتوث والمزامنة الحية في الخلفية بنجاح.'
-        : 'Bluetooth & background live sync enabled successfully.',
+        ? 'تم تفعيل الإشعارات الخارجية واتصال البلوتوث والمزامنة الحية في الخلفية بنجاح.'
+        : 'External notifications, Bluetooth & background live sync enabled successfully.',
       type: 'success',
     });
   };

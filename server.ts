@@ -1374,7 +1374,7 @@ export async function broadcastPushNotification(options: {
   title: string;
   body: string;
   tag?: string;
-  type: 'sale' | 'appointment' | 'conflict' | 'debt' | 'repay';
+  type: 'sale' | 'payment' | 'appointment' | 'conflict' | 'debt' | 'repay';
   listId?: string | null;
   targetRepId?: string | null;
   targetRepName?: string | null;
@@ -1395,22 +1395,12 @@ export async function broadcastPushNotification(options: {
   });
 
   const promises = subs.map(async (sub) => {
-    // 1. Sales: Anyone who has access to the customer list
-    if (type === 'sale') {
+    // 1. Sales & Payments & Appointments: Anyone who has access to the customer list
+    if (type === 'sale' || type === 'payment' || type === 'appointment') {
       const hasAccess =
         !sub.role ||
         sub.role === 'admin' ||
-        (sub.repName && sub.repName.includes('ضياء')) ||
-        sub.repId === 'rep-1' ||
-        (sub.allowedListIds &&
-          (sub.allowedListIds.includes('all') || (listId && sub.allowedListIds.includes(listId))));
-      if (!hasAccess) return;
-    }
-    // 2. Appointments: Anyone who has access to the list
-    else if (type === 'appointment') {
-      const hasAccess =
-        !sub.role ||
-        sub.role === 'admin' ||
+        sub.role === 'supervisor' ||
         (sub.repName && sub.repName.includes('ضياء')) ||
         sub.repId === 'rep-1' ||
         (sub.allowedListIds &&
@@ -2427,7 +2417,11 @@ async function startServer() {
         tag: `test_${Date.now()}`,
         type: 'sale',
       });
-      res.json({ success: true, message: 'Test notification sent to all active subscriptions' });
+      res.json({
+        success: true,
+        subscriberCount: pushSubsCache.size,
+        message: 'Test notification sent to all active subscriptions',
+      });
     } catch (err: any) {
       res.status(500).json({ error: err.message });
     }
@@ -4536,6 +4530,31 @@ async function startServer() {
       await syncContractBalancesInPgAndFileDb(contractId ? [contractId] : undefined);
 
       bumpSyncVersion();
+
+      // Broadcast external push notification for new payment
+      try {
+        let payListId: string | null = null;
+        if (contractId) {
+          const localC = (fileDb.get<any>("contracts") || []).find((c: any) => c.id === contractId);
+          payListId = localC?.listId || localC?.list_id || null;
+          if (!payListId && isPgConfigured()) {
+            const rows = await executePg("SELECT list_id, customer_name FROM sales WHERE id = $1 LIMIT 1", [contractId]).catch(() => []);
+            if (rows && rows.length > 0) {
+              payListId = rows[0].list_id || null;
+              if (!customerName && rows[0].customer_name) customerName = rows[0].customer_name;
+            }
+          }
+        }
+        const amtFmt = amountVal.toLocaleString('en-US');
+        broadcastPushNotification({
+          title: '💰 إشعار تسديد قسط',
+          body: `تم تسديد مبلغ (${amtFmt} د.ع) للزبون "${customerName || 'زبون'}" بواسطة (${repName || 'مندوب'})`,
+          tag: `payment_${id}`,
+          type: 'payment',
+          listId: payListId,
+        }).catch(() => {});
+      } catch (e) {}
+
       res.json({ success: true, payment: saved });
     } catch (err: any) {
       res.status(500).json({ error: err.message });
@@ -7793,6 +7812,7 @@ async function startServer() {
             isEdited: isEd,
           };
 
+          const alreadyExistedContract = (fileDb.get<any>("contracts") || []).some((x: any) => x.id === payload.id);
           fileDb.upsert("contracts", contractObj);
 
           await ensureLocationSchemaInPg();
@@ -7842,6 +7862,17 @@ async function startServer() {
           await upsertCustomerFromSaleInPg(contractObj).catch(() => {});
           if (!skipBalanceRecalc) {
             await resequenceRecordNumbersInPgAndFileDb();
+          }
+          if (!alreadyExistedContract) {
+            const priceFmt = tPrice.toLocaleString('en-US');
+            const instFmt = dInst.toLocaleString('en-US');
+            broadcastPushNotification({
+              title: '🛍️ إشعار مبيع جديد',
+              body: `"${cName}" - القسط: ${instFmt} د.ع - بقيمة (${priceFmt} د.ع) - ${iName || 'مادة'} (${rName || 'المندوب'})`,
+              tag: `sale_${payload.id}`,
+              type: 'sale',
+              listId: lId,
+            }).catch(() => {});
           }
           return true;
         }
@@ -8172,6 +8203,7 @@ async function startServer() {
           const pLat = payload.latitude != null ? Number(payload.latitude) : null;
           const pLng = payload.longitude != null ? Number(payload.longitude) : null;
 
+          const alreadyExistedPayment = (fileDb.get<any>("payments") || []).some((x: any) => x.id === payload.id);
           const saved = fileDb.upsert("payments", {
             ...payload,
             id: payload.id,
@@ -8245,6 +8277,19 @@ async function startServer() {
           // Update contract remaining balance and total paid in PostgreSQL when payment is added
           if (cId && !skipBalanceRecalc) {
             await syncContractBalancesInPgAndFileDb([cId]);
+          }
+
+          if (!alreadyExistedPayment) {
+            const matchedC = cId ? (fileDb.get<any>("contracts") || []).find((x: any) => x.id === cId) : null;
+            const payListId = matchedC?.listId || matchedC?.list_id || null;
+            const amtFmt = amt.toLocaleString('en-US');
+            broadcastPushNotification({
+              title: '💰 إشعار تسديد قسط',
+              body: `تم تسديد مبلغ (${amtFmt} د.ع) للزبون "${cName || matchedC?.customerName || 'زبون'}" بواسطة (${rName || 'مندوب'})`,
+              tag: `payment_${saved.id}`,
+              type: 'payment',
+              listId: payListId,
+            }).catch(() => {});
           }
 
           return true;
@@ -8918,6 +8963,7 @@ async function startServer() {
 
         case 'CREATE_PAYMENT_CONFLICT': {
           if (!payload?.id) return true;
+          const alreadyExistedConflict = (fileDb.get<any>("payment_conflicts") || []).some((x: any) => x.id === payload.id);
           fileDb.upsert("payment_conflicts", payload);
           await executePg(
             `INSERT INTO payment_conflicts (id, contract_id, customer_name, attempted_amount, actual_remaining_balance, excess_amount, accepted_amount, rep_name, note, payment_date, created_at, status, resolved_by, resolved_at, resolution_note)
@@ -8947,6 +8993,15 @@ async function startServer() {
               payload.resolutionNote || payload.resolution_note || null,
             ]
           ).catch((err) => console.warn("Error inserting payment_conflict in sync:", err));
+          if (!alreadyExistedConflict) {
+            broadcastPushNotification({
+              title: 'تنبيه تعارض الدفعات',
+              body: `دفعة معلقة للزبون "${payload.customerName || payload.customer_name || ''}" تتجاوز المتبقي مضافة بواسطة المندوب ${payload.repName || payload.rep_name || 'المندوب'}`,
+              tag: `conflict_${payload.id}`,
+              type: 'conflict',
+              targetRepName: payload.repName || payload.rep_name,
+            }).catch(() => {});
+          }
           return true;
         }
 
@@ -8972,6 +9027,18 @@ async function startServer() {
              WHERE id = $7`,
             [status, resolvedBy, resolvedAt, resolutionNote, acceptedAmount, excessAmount, id]
           ).catch(() => {});
+          const existingConflict = (fileDb.get<any>("payment_conflicts") || []).find((c: any) => c.id === id);
+          if (existingConflict && status === 'resolved') {
+            const excessFmt = excessAmount.toLocaleString('en-US');
+            const acceptedFmt = acceptedAmount.toLocaleString('en-US');
+            broadcastPushNotification({
+              title: '🔔 إشعار تسوية تصفير الحساب',
+              body: `تمت تسوية وتصفير حساب الزبون "${existingConflict.customerName}". الواصل يطابق سعر البيع (${acceptedFmt} د.ع). المبلغ الفائض في حوزة المندوب "${existingConflict.repName || 'المندوب'}": ${excessFmt} د.ع`,
+              tag: `settle_${id}`,
+              type: 'conflict',
+              targetRepName: existingConflict.repName,
+            }).catch(() => {});
+          }
           return true;
         }
 
@@ -8990,6 +9057,7 @@ async function startServer() {
         case 'APPOINTMENT_UPDATE': {
           if (!payload?.id) return true;
           const id = payload.id;
+          const alreadyExistedAppt = (fileDb.get<any>("appointments") || []).some((x: any) => x.id === id);
           const cAt = payload.createdAt || payload.created_at || new Date().toISOString();
           const apptObj = {
             ...payload,
@@ -9058,6 +9126,19 @@ async function startServer() {
           ];
           await executePg(query, vals).catch((err) => console.warn("Error inserting appointment in sync:", err));
           await executePg("DELETE FROM deleted_records WHERE record_id = $1", [id]).catch(() => {});
+          if (!alreadyExistedAppt && (action.type === 'CREATE_APPOINTMENT' || action.type === 'APPOINTMENT_CREATE')) {
+            const apptCustomer = payload.customerName || payload.customer_name || '';
+            const apptDate = payload.appointmentDate || payload.appointment_date || '';
+            const apptTime = payload.appointmentTime || payload.appointment_time || '';
+            const apptNote = payload.note || payload.notes || '';
+            broadcastPushNotification({
+              title: '📅 إشعار موعد جديد',
+              body: `"${apptCustomer}" - بتاريخ ${apptDate}${apptTime ? ` الساعة ${apptTime}` : ''}${apptNote ? ` (${apptNote})` : ''}`,
+              tag: `new_appt_${id}`,
+              type: 'appointment',
+              listId: payload.listId || payload.list_id || null,
+            }).catch(() => {});
+          }
           return true;
         }
 
