@@ -324,11 +324,6 @@ export const AddPaymentModal: React.FC<AddPaymentModalProps> = ({
             <div>
               <h2 className="text-sm font-black text-white flex items-center gap-1.5 flex-wrap">
                 <span>{isAr ? 'تسديد وصل جديد' : 'Add Payment Receipt'}</span>
-                {contract.recordNumber != null && contract.recordNumber > 0 && (
-                  <span className="text-[10px] font-black bg-white/20 text-white px-1.5 py-0.5 rounded-md font-mono dir-ltr">
-                    {isAr ? `سجل #${contract.recordNumber}` : `#${contract.recordNumber}`}
-                  </span>
-                )}
               </h2>
               <p className="text-[11px] text-teal-100 font-bold opacity-90">
                 {contract.customerName}
@@ -362,11 +357,6 @@ export const AddPaymentModal: React.FC<AddPaymentModalProps> = ({
                 </span>
                 <span className="text-xs font-black text-slate-900 dark:text-slate-100 flex items-center gap-1.5 flex-wrap">
                   <span>{contract.customerName}</span>
-                  {contract.recordNumber != null && contract.recordNumber > 0 && (
-                    <span className="text-[10px] font-black px-1.5 py-0.5 rounded bg-teal-100 dark:bg-teal-900 text-teal-800 dark:text-teal-200 font-mono dir-ltr">
-                      #{contract.recordNumber}
-                    </span>
-                  )}
                   <span className="text-slate-600 dark:text-slate-300">
                     ({contract.dailyInstallment.toLocaleString('en-US')} د.ع)
                   </span>

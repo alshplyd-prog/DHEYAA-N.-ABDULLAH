@@ -4817,16 +4817,6 @@ export default function App() {
                 <span className="text-[10px] text-amber-600 dark:text-amber-400 font-extrabold bg-amber-50 dark:bg-amber-950/50 px-2 py-0.5 rounded-lg border border-amber-200 dark:border-amber-800">
                   {isAr ? `نتائج البحث عن: "${searchQuery}"` : `Search: "${searchQuery}"`}
                 </span>
-                {isAdmin && (
-                  <button
-                    type="button"
-                    onClick={() => setIsImportExcelModalOpen(true)}
-                    className="inline-flex items-center gap-1 text-[10px] font-extrabold text-emerald-700 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/50 hover:bg-emerald-100 dark:hover:bg-emerald-900/60 px-2.5 py-1 rounded-lg border border-emerald-200 dark:border-emerald-800 transition-colors cursor-pointer"
-                  >
-                    <FileSpreadsheet className="w-3.5 h-3.5 shrink-0" />
-                    <span>{isAr ? 'استيراد Excel / CSV' : 'Import Excel / CSV'}</span>
-                  </button>
-                )}
               </div>
             ) : (
               <div className="flex items-center justify-between gap-2 px-1 text-xs font-bold flex-wrap">
@@ -4841,16 +4831,6 @@ export default function App() {
                   </span>
                 </span>
                 <div className="flex items-center gap-1.5">
-                  {isAdmin && (
-                    <button
-                      type="button"
-                      onClick={() => setIsImportExcelModalOpen(true)}
-                      className="inline-flex items-center gap-1 text-[10px] font-extrabold text-emerald-700 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/50 hover:bg-emerald-100 dark:hover:bg-emerald-900/60 px-2.5 py-0.5 rounded-lg border border-emerald-200 dark:border-emerald-800 transition-colors cursor-pointer"
-                    >
-                      <FileSpreadsheet className="w-3 h-3 shrink-0" />
-                      <span>{isAr ? 'استيراد Excel / CSV' : 'Import Excel / CSV'}</span>
-                    </button>
-                  )}
                   <button
                     type="button"
                     onClick={() => refreshUserLocationForSort(true)}
@@ -4918,7 +4898,6 @@ export default function App() {
                   setEditingContract(null);
                   setIsFormModalOpen(true);
                 }}
-                onOpenImportExcel={isAdmin ? () => setIsImportExcelModalOpen(true) : undefined}
                 onClearSearch={() => setSearchQuery('')}
               />
             )}
@@ -5141,6 +5120,7 @@ export default function App() {
         onClose={() => setIsPrinterSettingsOpen(false)}
         lang={lang}
         onOpenServerQueries={() => setIsServerQueriesOpen(true)}
+        onOpenImportExcel={() => setIsImportExcelModalOpen(true)}
         currentRep={currentRep}
         isAdmin={isAdmin}
       />

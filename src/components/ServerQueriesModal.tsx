@@ -122,23 +122,6 @@ export const ServerQueriesModal: React.FC<ServerQueriesModalProps> = ({
   const [data, setData] = useState<ServerTotalsData | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [copied, setCopied] = useState<boolean>(false);
-  const [showDeleteConfirm, setShowDeleteConfirm] = useState<boolean>(false);
-  const [isDeletingAll, setIsDeletingAll] = useState<boolean>(false);
-
-  const handleExecuteDeleteAll = async () => {
-    if (!onDeleteAllCustomersAndPayments) return;
-    setIsDeletingAll(true);
-    try {
-      await Promise.resolve(onDeleteAllCustomersAndPayments());
-      await fetchServerTotals();
-      setShowDeleteConfirm(false);
-    } catch (e: any) {
-      console.error('Failed to delete all customers:', e);
-      setError(e.message || 'حدث خطأ أثناء حذف وتصفير الزبائن');
-    } finally {
-      setIsDeletingAll(false);
-    }
-  };
 
   const fetchServerTotals = async (retryCount = 2) => {
     setLoading(true);
@@ -375,17 +358,6 @@ export const ServerQueriesModal: React.FC<ServerQueriesModalProps> = ({
 
           {/* Action buttons in header - organized and neat */}
           <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
-            <button
-              type="button"
-              onClick={() => fetchServerTotals()}
-              disabled={loading}
-              className="px-2.5 py-1.5 sm:px-3.5 sm:py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 active:scale-95 text-white text-[11px] sm:text-xs font-black inline-flex items-center gap-1.5 shadow-md shadow-emerald-950/40 transition-all cursor-pointer disabled:opacity-50"
-              title={isAr ? 'إعادة الاستعلام والمزامنة المباشرة من سيرفر Hostinger' : 'Refresh Server Query'}
-            >
-              <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
-              <span className="text-[11px] sm:text-xs font-bold">{loading ? (isAr ? 'جاري الاستعلام...' : 'Loading...') : (isAr ? 'استعلام وتحديث' : 'Refresh')}</span>
-            </button>
-
             <button
               type="button"
               onClick={onClose}
@@ -831,32 +803,9 @@ export const ServerQueriesModal: React.FC<ServerQueriesModalProps> = ({
               {copied ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
               <span>{copied ? 'تم نسخ التقرير' : 'نسخ التقرير'}</span>
             </button>
-
-            {onDeleteAllCustomersAndPayments && (
-              <button
-                type="button"
-                onClick={() => setShowDeleteConfirm(true)}
-                disabled={isDeletingAll || loading}
-                className="px-3 py-1.5 sm:px-3.5 sm:py-2 rounded-xl bg-rose-50 hover:bg-rose-100 dark:bg-rose-950/40 text-rose-700 dark:text-rose-400 border border-rose-200 dark:border-rose-900 text-[11px] sm:text-xs font-black inline-flex items-center gap-1.5 transition-all cursor-pointer disabled:opacity-50"
-                title="تصفير وحذف جميع الزبائن والتسديدات للبدء من جديد"
-              >
-                <Trash2 className="w-3.5 h-3.5 text-rose-600" />
-                <span>{isAr ? 'تصفير وحذف كل الزبائن' : 'Reset All Customers'}</span>
-              </button>
-            )}
           </div>
 
           <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={() => fetchServerTotals()}
-              disabled={loading}
-              className="px-3.5 py-1.5 sm:px-4 sm:py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 active:scale-95 text-white text-[11px] sm:text-xs font-black inline-flex items-center gap-1.5 shadow-sm transition-all cursor-pointer disabled:opacity-50"
-            >
-              <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
-              <span>{loading ? 'جاري الاستعلام...' : 'تحديث استعلامات السيرفر'}</span>
-            </button>
-
             <button
               type="button"
               onClick={onClose}
@@ -866,60 +815,6 @@ export const ServerQueriesModal: React.FC<ServerQueriesModalProps> = ({
             </button>
           </div>
         </div>
-
-        {/* Delete All Confirmation Dialog */}
-        {showDeleteConfirm && (
-          <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-xs">
-            <div className="bg-white dark:bg-slate-900 rounded-3xl p-5 sm:p-6 max-w-md w-full shadow-2xl border border-slate-200 dark:border-slate-800 text-right">
-              <div className="flex items-center gap-3 text-rose-600 mb-3">
-                <div className="p-2.5 rounded-2xl bg-rose-100 dark:bg-rose-950/60">
-                  <AlertTriangle className="w-6 h-6 text-rose-600" />
-                </div>
-                <h3 className="text-base font-black text-slate-900 dark:text-white">
-                  {isAr ? 'تأكيد تصفير وحذف جميع الزبائن' : 'Confirm Reset All Customers'}
-                </h3>
-              </div>
-              <p className="text-xs font-bold text-slate-600 dark:text-slate-300 leading-relaxed mb-4">
-                {isAr
-                  ? 'هل أنت متأكد تماماً من رغبتك في حذف وتصفير جميع الزبائن والمبيعات والتسديدات نهائياً من السيرفر والتطبيق للبدء من جديد وتنزيل ملف الزبائن؟'
-                  : 'Are you sure you want to permanently delete all customers, sales, and payments from the server and app to start fresh and re-import?'}
-              </p>
-              <div className="p-3 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800/60 mb-5 text-[11px] text-amber-800 dark:text-amber-300 font-bold">
-                {isAr
-                  ? '⚠️ ملاحظة: الصناديق المالية والمخزن وحسابات الموظفين والمندوبين لن تتأثر ولن يتم حذفها.'
-                  : 'Note: Funds, inventory, employees, and reps will not be affected.'}
-              </div>
-              <div className="flex items-center justify-end gap-2.5">
-                <button
-                  type="button"
-                  onClick={() => setShowDeleteConfirm(false)}
-                  disabled={isDeletingAll}
-                  className="px-4 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-black transition-all cursor-pointer disabled:opacity-50"
-                >
-                  {isAr ? 'إلغاء' : 'Cancel'}
-                </button>
-                <button
-                  type="button"
-                  onClick={handleExecuteDeleteAll}
-                  disabled={isDeletingAll}
-                  className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 active:scale-95 text-white text-xs font-black inline-flex items-center gap-2 shadow-md transition-all cursor-pointer disabled:opacity-50"
-                >
-                  {isDeletingAll ? (
-                    <>
-                      <RefreshCw className="w-3.5 h-3.5 animate-spin" />
-                      <span>{isAr ? 'جاري التصفير والحذف...' : 'Resetting...'}</span>
-                    </>
-                  ) : (
-                    <>
-                      <Trash2 className="w-3.5 h-3.5" />
-                      <span>{isAr ? 'نعم، حذف وتصفير الكل' : 'Yes, Delete All'}</span>
-                    </>
-                  )}
-                </button>
-              </div>
-            </div>
-          </div>
-        )}
 
       </div>
     </div>

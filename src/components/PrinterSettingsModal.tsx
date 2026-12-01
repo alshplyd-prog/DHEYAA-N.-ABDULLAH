@@ -24,6 +24,7 @@ import {
   Smartphone,
   ExternalLink,
   Eye,
+  FileSpreadsheet,
 } from 'lucide-react';
 import { Language } from '../types';
 import {
@@ -67,6 +68,7 @@ interface PrinterSettingsModalProps {
   onClose: () => void;
   lang: Language;
   onOpenServerQueries?: () => void;
+  onOpenImportExcel?: () => void;
   currentRep?: any;
   isAdmin?: boolean;
 }
@@ -76,6 +78,7 @@ export const PrinterSettingsModal: React.FC<PrinterSettingsModalProps> = ({
   onClose,
   lang,
   onOpenServerQueries,
+  onOpenImportExcel,
   currentRep,
   isAdmin,
 }) => {
@@ -1175,6 +1178,43 @@ export const PrinterSettingsModal: React.FC<PrinterSettingsModalProps> = ({
                 </button>
               </div>
             </div>
+
+            {/* قسم استيراد الزبائن من ملف Excel أو CSV - خاص بالمدير فقط */}
+            {((currentRep ? currentRep.role === 'admin' : true) || isAdmin) && onOpenImportExcel && (
+              <div className="p-3 sm:p-3.5 rounded-2xl bg-gradient-to-r from-emerald-900/10 via-teal-900/10 to-indigo-900/10 border-2 border-emerald-300 dark:border-emerald-800 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 sm:gap-3 shadow-xs mt-2">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <div className="p-2 rounded-xl bg-emerald-600 text-white shadow-sm shrink-0">
+                    <FileSpreadsheet className="w-5 h-5 animate-pulse" />
+                  </div>
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      <span className="text-xs font-black text-slate-900 dark:text-slate-100">
+                        {isAr ? 'استيراد الزبائن (Excel / CSV)' : 'Import Customers (Excel / CSV)'}
+                      </span>
+                      <span className="text-[9px] font-black bg-emerald-100 dark:bg-emerald-950 text-emerald-800 dark:text-emerald-300 px-2 py-0.5 rounded-full border border-emerald-300 dark:border-emerald-700">
+                        {isAr ? 'خاص بالمدير' : 'Admin Only'}
+                      </span>
+                    </div>
+                    <p className="text-[10px] font-bold text-slate-500 dark:text-slate-400 mt-0.5 leading-snug">
+                      {isAr
+                        ? 'إدراج ملف الأسماء، الرقم، القسط، نوع المادة، وسعر البيع مع احتساب الباقي وتنزيل دفعة أولى تاريخ اليوم'
+                        : 'Import customers and sales data from spreadsheet'}
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    onClose();
+                    onOpenImportExcel();
+                  }}
+                  className="w-full sm:w-auto justify-center px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 active:scale-95 text-white text-xs font-black inline-flex items-center gap-1.5 shadow-md cursor-pointer transition-all shrink-0"
+                >
+                  <FileSpreadsheet className="w-3.5 h-3.5" />
+                  <span>{isAr ? 'بدء الاستيراد' : 'Start Import'}</span>
+                </button>
+              </div>
+            )}
 
             {/* قسم استعلامات السيرفر المباشرة - خاص بالمدير فقط */}
             {((currentRep ? currentRep.role === 'admin' : true) || isAdmin) && onOpenServerQueries && (
