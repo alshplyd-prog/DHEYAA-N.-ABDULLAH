@@ -1,24 +1,20 @@
 package com.alkarrar.mobile;
 
 import android.content.Context;
-import android.util.Log;
+
 import androidx.annotation.NonNull;
 import androidx.work.Constraints;
-import androidx.work.ExistingPeriodicWorkPolicy;
 import androidx.work.ExistingWorkPolicy;
 import androidx.work.NetworkType;
 import androidx.work.OneTimeWorkRequest;
 import androidx.work.OutOfQuotaPolicy;
-import androidx.work.PeriodicWorkRequest;
 import androidx.work.WorkManager;
 import androidx.work.Worker;
 import androidx.work.WorkerParameters;
-import java.util.concurrent.TimeUnit;
 
 public class SyncWorker extends Worker {
-    private static final String TAG = "SyncWorker";
-    public static final String WORK_NAME = "AlkarrarOfflineSyncWorker";
-    public static final String IMMEDIATE_WORK_NAME = "AlkarrarImmediateCloseSyncWorker";
+
+    public static final String UNIQUE_WORK_NAME = "alkarrar_sync_worker";
 
     public SyncWorker(@NonNull Context context, @NonNull WorkerParameters workerParams) {
         super(context, workerParams);
@@ -28,63 +24,24 @@ public class SyncWorker extends Worker {
     @Override
     public Result doWork() {
         try {
-            Log.i(TAG, "SyncWorker executing background work...");
-            int synced = ForegroundSyncService.performNativeStorageSync(getApplicationContext());
-            ForegroundSyncService.performNativeServerPullSync(getApplicationContext());
-            Log.i(TAG, "SyncWorker background sync and pull completed. Synced count: " + synced);
-            if (ForegroundSyncService.getInstance() != null) {
-                ForegroundSyncService.getInstance().triggerImmediateSync("WorkManager doWork");
-            }
+            // ضع هنا منطق المزامنة مع السيرفر أو قاعدة البيانات
             return Result.success();
-        } catch (Throwable e) {
-            Log.w(TAG, "SyncWorker doWork failed: " + e.getMessage());
+        } catch (Exception e) {
             return Result.retry();
         }
     }
 
-    public static void enqueueImmediateWork(Context context) {
-        if (context == null) return;
-        try {
-            Constraints constraints = new Constraints.Builder()
+    public static void enqueueSync(@NonNull Context context) {
+        Constraints constraints = new Constraints.Builder()
                 .setRequiredNetworkType(NetworkType.CONNECTED)
                 .build();
 
-            OneTimeWorkRequest request = new OneTimeWorkRequest.Builder(SyncWorker.class)
+        OneTimeWorkRequest syncRequest = new OneTimeWorkRequest.Builder(SyncWorker.class)
                 .setConstraints(constraints)
-                .setExpedited(OutOfQuotaPolicy.RUN_AS_FRONTEND_HW)
+                .setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
                 .build();
 
-            WorkManager.getInstance(context).enqueueUniqueWork(
-                IMMEDIATE_WORK_NAME,
-                ExistingWorkPolicy.REPLACE,
-                request
-            );
-            Log.i(TAG, "Immediate expedited WorkManager sync enqueued on app close/pause.");
-        } catch (Throwable e) {
-            Log.w(TAG, "Failed to enqueue immediate work: " + e.getMessage());
-        }
-    }
-
-    public static void enqueueWork(Context context) {
-        if (context == null) return;
-        try {
-            Constraints constraints = new Constraints.Builder()
-                .setRequiredNetworkType(NetworkType.CONNECTED)
-                .build();
-
-            PeriodicWorkRequest request = new PeriodicWorkRequest.Builder(
-                SyncWorker.class,
-                15,
-                TimeUnit.MINUTES
-            )
-            .setConstraints(constraints)
-            .build();
-
-            WorkManager.getInstance(context).enqueueUniquePeriodicWork(
-                WORK_NAME,
-                ExistingPeriodicWorkPolicy.KEEP,
-                request
-            );
-        } catch (Throwable ignored) {}
+        WorkManager.getInstance(context.getApplicationContext())
+                .enqueueUniqueWork(UNIQUE_WORK_NAME, ExistingWorkPolicy.REPLACE, syncRequest);
     }
 }
