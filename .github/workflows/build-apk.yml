@@ -73,11 +73,21 @@ jobs:
           EOF
           fi
 
-      - name: Build Debug APK with Gradle
+      - name: Repair Gradle Wrapper and Build Debug APK
         working-directory: android
         run: |
+          rm -f gradle/wrapper/gradle-wrapper.jar
+          if command -v gradle >/dev/null 2>&1; then
+            gradle wrapper --no-daemon || true
+          fi
+          if [ ! -s "gradle/wrapper/gradle-wrapper.jar" ]; then
+            GRADLE_VER="$(grep -oE 'gradle-[0-9]+\.[0-9]+(\.[0-9]+)?' gradle/wrapper/gradle-wrapper.properties | head -n 1 | sed 's/gradle-//')"
+            GRADLE_VER="${GRADLE_VER:-8.7}"
+            curl -fsSL "https://raw.githubusercontent.com/gradle/gradle/v${GRADLE_VER}/gradle/wrapper/gradle-wrapper.jar" -o gradle/wrapper/gradle-wrapper.jar || \
+            curl -fsSL "https://github.com/gradle/gradle/raw/v${GRADLE_VER}/gradle/wrapper/gradle-wrapper.jar" -o gradle/wrapper/gradle-wrapper.jar
+          fi
           chmod +x ./gradlew
-          ./gradlew assembleDebug --stacktrace --info
+          ./gradlew assembleDebug --stacktrace
 
       - name: Upload APK Artifact
         if: success()
