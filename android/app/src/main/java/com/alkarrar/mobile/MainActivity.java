@@ -518,6 +518,35 @@ public class MainActivity extends BridgeActivity {
         }
 
         @JavascriptInterface
+        public String getPulledSnapshot() {
+            try {
+                File file = new File(getFilesDir(), "alkarrar_background_pulled_snapshot.json");
+                if (file.exists() && file.length() > 2) {
+                    try (FileInputStream fis = new FileInputStream(file);
+                         ByteArrayOutputStream baos = new ByteArrayOutputStream()) {
+                        byte[] buf = new byte[2048];
+                        int len;
+                        while ((len = fis.read(buf)) != -1) {
+                            baos.write(buf, 0, len);
+                        }
+                        String content = baos.toString("UTF-8").trim();
+                        if (content.startsWith("{")) {
+                            return content;
+                        }
+                    } catch (Throwable ignored) {}
+                }
+                SharedPreferences prefs = getSharedPreferences("AlkarrarSync", Context.MODE_PRIVATE);
+                String prefsSnapshot = prefs.getString("alkarrar_background_pulled_snapshot", null);
+                if (prefsSnapshot != null && prefsSnapshot.trim().startsWith("{")) {
+                    return prefsSnapshot.trim();
+                }
+            } catch (Throwable e) {
+                Log.w(TAG, "getPulledSnapshot error: " + e.getMessage());
+            }
+            return "";
+        }
+
+        @JavascriptInterface
         public boolean showNotification(String title, String body) {
             try {
                 if (!hasNotificationPermission()) {

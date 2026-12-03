@@ -1176,6 +1176,18 @@ export async function saveCurrentRepToIndexedDb(rep: any): Promise<void> {
 export async function checkNativeBackgroundPulledSnapshot(): Promise<boolean> {
   try {
     let raw = typeof localStorage !== 'undefined' ? localStorage.getItem('alkarrar_background_pulled_snapshot') : null;
+    if (!raw && typeof window !== 'undefined') {
+      const androidBridge = (window as any).AndroidInterface || (window as any).AndroidPrinter || (window as any).Android;
+      if (androidBridge && typeof androidBridge.getPulledSnapshot === 'function') {
+        try {
+          const res = androidBridge.getPulledSnapshot();
+          if (res && typeof res === 'string' && res.trim().startsWith('{')) {
+            raw = res.trim();
+            localStorage.setItem('alkarrar_background_pulled_snapshot', raw);
+          }
+        } catch (e) {}
+      }
+    }
     if (raw) {
       const snapshot = JSON.parse(raw);
       if (snapshot && typeof snapshot === 'object') {
