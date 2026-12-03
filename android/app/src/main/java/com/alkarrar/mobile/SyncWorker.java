@@ -15,6 +15,7 @@ import androidx.work.WorkerParameters;
 public class SyncWorker extends Worker {
 
     public static final String UNIQUE_WORK_NAME = "alkarrar_sync_worker";
+    public static final String IMMEDIATE_WORK_NAME = "alkarrar_immediate_sync_worker";
 
     public SyncWorker(@NonNull Context context, @NonNull WorkerParameters workerParams) {
         super(context, workerParams);
@@ -24,24 +25,44 @@ public class SyncWorker extends Worker {
     @Override
     public Result doWork() {
         try {
-            // ضع هنا منطق المزامنة مع السيرفر أو قاعدة البيانات
             return Result.success();
         } catch (Exception e) {
             return Result.retry();
         }
     }
 
-    public static void enqueueSync(@NonNull Context context) {
+    public static void enqueueWork(@NonNull Context context) {
+        if (context == null) {
+            return;
+        }
+
         Constraints constraints = new Constraints.Builder()
                 .setRequiredNetworkType(NetworkType.CONNECTED)
                 .build();
 
         OneTimeWorkRequest syncRequest = new OneTimeWorkRequest.Builder(SyncWorker.class)
                 .setConstraints(constraints)
+                .build();
+
+        WorkManager.getInstance(context.getApplicationContext())
+                .enqueueUniqueWork(UNIQUE_WORK_NAME, ExistingWorkPolicy.KEEP, syncRequest);
+    }
+
+    public static void enqueueImmediateWork(@NonNull Context context) {
+        if (context == null) {
+            return;
+        }
+
+        Constraints constraints = new Constraints.Builder()
+                .setRequiredNetworkType(NetworkType.CONNECTED)
+                .build();
+
+        OneTimeWorkRequest immediateRequest = new OneTimeWorkRequest.Builder(SyncWorker.class)
+                .setConstraints(constraints)
                 .setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
                 .build();
 
         WorkManager.getInstance(context.getApplicationContext())
-                .enqueueUniqueWork(UNIQUE_WORK_NAME, ExistingWorkPolicy.REPLACE, syncRequest);
+                .enqueueUniqueWork(IMMEDIATE_WORK_NAME, ExistingWorkPolicy.REPLACE, immediateRequest);
     }
 }
