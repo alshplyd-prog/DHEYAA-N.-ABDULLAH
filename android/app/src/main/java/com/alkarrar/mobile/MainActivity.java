@@ -87,14 +87,7 @@ public class MainActivity extends BridgeActivity {
         // Register Native Bluetooth & Printer Javascript Interface safely
         setupWebViewInterface();
 
-        // Start Foreground Service for continuous background sync & network listening
-        try {
-            ForegroundSyncService.startSyncService(this);
-        } catch (Throwable e) {
-            Log.w(TAG, "ForegroundSyncService init error: " + e.getMessage());
-        }
-
-        // Enqueue background sync worker for periodic execution
+        // Enqueue background sync worker for silent periodic execution (push & pull) without persistent status bar notification
         try {
             SyncWorker.enqueueWork(this);
         } catch (Throwable e) {

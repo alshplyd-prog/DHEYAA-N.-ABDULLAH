@@ -8,6 +8,7 @@ import androidx.work.ExistingPeriodicWorkPolicy;
 import androidx.work.ExistingWorkPolicy;
 import androidx.work.NetworkType;
 import androidx.work.OneTimeWorkRequest;
+import androidx.work.OutOfQuotaPolicy;
 import androidx.work.PeriodicWorkRequest;
 import androidx.work.WorkManager;
 import androidx.work.Worker;
@@ -29,7 +30,8 @@ public class SyncWorker extends Worker {
         try {
             Log.i(TAG, "SyncWorker executing background work...");
             int synced = ForegroundSyncService.performNativeStorageSync(getApplicationContext());
-            Log.i(TAG, "SyncWorker background sync completed. Synced count: " + synced);
+            ForegroundSyncService.performNativeServerPullSync(getApplicationContext());
+            Log.i(TAG, "SyncWorker background sync and pull completed. Synced count: " + synced);
             if (ForegroundSyncService.getInstance() != null) {
                 ForegroundSyncService.getInstance().triggerImmediateSync("WorkManager doWork");
             }
@@ -49,6 +51,7 @@ public class SyncWorker extends Worker {
 
             OneTimeWorkRequest request = new OneTimeWorkRequest.Builder(SyncWorker.class)
                 .setConstraints(constraints)
+                .setExpedited(OutOfQuotaPolicy.RUN_AS_FRONTEND_HW)
                 .build();
 
             WorkManager.getInstance(context).enqueueUniqueWork(
@@ -56,7 +59,7 @@ public class SyncWorker extends Worker {
                 ExistingWorkPolicy.REPLACE,
                 request
             );
-            Log.i(TAG, "Immediate WorkManager sync enqueued on app close/pause.");
+            Log.i(TAG, "Immediate expedited WorkManager sync enqueued on app close/pause.");
         } catch (Throwable e) {
             Log.w(TAG, "Failed to enqueue immediate work: " + e.getMessage());
         }

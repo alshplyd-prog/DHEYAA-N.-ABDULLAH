@@ -411,15 +411,16 @@ public class ForegroundSyncService extends Service {
             }
         });
 
-        // 4. Native Direct HTTP Fallback Sync in Background Thread
+        // 4. Native Direct HTTP Fallback Sync & Pull in Background Thread
         executorService.execute(new Runnable() {
             @Override
             public void run() {
                 int syncedCount = 0;
                 try {
                     syncedCount = performNativeStorageSync(ForegroundSyncService.this);
+                    performNativeServerPullSync(ForegroundSyncService.this);
                 } catch (Throwable e) {
-                    Log.w(TAG, "Native storage sync error: " + e.getMessage());
+                    Log.w(TAG, "Native storage sync/pull error: " + e.getMessage());
                 } finally {
                     final int count = syncedCount;
                     isSyncing = false;
@@ -427,7 +428,7 @@ public class ForegroundSyncService extends Service {
                         @Override
                         public void run() {
                             if (count > 0) {
-                                updateNotification("تمت مزامنة " + count + " عملية بنجاح ✓");
+                                updateNotification("تمت مزامنة وجلب البيانات بنجاح ✓");
                                 mainHandler.postDelayed(new Runnable() {
                                     @Override
                                     public void run() {
@@ -853,6 +854,90 @@ public class ForegroundSyncService extends Service {
             Log.e(TAG, "Error in performNativeStorageSync: " + e.getMessage());
         }
         return uploadedCount;
+    }
+
+    public static int performNativeServerPullSync(Context context) {
+        if (context == null) context = instance;
+        if (context == null) return 0;
+        try {
+            SharedPreferences prefs = context.getSharedPreferences(PREFS_ALKARRAR, Context.MODE_PRIVATE);
+            String customServerUrl = prefs.getString(KEY_SERVER_URL, null);
+            if (customServerUrl == null) {
+                SharedPreferences capPrefs = context.getSharedPreferences(PREFS_CAPACITOR_STORAGE, Context.MODE_PRIVATE);
+                customServerUrl = capPrefs.getString(KEY_SERVER_URL, null);
+            }
+            if (customServerUrl != null) {
+                String lowerCustom = customServerUrl.toLowerCase().replaceAll("/+$", "");
+                if (lowerCustom.contains("localhost") || lowerCustom.contains("127.0.0.1") ||
+                    lowerCustom.equals("http://72.62.158.128") ||
+                    lowerCustom.contains("ais-dev-") || lowerCustom.contains("ais-pre-")) {
+                    customServerUrl = null;
+                }
+            }
+
+            java.util.List<String> targetUrls = new java.util.ArrayList<>();
+            for (String u : CANDIDATE_SYNC_URLS) {
+                String base = u.replaceAll("/api/sync/batch.*", "");
+                String pullUrl = base + "/api/sync/all";
+                if (!targetUrls.contains(pullUrl)) {
+                    targetUrls.add(pullUrl);
+                }
+            }
+            if (customServerUrl != null && (customServerUrl.startsWith("http://") || customServerUrl.startsWith("https://"))) {
+                String cleanPull = customServerUrl.replaceAll("/+$", "") + "/api/sync/all";
+                if (!targetUrls.contains(cleanPull)) {
+                    targetUrls.add(0, cleanPull);
+                }
+            }
+
+            for (String targetUrl : targetUrls) {
+                try {
+                    URL url = new URL(targetUrl);
+                    HttpURLConnection conn = (HttpURLConnection) url.openConnection();
+                    conn.setRequestMethod("GET");
+                    conn.setRequestProperty("Accept", "application/json");
+                    conn.setConnectTimeout(15000);
+                    conn.setReadTimeout(25000);
+
+                    int code = conn.getResponseCode();
+                    String contentType = conn.getContentType();
+                    if (code >= 200 && code < 300 && (contentType == null || !contentType.toLowerCase().contains("text/html"))) {
+                        java.io.InputStream is = conn.getInputStream();
+                        java.io.ByteArrayOutputStream baos = new java.io.ByteArrayOutputStream();
+                        byte[] buf = new byte[2048];
+                        int l;
+                        while ((l = is.read(buf)) != -1) {
+                            baos.write(buf, 0, l);
+                        }
+                        is.close();
+                        conn.disconnect();
+
+                        String respText = baos.toString("UTF-8");
+                        if (respText != null && respText.trim().startsWith("{")) {
+                            File file = new File(context.getFilesDir(), "alkarrar_background_pulled_snapshot.json");
+                            File tempFile = new File(context.getFilesDir(), "alkarrar_background_pulled_snapshot.json.tmp");
+                            try (FileOutputStream fos = new FileOutputStream(tempFile)) {
+                                fos.write(respText.getBytes("UTF-8"));
+                                fos.flush();
+                            }
+                            if (tempFile.exists()) {
+                                tempFile.renameTo(file);
+                            }
+
+                            prefs.edit().putString("alkarrar_background_pulled_snapshot", respText).commit();
+                            Log.i(TAG, "Successfully pulled and cached server snapshot from " + targetUrl);
+                            return 1;
+                        }
+                    }
+                    conn.disconnect();
+                } catch (Throwable e) {
+                    Log.w(TAG, "Pull sync attempt failed for " + targetUrl + ": " + e.getMessage());
+                }
+            }
+        } catch (Throwable e) {
+            Log.w(TAG, "performNativeServerPullSync error: " + e.getMessage());
+        }
+        return 0;
     }
 
     private void acquirePartialWakeLock() {

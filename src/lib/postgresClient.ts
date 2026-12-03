@@ -1173,10 +1173,42 @@ export async function saveCurrentRepToIndexedDb(rep: any): Promise<void> {
   } catch (e) {}
 }
 
+export async function checkNativeBackgroundPulledSnapshot(): Promise<boolean> {
+  try {
+    let raw = typeof localStorage !== 'undefined' ? localStorage.getItem('alkarrar_background_pulled_snapshot') : null;
+    if (raw) {
+      const snapshot = JSON.parse(raw);
+      if (snapshot && typeof snapshot === 'object') {
+        if (Array.isArray(snapshot.payments)) {
+          setLocalCache('payments', mergeRemoteWithPendingLocal('payments', snapshot.payments));
+        }
+        if (Array.isArray(snapshot.contracts)) {
+          const merged = mergeRemoteWithPendingLocal('contracts', snapshot.contracts);
+          const currentPayments = getLocalCache<any>('payments');
+          const recalculated = recalculateAllContractsFromPayments(merged, currentPayments, false);
+          setLocalCache('contracts', recalculated);
+        }
+        if (Array.isArray(snapshot.inventory)) setLocalCache('inventory', mergeRemoteWithPendingLocal('inventory', snapshot.inventory));
+        if (Array.isArray(snapshot.reps)) setLocalCache('reps', mergeRemoteWithPendingLocal('reps', snapshot.reps));
+        if (Array.isArray(snapshot.funds)) setLocalCache('funds', mergeRemoteWithPendingLocal('funds', snapshot.funds));
+        if (Array.isArray(snapshot.customerLists)) setLocalCache('customer_lists', mergeRemoteWithPendingLocal('customer_lists', snapshot.customerLists));
+        if (Array.isArray(snapshot.employees)) setLocalCache('employees', mergeRemoteWithPendingLocal('employees', snapshot.employees));
+        if (Array.isArray(snapshot.fundTx)) setLocalCache('fund_transactions', mergeRemoteWithPendingLocal('fund_transactions', snapshot.fundTx));
+        if (Array.isArray(snapshot.empTx)) setLocalCache('employee_transactions', mergeRemoteWithPendingLocal('employee_transactions', snapshot.employeeTransactions || snapshot.empTx));
+        if (Array.isArray(snapshot.appointments)) setLocalCache('appointments', mergeRemoteWithPendingLocal('appointments', snapshot.appointments));
+        notifySubscribersRefresh();
+        return true;
+      }
+    }
+  } catch (e) {}
+  return false;
+}
+
 /**
  * Loads snapshot from IndexedDB into localStorage safely without overwriting pending local modifications
  */
 export async function loadSnapshotFromIndexedDbIfAvailable(): Promise<boolean> {
+  await checkNativeBackgroundPulledSnapshot();
   if (typeof indexedDB === 'undefined') return false;
   try {
     const db = await new Promise<IDBDatabase>((resolve, reject) => {
