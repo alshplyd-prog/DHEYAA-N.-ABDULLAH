@@ -3133,7 +3133,6 @@ export default function App() {
       const newFund = { ...fund, id, createdAt: new Date().toISOString() };
       setFunds((prev) => deduplicateEntitiesByName([...prev, newFund]));
       await addFundToFirestore(newFund);
-      await handleRecalculateFundBalances();
       showToast(isAr ? 'تمت إضافة الصندوق الخزني بنجاح' : 'Cash fund added successfully');
     } catch (err: any) {
       console.error('Failed to add fund:', err);
@@ -3149,7 +3148,6 @@ export default function App() {
       }
       setFunds((prev) => prev.map((f) => (f.id === id ? { ...f, ...data } : f)));
       await updateFundInFirestore(id, data);
-      await handleRecalculateFundBalances();
       showToast(isAr ? 'تم تحديث بيانات الصندوق' : 'Cash fund updated');
     } catch (err: any) {
       console.error('Failed to update fund:', err);
@@ -3374,6 +3372,7 @@ export default function App() {
 
   const handleRecalculateFundBalances = async () => {
     try {
+      await flushPendingQueue().catch(() => {});
       const res = await fetchWithFallback('/api/funds/recalculate', { method: 'POST' }, 15000);
       if (res.ok) {
         const data = await res.json();

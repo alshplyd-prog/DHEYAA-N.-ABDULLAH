@@ -663,8 +663,9 @@ function compareEntitiesByOrderIndex(a: any, b: any): number {
   return String(a?.id ?? '').localeCompare(String(b?.id ?? ''));
 }
 
-async function recalculateAllFundBalancesInPg() {
+async function recalculateAllFundBalancesInPg(options?: { allowZeroWhenEmpty?: boolean }) {
   try {
+    const allowZeroWhenEmpty = Boolean(options?.allowZeroWhenEmpty);
     const lists = fileDb.get<any>("customer_lists") || [];
     const funds = fileDb.get<any>("cash_funds") || fileDb.get<any>("funds") || [];
     const defaultFundId = funds.length > 0 ? funds[0].id : null;
@@ -779,25 +780,43 @@ async function recalculateAllFundBalancesInPg() {
             rep_name = EXCLUDED.rep_name
       `).catch(() => {});
 
-      // 4. Compute accurate fund balances based on all fund transactions
-      const dbFunds = await executePg("SELECT id FROM cash_funds WHERE NOT EXISTS (SELECT 1 FROM deleted_records dr WHERE dr.record_id = cash_funds.id)").catch(() => []);
-      for (const f of dbFunds) {
-        const fundId = f.id;
-        const txRes = await executePg(`
-          SELECT COALESCE(SUM(
-            CASE 
-              WHEN type IN ('deposit', 'installment', 'transfer_in', 'employee_repay') AND fund_id = $1 THEN amount
-              WHEN type = 'transfer' AND target_fund_id = $1 THEN amount
-              WHEN type IN ('withdraw', 'transfer_out', 'transfer', 'expense', 'employee_loan') AND fund_id = $1 THEN -amount
-              ELSE 0 
-            END
-          ), 0) as total
-          FROM fund_transactions
-          WHERE (fund_id = $1 OR target_fund_id = $1)
-            AND NOT EXISTS (SELECT 1 FROM deleted_records dr WHERE dr.record_id = fund_transactions.id)
-        `, [fundId]).catch(() => []);
-        const calculatedBalance = Math.max(0, Number(txRes?.[0]?.total) || 0);
-        await executePg(`UPDATE cash_funds SET balance = $1 WHERE id = $2`, [calculatedBalance, fundId]).catch(() => {});
+      // 4. Compute accurate fund balances based on all fund transactions (never zero out on query error or empty initial seed)
+      const totalFtRows = await executePg(
+        "SELECT COUNT(*)::int AS cnt FROM fund_transactions WHERE NOT EXISTS (SELECT 1 FROM deleted_records dr WHERE dr.record_id = fund_transactions.id)"
+      ).catch(() => null);
+      const dbFunds = await executePg(
+        "SELECT id, balance FROM cash_funds WHERE NOT EXISTS (SELECT 1 FROM deleted_records dr WHERE dr.record_id = cash_funds.id)"
+      ).catch(() => null);
+
+      if (Array.isArray(totalFtRows) && Array.isArray(dbFunds)) {
+        const totalFtCount = Number(totalFtRows[0]?.cnt || 0);
+        if (totalFtCount > 0 || allowZeroWhenEmpty) {
+          for (const f of dbFunds) {
+            const fundId = f.id;
+            const txRes = await executePg(`
+              SELECT
+                COUNT(*)::int AS tx_count,
+                COALESCE(SUM(
+                  CASE 
+                    WHEN type IN ('deposit', 'installment', 'transfer_in', 'employee_repay', 'manual_adjustment', 'initial') AND fund_id = $1 THEN amount
+                    WHEN type = 'transfer' AND target_fund_id = $1 THEN amount
+                    WHEN type IN ('withdraw', 'transfer_out', 'transfer', 'expense', 'employee_loan') AND fund_id = $1 THEN -amount
+                    ELSE 0 
+                  END
+                ), 0) as total
+              FROM fund_transactions
+              WHERE (fund_id = $1 OR target_fund_id = $1)
+                AND NOT EXISTS (SELECT 1 FROM deleted_records dr WHERE dr.record_id = fund_transactions.id)
+            `, [fundId]).catch(() => null);
+            if (!Array.isArray(txRes) || txRes.length === 0) continue;
+            const fundTxCount = Number(txRes[0]?.tx_count || 0);
+            if (fundTxCount === 0 && !allowZeroWhenEmpty && Number(f.balance || 0) > 0) {
+              continue;
+            }
+            const calculatedBalance = Math.max(0, Number(txRes[0]?.total) || 0);
+            await executePg(`UPDATE cash_funds SET balance = $1 WHERE id = $2`, [calculatedBalance, fundId]).catch(() => {});
+          }
+        }
       }
     }
 
@@ -897,27 +916,39 @@ async function recalculateAllFundBalancesInPg() {
       fileDb.setAll("fund_transactions", updatedTxs);
     }
 
-    // Recalculate fileDb funds balances
-    for (const key of ["cash_funds", "funds"]) {
-      const curFunds = fileDb.get<any>(key) || [];
-      const updatedCurFunds = curFunds.map((fund: any) => {
-        const fundTxs = updatedTxs.filter((tx: any) => tx.fundId === fund.id || tx.targetFundId === fund.id);
-        const total = fundTxs.reduce((sum: number, tx: any) => {
-          const amt = Number(tx.amount) || 0;
-          if (tx.fundId === fund.id) {
-            if (tx.type === 'deposit' || tx.type === 'installment' || tx.type === 'transfer_in' || tx.type === 'employee_repay') {
-              return sum + amt;
-            } else if (tx.type === 'withdraw' || tx.type === 'transfer_out' || tx.type === 'transfer' || tx.type === 'expense' || tx.type === 'employee_loan') {
-              return sum - amt;
-            }
-          } else if (tx.targetFundId === fund.id && tx.type === 'transfer') {
-            return sum + amt;
+    // Recalculate fileDb funds balances safely (preserve existing non-zero balances if no transactions exist yet)
+    if (updatedTxs.length > 0 || allowZeroWhenEmpty) {
+      for (const key of ["cash_funds", "funds"]) {
+        const curFunds = fileDb.get<any>(key) || [];
+        const updatedCurFunds = curFunds.map((fund: any) => {
+          const fundTxs = updatedTxs.filter((tx: any) => tx.fundId === fund.id || tx.targetFundId === fund.id);
+          if (fundTxs.length === 0 && !allowZeroWhenEmpty && Number(fund.balance || 0) > 0) {
+            return fund;
           }
-          return sum;
-        }, 0);
-        return { ...fund, balance: Math.max(0, total) };
-      });
-      fileDb.setAll(key, updatedCurFunds);
+          const total = fundTxs.reduce((sum: number, tx: any) => {
+            const amt = Number(tx.amount) || 0;
+            if (tx.fundId === fund.id) {
+              if (
+                tx.type === 'deposit' ||
+                tx.type === 'installment' ||
+                tx.type === 'transfer_in' ||
+                tx.type === 'employee_repay' ||
+                tx.type === 'manual_adjustment' ||
+                tx.type === 'initial'
+              ) {
+                return sum + amt;
+              } else if (tx.type === 'withdraw' || tx.type === 'transfer_out' || tx.type === 'transfer' || tx.type === 'expense' || tx.type === 'employee_loan') {
+                return sum - amt;
+              }
+            } else if (tx.targetFundId === fund.id && tx.type === 'transfer') {
+              return sum + amt;
+            }
+            return sum;
+          }, 0);
+          return { ...fund, balance: Math.max(0, total) };
+        });
+        fileDb.setAll(key, updatedCurFunds);
+      }
     }
   } catch (err) {
     console.warn("recalculateAllFundBalancesInPg error:", err);
@@ -1581,11 +1612,11 @@ async function startServer() {
         pgSchemaInitialized = true;
       }
       await cleanupDuplicateEntities().catch((e) => console.warn("Deduplication cleanup notice:", e));
-      await recalculateAllFundBalancesInPg().catch((e) => console.warn("Recalculate balances notice:", e));
       await initVapidKeys().catch((e) => console.warn("Vapid init notice:", e));
       await initPushSubscriptionsTable().catch((e) => console.warn("Push subs table notice:", e));
 
       // If PostgreSQL tables are empty on a freshly connected database (e.g., app_database), seed from FileDB
+      let didPgAutoSeed = false;
       if (isPgConfigured()) {
         try {
           const [salesCntRows, payCntRows] = await Promise.all([
@@ -1622,11 +1653,15 @@ async function startServer() {
             await syncContractBalancesInPgAndFileDb().catch(() => {});
             await recalculateAllFundBalancesInPg().catch(() => {});
             await resequenceRecordNumbersInPgAndFileDb().catch(() => {});
+            didPgAutoSeed = true;
             console.log("[PG Auto-Seed] Completed PostgreSQL migration from FileDB.");
           }
         } catch (seedPgErr) {
           console.warn("[PG Auto-Seed] Notice:", seedPgErr);
         }
+      }
+      if (!didPgAutoSeed) {
+        await recalculateAllFundBalancesInPg().catch((e) => console.warn("Recalculate balances notice:", e));
       }
     })()
       .catch((err) => console.warn("Background DB initialization notice:", err))
@@ -4942,7 +4977,7 @@ async function startServer() {
 
   app.post("/api/funds/recalculate", async (req, res) => {
     try {
-      await recalculateAllFundBalancesInPg();
+      await recalculateAllFundBalancesInPg({ allowZeroWhenEmpty: true });
       bumpSyncVersion();
       const funds = (fileDb.get("cash_funds") || fileDb.get("funds") || []).map(mapFundRow).sort(compareEntitiesByOrderIndex);
       res.json({ success: true, funds });
@@ -4979,10 +5014,11 @@ async function startServer() {
 
       const id = f.id || `fund_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
       const orderIndexVal = f.orderIndex !== undefined ? Number(f.orderIndex) : existingFunds.length;
+      const initBalVal = Math.max(0, Number(f.balance) || 0);
       const saved = fileDb.upsert("cash_funds", {
         id,
         name: f.name || '',
-        balance: Number(f.balance) || 0,
+        balance: initBalVal,
         description: f.description || '',
         orderIndex: orderIndexVal,
         createdAt: f.createdAt || new Date().toISOString()
@@ -4995,29 +5031,44 @@ async function startServer() {
       await executePg(sql1, vals);
 
       if (saved.balance > 0) {
-        const initId = `ft_init_${id}_${Date.now()}`;
+        const initId = f.initTxId || `ft_init_${id}`;
         const note = 'رصيد افتتاحي للصندوق';
-        if (isPgConfigured()) {
-          await executePg(`
-            INSERT INTO fund_transactions (id, fund_id, type, amount, note, rep_name, created_at)
-            VALUES ($1, $2, 'deposit', $3, $4, 'الإدارة', NOW()::text)
-            ON CONFLICT (id) DO NOTHING
-          `, [initId, id, saved.balance, note]).catch(() => {});
+        let hasInitAlready = (fileDb.get<any>("fund_transactions") || []).some(
+          (tx: any) => tx.id === initId || (tx.fundId === id && String(tx.id || '').startsWith('ft_init_'))
+        );
+        if (!hasInitAlready && isPgConfigured()) {
+          const existingInit = await executePg(
+            `SELECT id FROM fund_transactions WHERE id = $1 OR (fund_id = $2 AND id LIKE 'ft_init_%') LIMIT 1`,
+            [initId, id]
+          ).catch(() => []);
+          if (Array.isArray(existingInit) && existingInit.length > 0) {
+            hasInitAlready = true;
+          }
         }
-        fileDb.upsert("fund_transactions", {
-          id: initId,
-          fundId: id,
-          type: 'deposit',
-          amount: saved.balance,
-          note,
-          repName: 'الإدارة',
-          createdAt: new Date().toISOString()
-        });
+        if (!hasInitAlready) {
+          if (isPgConfigured()) {
+            await executePg(`
+              INSERT INTO fund_transactions (id, fund_id, type, amount, note, rep_name, created_at)
+              VALUES ($1, $2, 'deposit', $3, $4, 'الإدارة', NOW()::text)
+              ON CONFLICT (id) DO NOTHING
+            `, [initId, id, saved.balance, note]).catch(() => {});
+          }
+          fileDb.upsert("fund_transactions", {
+            id: initId,
+            fundId: id,
+            type: 'deposit',
+            amount: saved.balance,
+            note,
+            repName: 'الإدارة',
+            createdAt: new Date().toISOString()
+          });
+        }
         await recalculateAllFundBalancesInPg();
       }
 
+      const finalFund = (fileDb.get<any>("cash_funds") || []).find((cf: any) => cf.id === id) || saved;
       bumpSyncVersion();
-      res.json({ success: true, fund: saved });
+      res.json({ success: true, fund: mapFundRow(finalFund) });
     } catch (err: any) {
       res.status(500).json({ error: err.message });
     }
@@ -5077,64 +5128,73 @@ async function startServer() {
 
       const existingFund = (fileDb.get<any>("cash_funds") || []).find((f: any) => f.id === id);
       const balanceToSet = (updates.balance !== undefined && updates.balance !== null && updates.balance !== '')
-        ? Number(updates.balance)
+        ? Math.max(0, Number(updates.balance) || 0)
         : existingFund?.balance;
 
       if (updates.balance !== undefined && updates.balance !== null && updates.balance !== '') {
-        const targetBal = Number(updates.balance);
+        const targetBal = Math.max(0, Number(updates.balance));
         if (!isNaN(targetBal)) {
-          let currentCalcBalance = 0;
-          if (isPgConfigured()) {
-            const txRes = await executePg(`
-              SELECT COALESCE(SUM(
-                CASE 
-                  WHEN type IN ('deposit', 'installment', 'transfer_in', 'employee_repay', 'manual_adjustment', 'initial') AND fund_id = $1 THEN amount
-                  WHEN type = 'transfer' AND target_fund_id = $1 THEN amount
-                  WHEN type IN ('withdraw', 'transfer_out', 'transfer', 'expense', 'employee_loan') AND fund_id = $1 THEN -amount
-                  ELSE 0 
-                END
-              ), 0) as total
-              FROM fund_transactions
-              WHERE (fund_id = $1 OR target_fund_id = $1)
-                AND NOT EXISTS (SELECT 1 FROM deleted_records dr WHERE dr.record_id = fund_transactions.id)
-            `, [id]).catch(() => []);
-            currentCalcBalance = Math.max(0, Number(txRes?.[0]?.total) || 0);
-          } else {
-            const fileFundTxs = fileDb.get<any>("fund_transactions") || [];
-            currentCalcBalance = fileFundTxs.reduce((sum: number, tx: any) => {
-              const amt = Number(tx.amount) || 0;
-              if (tx.fundId === id) {
-                if (['deposit', 'installment', 'transfer_in', 'employee_repay', 'manual_adjustment', 'initial'].includes(tx.type)) return sum + amt;
-                if (['withdraw', 'transfer_out', 'transfer', 'expense', 'employee_loan'].includes(tx.type)) return sum - amt;
-              } else if (tx.targetFundId === id && tx.type === 'transfer') {
-                return sum + amt;
-              }
-              return sum;
-            }, 0);
+          const adjId = updates.adjTxId || `ft_adj_${id}_${Date.now()}`;
+          let adjAlreadyExists = (fileDb.get<any>("fund_transactions") || []).some((tx: any) => tx.id === adjId);
+          if (!adjAlreadyExists && isPgConfigured()) {
+            const existingAdj = await executePg("SELECT id FROM fund_transactions WHERE id = $1 LIMIT 1", [adjId]).catch(() => []);
+            if (Array.isArray(existingAdj) && existingAdj.length > 0) adjAlreadyExists = true;
           }
 
-          const diff = targetBal - currentCalcBalance;
-          if (diff !== 0) {
-            const adjId = `ft_adj_${id}_${Date.now()}`;
-            const adjType = diff > 0 ? 'deposit' : 'withdraw';
-            const adjAmt = Math.abs(diff);
-            const note = 'تعديل يدوي لرصيد الخزينة';
+          if (!adjAlreadyExists) {
+            // Compute TRUE unclamped raw transaction sum so negative deficits are fully accounted for
+            let currentRawBalance = 0;
             if (isPgConfigured()) {
-              await executePg(`
-                INSERT INTO fund_transactions (id, fund_id, type, amount, note, rep_name, created_at)
-                VALUES ($1, $2, $3, $4, $5, 'الإدارة', NOW()::text)
-                ON CONFLICT (id) DO UPDATE SET amount = EXCLUDED.amount
-              `, [adjId, id, adjType, adjAmt, note]).catch(() => {});
+              const txRes = await executePg(`
+                SELECT COALESCE(SUM(
+                  CASE 
+                    WHEN type IN ('deposit', 'installment', 'transfer_in', 'employee_repay', 'manual_adjustment', 'initial') AND fund_id = $1 THEN amount
+                    WHEN type = 'transfer' AND target_fund_id = $1 THEN amount
+                    WHEN type IN ('withdraw', 'transfer_out', 'transfer', 'expense', 'employee_loan') AND fund_id = $1 THEN -amount
+                    ELSE 0 
+                  END
+                ), 0) as total
+                FROM fund_transactions
+                WHERE (fund_id = $1 OR target_fund_id = $1)
+                  AND NOT EXISTS (SELECT 1 FROM deleted_records dr WHERE dr.record_id = fund_transactions.id)
+              `, [id]).catch(() => []);
+              currentRawBalance = Number(txRes?.[0]?.total) || 0;
+            } else {
+              const fileFundTxs = fileDb.get<any>("fund_transactions") || [];
+              currentRawBalance = fileFundTxs.reduce((sum: number, tx: any) => {
+                const amt = Number(tx.amount) || 0;
+                if (tx.fundId === id) {
+                  if (['deposit', 'installment', 'transfer_in', 'employee_repay', 'manual_adjustment', 'initial'].includes(tx.type)) return sum + amt;
+                  if (['withdraw', 'transfer_out', 'transfer', 'expense', 'employee_loan'].includes(tx.type)) return sum - amt;
+                } else if (tx.targetFundId === id && tx.type === 'transfer') {
+                  return sum + amt;
+                }
+                return sum;
+              }, 0);
             }
-            fileDb.upsert("fund_transactions", {
-              id: adjId,
-              fundId: id,
-              type: adjType,
-              amount: adjAmt,
-              note,
-              repName: 'الإدارة',
-              createdAt: new Date().toISOString()
-            });
+
+            const diff = targetBal - currentRawBalance;
+            if (diff !== 0) {
+              const adjType = diff > 0 ? 'deposit' : 'withdraw';
+              const adjAmt = Math.abs(diff);
+              const note = 'تعديل يدوي لرصيد الخزينة';
+              if (isPgConfigured()) {
+                await executePg(`
+                  INSERT INTO fund_transactions (id, fund_id, type, amount, note, rep_name, created_at)
+                  VALUES ($1, $2, $3, $4, $5, 'الإدارة', NOW()::text)
+                  ON CONFLICT (id) DO NOTHING
+                `, [adjId, id, adjType, adjAmt, note]).catch(() => {});
+              }
+              fileDb.upsert("fund_transactions", {
+                id: adjId,
+                fundId: id,
+                type: adjType,
+                amount: adjAmt,
+                note,
+                repName: 'الإدارة',
+                createdAt: new Date().toISOString()
+              });
+            }
           }
         }
       }
@@ -5159,8 +5219,9 @@ async function startServer() {
       );
 
       await recalculateAllFundBalancesInPg();
+      const updatedFund = (fileDb.get<any>("cash_funds") || []).find((f: any) => f.id === id);
       bumpSyncVersion();
-      res.json({ success: true });
+      res.json({ success: true, fund: updatedFund ? mapFundRow(updatedFund) : undefined });
     } catch (err: any) {
       res.status(500).json({ error: err.message });
     }
@@ -6299,7 +6360,7 @@ async function startServer() {
       fileDb.delete("fund_transactions", id);
       await executePg(`DELETE FROM fund_transactions WHERE id = $1`, [id]).catch(() => {});
 
-      await recalculateAllFundBalancesInPg();
+      await recalculateAllFundBalancesInPg({ allowZeroWhenEmpty: true });
 
       bumpSyncVersion();
       res.json({ success: true });
@@ -8497,7 +8558,13 @@ async function startServer() {
             console.warn(`[Sync] Skipped invalid fund record: ${id} with name: ${name}`);
             return true;
           }
-          const balance = Number(payload.balance ?? payload.remainingCapital ?? 0);
+          const incomingBalance = Number(payload.balance ?? payload.remainingCapital ?? 0);
+          const preserveNonZeroBalance = Boolean(skipBalanceRecalc || action.type === 'CREATE_FUND');
+          const existingFileFund = (fileDb.get<any>("cash_funds") || []).find((f: any) => f.id === id);
+          const balance =
+            preserveNonZeroBalance && existingFileFund && Number(existingFileFund.balance || 0) > 0 && incomingBalance === 0
+              ? Number(existingFileFund.balance)
+              : incomingBalance;
           const description = payload.description || payload.notes || '';
           const createdAt = payload.createdAt || new Date().toISOString();
           const orderIndex = payload.orderIndex !== undefined || payload.order_index !== undefined
@@ -8518,11 +8585,108 @@ async function startServer() {
              VALUES ($1,$2,$3,$4,$5,$6)
              ON CONFLICT (id) DO UPDATE SET
                name = EXCLUDED.name, 
-               balance = EXCLUDED.balance, 
+               balance = CASE
+                 WHEN $7::boolean AND cash_funds.balance > 0 AND EXCLUDED.balance = 0 THEN cash_funds.balance
+                 ELSE EXCLUDED.balance
+               END,
                description = EXCLUDED.description,
                order_index = COALESCE(EXCLUDED.order_index, cash_funds.order_index)`,
-            [id, name, balance, description, orderIndex !== undefined ? orderIndex : null, createdAt]
+            [id, name, incomingBalance, description, orderIndex !== undefined ? orderIndex : null, createdAt, preserveNonZeroBalance]
           ).catch(() => {});
+
+          if (action.type === 'CREATE_FUND' && incomingBalance > 0) {
+            const initId = payload.initTxId || `ft_init_${id}`;
+            let hasInit = (fileDb.get<any>("fund_transactions") || []).some(
+              (tx: any) => tx.id === initId || (tx.fundId === id && String(tx.id || '').startsWith('ft_init_'))
+            );
+            if (!hasInit && isPgConfigured()) {
+              const exInit = await executePg(
+                `SELECT id FROM fund_transactions WHERE id = $1 OR (fund_id = $2 AND id LIKE 'ft_init_%') LIMIT 1`,
+                [initId, id]
+              ).catch(() => []);
+              if (Array.isArray(exInit) && exInit.length > 0) hasInit = true;
+            }
+            if (!hasInit) {
+              const note = 'رصيد افتتاحي للصندوق';
+              if (isPgConfigured()) {
+                await executePg(`
+                  INSERT INTO fund_transactions (id, fund_id, type, amount, note, rep_name, created_at)
+                  VALUES ($1, $2, 'deposit', $3, $4, 'الإدارة', $5)
+                  ON CONFLICT (id) DO NOTHING
+                `, [initId, id, incomingBalance, note, createdAt]).catch(() => {});
+              }
+              fileDb.upsert("fund_transactions", {
+                id: initId,
+                fundId: id,
+                type: 'deposit',
+                amount: incomingBalance,
+                note,
+                repName: 'الإدارة',
+                createdAt
+              });
+            }
+          } else if (action.type === 'UPDATE_FUND' && payload.balance !== undefined && payload.balance !== null && payload.balance !== '' && payload.adjTxId) {
+            const targetBal = Math.max(0, Number(payload.balance) || 0);
+            const adjId = String(payload.adjTxId);
+            let adjExists = (fileDb.get<any>("fund_transactions") || []).some((tx: any) => tx.id === adjId);
+            if (!adjExists && isPgConfigured()) {
+              const exAdj = await executePg("SELECT id FROM fund_transactions WHERE id = $1 LIMIT 1", [adjId]).catch(() => []);
+              if (Array.isArray(exAdj) && exAdj.length > 0) adjExists = true;
+            }
+            if (!adjExists) {
+              let currentRawBalance = 0;
+              if (isPgConfigured()) {
+                const txRes = await executePg(`
+                  SELECT COALESCE(SUM(
+                    CASE 
+                      WHEN type IN ('deposit', 'installment', 'transfer_in', 'employee_repay', 'manual_adjustment', 'initial') AND fund_id = $1 THEN amount
+                      WHEN type = 'transfer' AND target_fund_id = $1 THEN amount
+                      WHEN type IN ('withdraw', 'transfer_out', 'transfer', 'expense', 'employee_loan') AND fund_id = $1 THEN -amount
+                      ELSE 0 
+                    END
+                  ), 0) as total
+                  FROM fund_transactions
+                  WHERE (fund_id = $1 OR target_fund_id = $1)
+                    AND NOT EXISTS (SELECT 1 FROM deleted_records dr WHERE dr.record_id = fund_transactions.id)
+                `, [id]).catch(() => []);
+                currentRawBalance = Number(txRes?.[0]?.total) || 0;
+              } else {
+                const fileFundTxs = fileDb.get<any>("fund_transactions") || [];
+                currentRawBalance = fileFundTxs.reduce((sum: number, tx: any) => {
+                  const amt = Number(tx.amount) || 0;
+                  if (tx.fundId === id) {
+                    if (['deposit', 'installment', 'transfer_in', 'employee_repay', 'manual_adjustment', 'initial'].includes(tx.type)) return sum + amt;
+                    if (['withdraw', 'transfer_out', 'transfer', 'expense', 'employee_loan'].includes(tx.type)) return sum - amt;
+                  } else if (tx.targetFundId === id && tx.type === 'transfer') {
+                    return sum + amt;
+                  }
+                  return sum;
+                }, 0);
+              }
+              const diff = targetBal - currentRawBalance;
+              if (diff !== 0) {
+                const adjType = diff > 0 ? 'deposit' : 'withdraw';
+                const adjAmt = Math.abs(diff);
+                const note = 'تعديل يدوي لرصيد الخزينة';
+                if (isPgConfigured()) {
+                  await executePg(`
+                    INSERT INTO fund_transactions (id, fund_id, type, amount, note, rep_name, created_at)
+                    VALUES ($1, $2, $3, $4, $5, 'الإدارة', NOW()::text)
+                    ON CONFLICT (id) DO NOTHING
+                  `, [adjId, id, adjType, adjAmt, note]).catch(() => {});
+                }
+                fileDb.upsert("fund_transactions", {
+                  id: adjId,
+                  fundId: id,
+                  type: adjType,
+                  amount: adjAmt,
+                  note,
+                  repName: 'الإدارة',
+                  createdAt: new Date().toISOString()
+                });
+              }
+            }
+          }
 
           return true;
         }
@@ -10033,6 +10197,7 @@ async function startServer() {
       }
 
       await syncContractBalancesInPgAndFileDb().catch(() => {});
+      await recalculateAllFundBalancesInPg().catch(() => {});
       await syncCustomersTableInPg().catch(() => {});
       await resequenceRecordNumbersInPgAndFileDb();
       bumpSyncVersion();

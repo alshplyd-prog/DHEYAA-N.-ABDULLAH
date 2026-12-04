@@ -292,17 +292,28 @@ export const FundsView: React.FC<FundsViewProps> = ({
       return;
     }
 
+    const normalizeNumericInput = (raw: string): number => {
+      const normalized = String(raw || '')
+        .replace(/[٠-٩]/g, (d) => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d)))
+        .replace(/[۰-۹]/g, (d) => String('۰۱۲۳۴۵۶۷۸۹'.indexOf(d)))
+        .replace(/[,\s٬،]/g, '')
+        .trim();
+      if (!normalized) return NaN;
+      return Number(normalized);
+    };
+
     if (editingFund) {
-      const parsedBalance = fundBalance.trim() === '' ? editingFund.balance : Number(fundBalance);
+      const parsedBalance = fundBalance.trim() === '' ? editingFund.balance : normalizeNumericInput(fundBalance);
       onUpdateFund(editingFund.id, {
         name: trimmedName,
-        balance: isNaN(parsedBalance) ? editingFund.balance : parsedBalance,
+        balance: isNaN(parsedBalance) ? editingFund.balance : Math.max(0, parsedBalance),
         description: fundDescription.trim(),
       });
     } else {
+      const parsedBalance = normalizeNumericInput(fundBalance);
       onAddFund({
         name: trimmedName,
-        balance: Number(fundBalance) || 0,
+        balance: !isNaN(parsedBalance) ? Math.max(0, parsedBalance) : 0,
         description: fundDescription.trim(),
       });
     }
@@ -1539,7 +1550,9 @@ export const FundsView: React.FC<FundsViewProps> = ({
 
               <div>
                 <label className="block font-bold text-slate-700 dark:text-slate-300 mb-1">
-                  {isAr ? 'الرصيد الأولي (د.ع)' : 'Initial Balance (IQD)'}
+                  {editingFund
+                    ? (isAr ? 'الرصيد الحالي للصندوق (د.ع)' : 'Current Balance (IQD)')
+                    : (isAr ? 'الرصيد الأولي (د.ع)' : 'Initial Balance (IQD)')}
                 </label>
                 <input
                   type="number"

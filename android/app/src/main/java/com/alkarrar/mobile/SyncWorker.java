@@ -25,6 +25,9 @@ public class SyncWorker extends Worker {
     @Override
     public Result doWork() {
         try {
+            Context appContext = getApplicationContext();
+            ForegroundSyncService.performNativeStorageSync(appContext);
+            ForegroundSyncService.performNativeServerPullSync(appContext);
             return Result.success();
         } catch (Exception e) {
             return Result.retry();

@@ -522,12 +522,15 @@ function mergeRemoteWithPendingLocal<T extends { id?: string; name?: string }>(t
     }
 
     // Filter out orphaned ft_pay_ or ft_emp_ transactions whose underlying payment or employee transaction is deleted
+    // Guard: only prune against activePaymentIds/activeEmpTxIds when those caches are actually populated!
     if (tableName === 'fund_transactions') {
       const activePayments = getLocalCache<any>('payments');
+      const hasPaymentsCache = Array.isArray(activePayments) && activePayments.length > 0;
       const activePaymentIds = new Set(
         activePayments.filter((p: any) => p && p.id && !deletedSet.has(String(p.id))).map((p: any) => String(p.id))
       );
       const activeEmpTxs = getLocalCache<any>('employee_transactions');
+      const hasEmpTxCache = Array.isArray(activeEmpTxs) && activeEmpTxs.length > 0;
       const activeEmpTxIds = new Set(
         activeEmpTxs.filter((t: any) => t && t.id && !deletedSet.has(String(t.id))).map((t: any) => String(t.id))
       );
@@ -535,12 +538,12 @@ function mergeRemoteWithPendingLocal<T extends { id?: string; name?: string }>(t
       for (const [key] of Array.from(map.entries())) {
         if (key.startsWith('ft_pay_')) {
           const pId = key.replace('ft_pay_', '');
-          if (!activePaymentIds.has(pId) || deletedSet.has(pId)) {
+          if (deletedSet.has(pId) || (hasPaymentsCache && !activePaymentIds.has(pId))) {
             map.delete(key);
           }
         } else if (key.startsWith('ft_emp_')) {
           const empTxId = key.replace('ft_emp_', '');
-          if (!activeEmpTxIds.has(empTxId) || deletedSet.has(empTxId)) {
+          if (deletedSet.has(empTxId) || (hasEmpTxCache && !activeEmpTxIds.has(empTxId))) {
             map.delete(key);
           }
         }
@@ -887,15 +890,117 @@ export function recalculateAllContractsFromPayments(
   }
 }
 
-export function recalculateLocalFundBalances(persistToCache = true): any[] {
+const FUND_TX_AUTHORITATIVE_KEY = 'alkarrar_fund_tx_authoritative';
+
+function isFundTxAuthoritative(): boolean {
+  try {
+    return typeof localStorage !== 'undefined' && localStorage.getItem(FUND_TX_AUTHORITATIVE_KEY) === '1';
+  } catch (e) {
+    return false;
+  }
+}
+
+function setFundTxAuthoritative(val: boolean): void {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      if (val) localStorage.setItem(FUND_TX_AUTHORITATIVE_KEY, '1');
+      else localStorage.removeItem(FUND_TX_AUTHORITATIVE_KEY);
+    }
+  } catch (e) {}
+}
+
+function adjustLocalFundBalanceByDelta(fundId: string | null | undefined, delta: number): void {
+  if (!fundId || !delta || isNaN(delta)) return;
+  try {
+    const funds = getLocalCache<any>('funds');
+    const target = funds.find((f: any) => f && f.id === fundId);
+    if (target) {
+      updateLocalCacheItem('funds', {
+        ...target,
+        balance: Math.max(0, (Number(target.balance) || 0) + delta),
+      });
+    }
+  } catch (e) {}
+}
+
+function getRawLocalFundTxSum(fundId: string): { hasTx: boolean; rawSum: number } {
+  try {
+    const txs = getLocalCache<any>('fund_transactions');
+    if (!Array.isArray(txs) || txs.length === 0) {
+      return { hasTx: false, rawSum: 0 };
+    }
+    const deletedIds = getDeletedRecordIds();
+    const activePayments = getLocalCache<any>('payments');
+    const hasPaymentsCache = Array.isArray(activePayments) && activePayments.length > 0;
+    const activePaymentIds = new Set(
+      activePayments
+        .filter((p: any) => p && p.id && !deletedIds.has(String(p.id)))
+        .map((p: any) => String(p.id))
+    );
+    const activeEmpTx = getLocalCache<any>('employee_transactions');
+    const hasEmpTxCache = Array.isArray(activeEmpTx) && activeEmpTx.length > 0;
+    const activeEmpTxIds = new Set(
+      activeEmpTx
+        .filter((t: any) => t && t.id && !deletedIds.has(String(t.id)))
+        .map((t: any) => String(t.id))
+    );
+
+    const uniqueTxMap = new Map<string, any>();
+    for (const tx of txs) {
+      if (!tx || !tx.id || deletedIds.has(String(tx.id))) continue;
+      const txId = String(tx.id);
+      if (txId.startsWith('ft_pay_')) {
+        const pId = txId.replace('ft_pay_', '');
+        if (deletedIds.has(pId) || (hasPaymentsCache && !activePaymentIds.has(pId))) continue;
+      } else if (txId.startsWith('ft_emp_')) {
+        const empTxId = txId.replace('ft_emp_', '');
+        if (deletedIds.has(empTxId) || (hasEmpTxCache && !activeEmpTxIds.has(empTxId))) continue;
+      }
+      uniqueTxMap.set(txId, tx);
+    }
+
+    let hasTx = false;
+    let rawSum = 0;
+    for (const tx of uniqueTxMap.values()) {
+      const amt = Number(tx.amount ?? tx.amountPaid) || 0;
+      const txFundId = tx.fundId ?? tx.fund_id;
+      const txTargetFundId = tx.targetFundId ?? tx.target_fund_id;
+      if (txFundId === fundId) {
+        hasTx = true;
+        if (['deposit', 'installment', 'transfer_in', 'employee_repay', 'manual_adjustment', 'initial'].includes(tx.type)) {
+          rawSum += amt;
+        } else if (['withdraw', 'transfer_out', 'transfer', 'expense', 'employee_loan'].includes(tx.type)) {
+          rawSum -= amt;
+        }
+      } else if (txTargetFundId === fundId && tx.type === 'transfer') {
+        hasTx = true;
+        rawSum += amt;
+      }
+    }
+    return { hasTx, rawSum };
+  } catch (e) {
+    return { hasTx: false, rawSum: 0 };
+  }
+}
+
+export function recalculateLocalFundBalances(persistToCache = true, options?: { force?: boolean }): any[] {
   try {
     const funds = getLocalCache<any>('funds');
     const txs = getLocalCache<any>('fund_transactions');
     if (!Array.isArray(funds) || funds.length === 0) return funds || [];
 
+    // Never wipe fund balances to 0 when fund_transactions is empty or has not been authoritatively fetched from the server
+    if (!Array.isArray(txs) || txs.length === 0) {
+      return funds;
+    }
+    if (!options?.force && !isFundTxAuthoritative()) {
+      return funds;
+    }
+
     const deletedIds = getDeletedRecordIds();
 
     const activePayments = getLocalCache<any>('payments');
+    const hasPaymentsCache = Array.isArray(activePayments) && activePayments.length > 0;
     const activePaymentIds = new Set(
       activePayments
         .filter((p: any) => p && p.id && !deletedIds.has(String(p.id)))
@@ -903,35 +1008,44 @@ export function recalculateLocalFundBalances(persistToCache = true): any[] {
     );
 
     const activeEmpTx = getLocalCache<any>('employee_transactions');
+    const hasEmpTxCache = Array.isArray(activeEmpTx) && activeEmpTx.length > 0;
     const activeEmpTxIds = new Set(
       activeEmpTx
         .filter((t: any) => t && t.id && !deletedIds.has(String(t.id)))
         .map((t: any) => String(t.id))
     );
 
-    const activeTxs = Array.isArray(txs)
-      ? txs.filter((tx: any) => {
-          if (!tx || !tx.id || deletedIds.has(String(tx.id))) return false;
-          const txId = String(tx.id);
-          if (txId.startsWith('ft_pay_')) {
-            const pId = txId.replace('ft_pay_', '');
-            if (!activePaymentIds.has(pId) || deletedIds.has(pId)) return false;
-          } else if (txId.startsWith('ft_emp_')) {
-            const empTxId = txId.replace('ft_emp_', '');
-            if (!activeEmpTxIds.has(empTxId) || deletedIds.has(empTxId)) return false;
-          }
-          return true;
-        })
-      : [];
+    const activeTxs = txs.filter((tx: any) => {
+      if (!tx || !tx.id || deletedIds.has(String(tx.id))) return false;
+      const txId = String(tx.id);
+      if (txId.startsWith('ft_pay_')) {
+        const pId = txId.replace('ft_pay_', '');
+        if (deletedIds.has(pId) || (hasPaymentsCache && !activePaymentIds.has(pId))) return false;
+      } else if (txId.startsWith('ft_emp_')) {
+        const empTxId = txId.replace('ft_emp_', '');
+        if (deletedIds.has(empTxId) || (hasEmpTxCache && !activeEmpTxIds.has(empTxId))) return false;
+      }
+      return true;
+    });
 
     const uniqueTxMap = new Map<string, any>();
     for (const tx of activeTxs) {
       uniqueTxMap.set(String(tx.id), tx);
     }
     const cleanActiveTxs = Array.from(uniqueTxMap.values());
+    if (cleanActiveTxs.length === 0) {
+      return funds;
+    }
 
     const updatedFunds = funds.map((fund: any) => {
       const fundId = fund.id;
+      const fundHasAnyTx = cleanActiveTxs.some(
+        (tx: any) => (tx.fundId ?? tx.fund_id) === fundId || (tx.targetFundId ?? tx.target_fund_id) === fundId
+      );
+      if (!fundHasAnyTx) {
+        return fund;
+      }
+
       const total = cleanActiveTxs.reduce((sum: number, tx: any) => {
         const amt = Number(tx.amount ?? tx.amountPaid) || 0;
         const txFundId = tx.fundId ?? tx.fund_id;
@@ -1175,8 +1289,8 @@ export async function saveCurrentRepToIndexedDb(rep: any): Promise<void> {
 
 export async function checkNativeBackgroundPulledSnapshot(): Promise<boolean> {
   try {
-    let raw = typeof localStorage !== 'undefined' ? localStorage.getItem('alkarrar_background_pulled_snapshot') : null;
-    if (!raw && typeof window !== 'undefined') {
+    let raw: string | null = null;
+    if (typeof window !== 'undefined') {
       const androidBridge = (window as any).AndroidInterface || (window as any).AndroidPrinter || (window as any).Android;
       if (androidBridge && typeof androidBridge.getPulledSnapshot === 'function') {
         try {
@@ -1188,26 +1302,59 @@ export async function checkNativeBackgroundPulledSnapshot(): Promise<boolean> {
         } catch (e) {}
       }
     }
+    if (!raw && typeof localStorage !== 'undefined') {
+      raw = localStorage.getItem('alkarrar_background_pulled_snapshot');
+    }
     if (raw) {
       const snapshot = JSON.parse(raw);
       if (snapshot && typeof snapshot === 'object') {
+        if (Array.isArray(snapshot.deletedRecordIds)) {
+          purgeDeletedIdsFromAllCaches(snapshot.deletedRecordIds);
+          markRecordAsDeleted(snapshot.deletedRecordIds);
+        }
         if (Array.isArray(snapshot.payments)) {
           setLocalCache('payments', mergeRemoteWithPendingLocal('payments', snapshot.payments));
+        }
+        if (Array.isArray(snapshot.customers)) {
+          setLocalCache('customers', mergeRemoteWithPendingLocal('customers', snapshot.customers));
         }
         if (Array.isArray(snapshot.contracts)) {
           const merged = mergeRemoteWithPendingLocal('contracts', snapshot.contracts);
           const currentPayments = getLocalCache<any>('payments');
           const recalculated = recalculateAllContractsFromPayments(merged, currentPayments, false);
-          setLocalCache('contracts', recalculated);
+          setLocalCache('contracts', enrichContractsWithCustomerLocations(recalculated, snapshot.customers));
         }
         if (Array.isArray(snapshot.inventory)) setLocalCache('inventory', mergeRemoteWithPendingLocal('inventory', snapshot.inventory));
         if (Array.isArray(snapshot.reps)) setLocalCache('reps', mergeRemoteWithPendingLocal('reps', snapshot.reps));
         if (Array.isArray(snapshot.funds)) setLocalCache('funds', mergeRemoteWithPendingLocal('funds', snapshot.funds));
         if (Array.isArray(snapshot.customerLists)) setLocalCache('customer_lists', mergeRemoteWithPendingLocal('customer_lists', snapshot.customerLists));
         if (Array.isArray(snapshot.employees)) setLocalCache('employees', mergeRemoteWithPendingLocal('employees', snapshot.employees));
-        if (Array.isArray(snapshot.fundTx)) setLocalCache('fund_transactions', mergeRemoteWithPendingLocal('fund_transactions', snapshot.fundTx));
-        if (Array.isArray(snapshot.empTx)) setLocalCache('employee_transactions', mergeRemoteWithPendingLocal('employee_transactions', snapshot.employeeTransactions || snapshot.empTx));
+
+        const incomingEmpTx = Array.isArray(snapshot.employeeTransactions)
+          ? snapshot.employeeTransactions
+          : (Array.isArray(snapshot.empTx) ? snapshot.empTx : null);
+        if (incomingEmpTx) {
+          setLocalCache('employee_transactions', mergeRemoteWithPendingLocal('employee_transactions', incomingEmpTx));
+        }
+
+        const incomingFundTx = Array.isArray(snapshot.fundTransactions)
+          ? snapshot.fundTransactions
+          : (Array.isArray(snapshot.fundTx) ? snapshot.fundTx : null);
+        if (incomingFundTx) {
+          setLocalCache('fund_transactions', mergeRemoteWithPendingLocal('fund_transactions', incomingFundTx));
+        }
+        if (Array.isArray(snapshot.paymentConflicts)) {
+          const realConflicts = snapshot.paymentConflicts.filter((c: any) => c.id !== '__appointments_sync_master__' && c.status !== 'appointment_sync_record' && c.contractId !== 'appointments_container');
+          setLocalCache('payment_conflicts', mergeRemoteWithPendingLocal('payment_conflicts', realConflicts));
+        }
         if (Array.isArray(snapshot.appointments)) setLocalCache('appointments', mergeRemoteWithPendingLocal('appointments', snapshot.appointments));
+
+        if (incomingFundTx && Array.isArray(snapshot.payments)) {
+          setFundTxAuthoritative(true);
+          if (incomingFundTx.length > 0) {
+            recalculateLocalFundBalances(true);
+          }
+        }
         notifySubscribersRefresh();
         return true;
       }
@@ -1261,8 +1408,14 @@ export async function loadSnapshotFromIndexedDbIfAvailable(): Promise<boolean> {
       if (Array.isArray(snapshot.funds) && snapshot.funds.length > 0) setLocalCache('funds', mergeRemoteWithPendingLocal('funds', snapshot.funds));
       if (Array.isArray(snapshot.customerLists) && snapshot.customerLists.length > 0) setLocalCache('customer_lists', mergeRemoteWithPendingLocal('customer_lists', snapshot.customerLists));
       if (Array.isArray(snapshot.employees) && snapshot.employees.length > 0) setLocalCache('employees', mergeRemoteWithPendingLocal('employees', snapshot.employees));
-      if (Array.isArray(snapshot.fundTx)) setLocalCache('fund_transactions', mergeRemoteWithPendingLocal('fund_transactions', snapshot.fundTx));
-      if (Array.isArray(snapshot.empTx)) setLocalCache('employee_transactions', mergeRemoteWithPendingLocal('employee_transactions', snapshot.empTx));
+      const snapEmpTx = Array.isArray(snapshot.employeeTransactions)
+        ? snapshot.employeeTransactions
+        : (Array.isArray(snapshot.empTx) ? snapshot.empTx : null);
+      if (snapEmpTx) setLocalCache('employee_transactions', mergeRemoteWithPendingLocal('employee_transactions', snapEmpTx));
+      const snapFundTx = Array.isArray(snapshot.fundTransactions)
+        ? snapshot.fundTransactions
+        : (Array.isArray(snapshot.fundTx) ? snapshot.fundTx : null);
+      if (snapFundTx) setLocalCache('fund_transactions', mergeRemoteWithPendingLocal('fund_transactions', snapFundTx));
       if (Array.isArray(snapshot.appointments)) setLocalCache('appointments', mergeRemoteWithPendingLocal('appointments', snapshot.appointments));
 
       notifySubscribersRefresh();
@@ -1293,8 +1446,8 @@ export async function loadSnapshotFromIndexedDbIfAvailable(): Promise<boolean> {
           if (Array.isArray(bundled.customerLists) && bundled.customerLists.length > 0) {
             setLocalCache('customer_lists', bundled.customerLists);
           }
-          if (Array.isArray(bundled.funds) && bundled.funds.length > 0 && getLocalCache('funds').length === 0) {
-            setLocalCache('funds', bundled.funds);
+          if (Array.isArray(bundled.funds) && bundled.funds.length > 0 && (isDemoOrEmpty || getLocalCache('funds').length === 0)) {
+            setLocalCache('funds', mergeRemoteWithPendingLocal('funds', bundled.funds));
           }
           if (Array.isArray(bundled.reps) && bundled.reps.length > 0) {
             setLocalCache('reps', bundled.reps);
@@ -2275,11 +2428,11 @@ export async function reconcileAllLocalWithDatabase(options?: {
         if (Array.isArray(data.employees)) {
           setLocalCache('employees', mergeRemoteWithPendingLocal('employees', data.employees));
         }
-        if (Array.isArray(data.fundTransactions)) {
-          setLocalCache('fund_transactions', mergeRemoteWithPendingLocal('fund_transactions', data.fundTransactions));
-        }
         if (Array.isArray(data.employeeTransactions)) {
           setLocalCache('employee_transactions', mergeRemoteWithPendingLocal('employee_transactions', data.employeeTransactions));
+        }
+        if (Array.isArray(data.fundTransactions)) {
+          setLocalCache('fund_transactions', mergeRemoteWithPendingLocal('fund_transactions', data.fundTransactions));
         }
         if (Array.isArray(data.paymentConflicts)) {
           const realConflicts = data.paymentConflicts.filter((c: any) => c.id !== '__appointments_sync_master__' && c.status !== 'appointment_sync_record' && c.contractId !== 'appointments_container');
@@ -2289,7 +2442,12 @@ export async function reconcileAllLocalWithDatabase(options?: {
           setLocalCache('appointments', mergeRemoteWithPendingLocal('appointments', data.appointments));
         }
 
-        recalculateLocalFundBalances(true);
+        if (Array.isArray(data.fundTransactions) && Array.isArray(data.payments)) {
+          setFundTxAuthoritative(true);
+          if (data.fundTransactions.length > 0) {
+            recalculateLocalFundBalances(true);
+          }
+        }
 
         if (Array.isArray(data.contracts) && Array.isArray(data.customers)) {
           void autoHealMismatchedCustomersOnServer(getLocalCache<any>('contracts'), getLocalCache<any>('customers'));
@@ -3510,7 +3668,11 @@ export const recordPaymentInDatabase = async (arg1: any, arg2?: any, arg3?: any,
       createdAt: payload.paymentDate || payload.createdAt || new Date().toISOString(),
     };
     updateLocalCacheItem('fund_transactions', txObj);
-    recalculateLocalFundBalances(true);
+    if (isFundTxAuthoritative() && getLocalCache<any>('fund_transactions').length > 0) {
+      recalculateLocalFundBalances(true);
+    } else {
+      adjustLocalFundBalanceByDelta(resolvedFundId, numAmount);
+    }
   }
 
   const payPromise = addToPendingQueue('CREATE_PAYMENT', payload);
@@ -3736,8 +3898,11 @@ export const deletePaymentFromDatabase = async (id: string | any, _contracts?: a
 
   // Immediately deduct from local fund cache and remove transaction
   if (fundId && payAmt > 0) {
+    adjustLocalFundBalanceByDelta(fundId, -payAmt);
     removeLocalCacheItem('fund_transactions', `ft_pay_${docId}`);
-    recalculateLocalFundBalances(true);
+    if (isFundTxAuthoritative()) {
+      recalculateLocalFundBalances(true);
+    }
   }
 
   markRecordAsDeleted(docId, 'payments');
@@ -3846,6 +4011,7 @@ export const deleteMultiplePaymentsFromDatabase = async (payments: any[], _contr
     }
 
     if (fundId && payAmt > 0) {
+      adjustLocalFundBalanceByDelta(fundId, -payAmt);
       removeLocalCacheItem('fund_transactions', `ft_pay_${docId}`);
     }
 
@@ -3874,7 +4040,9 @@ export const deleteMultiplePaymentsFromDatabase = async (payments: any[], _contr
     }
   }
 
-  recalculateLocalFundBalances(true);
+  if (isFundTxAuthoritative()) {
+    recalculateLocalFundBalances(true);
+  }
 
   // Trigger batch API call to server
   try {
@@ -4125,36 +4293,74 @@ export const deleteRepFromDatabase = async (id: string | any, ..._rest: any[]) =
 };
 export const deleteRepFromFirestore = deleteRepFromDatabase;
 
+async function refreshFundsAndTransactionsFromServer() {
+  try {
+    const [fundsRes, txRes] = await Promise.all([
+      fetchWithFallback('/api/funds', undefined, 12000).catch(() => null),
+      fetchWithFallback('/api/fund-transactions', undefined, 15000).catch(() => null),
+    ]);
+
+    if (fundsRes && fundsRes.ok) {
+      const fData = await fundsRes.json().catch(() => null);
+      if (Array.isArray(fData)) {
+        const mappedFunds = fData.map((row) => mapRow('funds', row));
+        setLocalCache('funds', mergeRemoteWithPendingLocal('funds', mappedFunds));
+      }
+    }
+    if (txRes && txRes.ok) {
+      const tData = await txRes.json().catch(() => null);
+      if (Array.isArray(tData)) {
+        const mappedTxs = tData.map((row) => mapRow('fund_transactions', row));
+        setLocalCache('fund_transactions', mergeRemoteWithPendingLocal('fund_transactions', mappedTxs));
+        setFundTxAuthoritative(true);
+      }
+    }
+    mirrorLocalSnapshotToIndexedDb(true);
+    emitCacheToSubscribersImmediate();
+  } catch (e) {}
+}
+
 // --- Funds ---
 export const addFundToDatabase = async (fund: any, ..._rest: any[]) => {
   if (!fund) return;
   const current = getLocalCache<any>('funds');
   const id = fund.id || `fund_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
   const orderIndex = fund.orderIndex !== undefined ? Number(fund.orderIndex) : current.length;
-  const payload = { ...fund, id, orderIndex };
+  const initBal = Math.max(0, Number(fund.balance) || 0);
+  const initTxId = `ft_init_${id}`;
+  const payload = { ...fund, id, balance: initBal, orderIndex, initTxId };
+
   updateLocalCacheItem('funds', payload);
 
-  const initBal = Number(payload.balance) || 0;
-  if (initBal > 0) {
-    const initId = `ft_init_${id}_${Date.now()}`;
-    const txObj = {
-      id: initId,
-      fundId: id,
-      type: 'deposit',
-      amount: initBal,
-      note: 'رصيد افتتاحي للصندوق',
-      repName: 'الإدارة',
-      createdAt: new Date().toISOString(),
-    };
+  const txObj =
+    initBal > 0
+      ? {
+          id: initTxId,
+          fundId: id,
+          type: 'deposit',
+          amount: initBal,
+          note: 'رصيد افتتاحي للصندوق',
+          repName: 'الإدارة',
+          createdAt: new Date().toISOString(),
+        }
+      : null;
+
+  if (txObj) {
     updateLocalCacheItem('fund_transactions', txObj);
-    const txqPromise = addToPendingQueue('CREATE_FUND_TRANSACTION', txObj);
-    saveToPostgres('fund-transactions', 'POST', txObj, txqPromise);
   }
 
-  recalculateLocalFundBalances(true);
+  emitCacheToSubscribersImmediate();
 
   const qPromise = addToPendingQueue('CREATE_FUND', payload);
-  saveToPostgres('funds', 'POST', payload, qPromise);
+  const serverRes = await saveToPostgres('funds', 'POST', payload, qPromise);
+
+  if (serverRes && serverRes.success) {
+    await refreshFundsAndTransactionsFromServer();
+  } else if (txObj) {
+    // Offline: queue initial deposit transaction too so it syncs cleanly across all server versions
+    await addToPendingQueue('CREATE_FUND_TRANSACTION', txObj).catch(() => {});
+  }
+  return serverRes;
 };
 export const addFundToFirestore = addFundToDatabase;
 
@@ -4165,38 +4371,78 @@ export const updateFundInDatabase = async (id: string | any, updates?: any, ..._
 
   const current = getLocalCache<any>('funds');
   const existing = current.find((f) => f.id === docId);
-  const merged = existing ? { ...existing, ...payload } : payload;
 
-  if (payload.balance !== undefined && payload.balance !== null && payload.balance !== '') {
-    const targetBal = Number(payload.balance);
-    if (!isNaN(targetBal)) {
-      const recalculatedFunds = recalculateLocalFundBalances(false);
-      const targetFund = recalculatedFunds.find((f: any) => f.id === docId);
-      const currentCalcBal = Number(targetFund?.balance) || 0;
-      const diff = targetBal - currentCalcBal;
-      if (diff !== 0) {
-        const adjId = `ft_adj_${docId}_${Date.now()}`;
-        const txObj = {
-          id: adjId,
-          fundId: docId,
-          type: diff > 0 ? 'deposit' : 'withdraw',
-          amount: Math.abs(diff),
-          note: 'تعديل يدوي لرصيد الخزينة',
-          repName: 'الإدارة',
-          createdAt: new Date().toISOString(),
-        };
-        updateLocalCacheItem('fund_transactions', txObj);
-        const txqPromise = addToPendingQueue('CREATE_FUND_TRANSACTION', txObj);
-        saveToPostgres('fund-transactions', 'POST', txObj, txqPromise);
-      }
+  const hasBalanceUpdate = payload.balance !== undefined && payload.balance !== null && payload.balance !== '';
+  const targetBal = hasBalanceUpdate ? Math.max(0, Number(payload.balance) || 0) : undefined;
+  const adjTxId = targetBal !== undefined ? `ft_adj_${docId}_${Date.now()}` : undefined;
+
+  let rawCalcBal = Number(existing?.balance) || 0;
+  let hasTxHistory = false;
+  if (targetBal !== undefined) {
+    const rawInfo = getRawLocalFundTxSum(docId);
+    hasTxHistory = rawInfo.hasTx;
+    if (hasTxHistory || isFundTxAuthoritative()) {
+      rawCalcBal = rawInfo.rawSum;
     }
   }
 
-  updateLocalCacheItem('funds', merged);
-  recalculateLocalFundBalances(true);
+  const merged = existing
+    ? { ...existing, ...payload, ...(targetBal !== undefined ? { balance: targetBal } : {}) }
+    : { ...payload, ...(targetBal !== undefined ? { balance: targetBal } : {}) };
 
-  const qPromise = addToPendingQueue('UPDATE_FUND', payload);
-  saveToPostgres(`funds/${docId}`, 'PUT', payload, qPromise);
+  updateLocalCacheItem('funds', merged);
+  emitCacheToSubscribersImmediate();
+
+  const putPayload = {
+    ...payload,
+    ...(targetBal !== undefined ? { balance: targetBal, adjTxId } : {}),
+  };
+
+  // If raw transaction sum on server is negative (hidden deficit clamped to 0), clear the deficit first
+  // so both updated and legacy server versions compute the exact difference cleanly.
+  if (targetBal !== undefined && hasTxHistory && rawCalcBal < 0) {
+    const deficitClearTx = {
+      id: `ft_deficit_${docId}_${Date.now()}`,
+      fundId: docId,
+      type: 'deposit',
+      amount: Math.abs(rawCalcBal),
+      note: 'تسوية رصيد سالب سابق',
+      repName: 'الإدارة',
+      createdAt: new Date().toISOString(),
+    };
+    updateLocalCacheItem('fund_transactions', deficitClearTx);
+    const defQ = addToPendingQueue('CREATE_FUND_TRANSACTION', deficitClearTx);
+    await saveToPostgres('fund-transactions', 'POST', deficitClearTx, defQ);
+    rawCalcBal = 0;
+  }
+
+  const qPromise = addToPendingQueue('UPDATE_FUND', putPayload);
+  const serverRes = await saveToPostgres(`funds/${docId}`, 'PUT', putPayload, qPromise);
+
+  if (serverRes && serverRes.success) {
+    await refreshFundsAndTransactionsFromServer();
+  } else if (targetBal !== undefined && adjTxId) {
+    // Offline fallback: apply unclamped diff to local fund_transactions cache and queue for sync
+    const diff = targetBal - rawCalcBal;
+    if (diff !== 0) {
+      const txObj = {
+        id: adjTxId,
+        fundId: docId,
+        type: diff > 0 ? 'deposit' : 'withdraw',
+        amount: Math.abs(diff),
+        note: 'تعديل يدوي لرصيد الخزينة',
+        repName: 'الإدارة',
+        createdAt: new Date().toISOString(),
+      };
+      updateLocalCacheItem('fund_transactions', txObj);
+      await addToPendingQueue('CREATE_FUND_TRANSACTION', txObj).catch(() => {});
+      if (isFundTxAuthoritative()) {
+        recalculateLocalFundBalances(true);
+      }
+      emitCacheToSubscribersImmediate();
+    }
+  }
+  return serverRes;
 };
 export const updateFundInFirestore = updateFundInDatabase;
 
@@ -4703,8 +4949,8 @@ export async function forceRefreshAllDataFromPostgres(): Promise<boolean> {
             if (Array.isArray(data.funds)) setLocalCache('funds', mergeRemoteWithPendingLocal('funds', data.funds));
             if (Array.isArray(data.customerLists)) setLocalCache('customer_lists', mergeRemoteWithPendingLocal('customer_lists', data.customerLists));
             if (Array.isArray(data.employees)) setLocalCache('employees', mergeRemoteWithPendingLocal('employees', data.employees));
-            if (Array.isArray(data.fundTransactions)) setLocalCache('fund_transactions', mergeRemoteWithPendingLocal('fund_transactions', data.fundTransactions));
             if (Array.isArray(data.employeeTransactions)) setLocalCache('employee_transactions', mergeRemoteWithPendingLocal('employee_transactions', data.employeeTransactions));
+            if (Array.isArray(data.fundTransactions)) setLocalCache('fund_transactions', mergeRemoteWithPendingLocal('fund_transactions', data.fundTransactions));
             if (Array.isArray(data.paymentConflicts)) {
               const realConflicts = data.paymentConflicts.filter((c: any) => c.id !== '__appointments_sync_master__' && c.status !== 'appointment_sync_record' && c.contractId !== 'appointments_container');
               setLocalCache('payment_conflicts', mergeRemoteWithPendingLocal('payment_conflicts', realConflicts));
@@ -4713,7 +4959,12 @@ export async function forceRefreshAllDataFromPostgres(): Promise<boolean> {
               const mapped = data.appointments.map((r: any) => mapRow('appointments', r));
               setLocalCache('appointments', mergeRemoteWithPendingLocal('appointments', mapped));
             }
-            recalculateLocalFundBalances(true);
+            if (Array.isArray(data.fundTransactions) && Array.isArray(data.payments)) {
+              setFundTxAuthoritative(true);
+              if (data.fundTransactions.length > 0) {
+                recalculateLocalFundBalances(true);
+              }
+            }
             if (Array.isArray(data.contracts) && Array.isArray(data.customers)) {
               void autoHealMismatchedCustomersOnServer(getLocalCache<any>('contracts'), getLocalCache<any>('customers'));
             }
@@ -4729,7 +4980,7 @@ export async function forceRefreshAllDataFromPostgres(): Promise<boolean> {
       }
     }
 
-    // Fetch payments and core tables first in small batches of 3 (prevents overloading server pool & timeouts)
+    // Fetch payments, employees & employee_transactions BEFORE fund_transactions so orphan checks have full caches
     const tableEndpoints: { table: string; endpoint: string }[] = [
       { table: 'payments', endpoint: 'payments' },
       { table: 'customers', endpoint: 'customers' },
@@ -4739,13 +4990,14 @@ export async function forceRefreshAllDataFromPostgres(): Promise<boolean> {
       { table: 'reps', endpoint: 'reps' },
       { table: 'inventory', endpoint: 'inventory' },
       { table: 'employees', endpoint: 'employees' },
-      { table: 'fund_transactions', endpoint: 'fund-transactions' },
       { table: 'employee_transactions', endpoint: 'employee-transactions' },
+      { table: 'fund_transactions', endpoint: 'fund-transactions' },
       { table: 'payment_conflicts', endpoint: 'payment-conflicts' },
       { table: 'appointments', endpoint: 'appointments' },
     ];
 
     let successCount = 0;
+    const fetchedTables = new Set<string>();
     const BATCH_SIZE = 3;
     for (let i = 0; i < tableEndpoints.length; i += BATCH_SIZE) {
       const slice = tableEndpoints.slice(i, i + BATCH_SIZE);
@@ -4770,6 +5022,7 @@ export async function forceRefreshAllDataFromPostgres(): Promise<boolean> {
                 merged = enrichContractsWithCustomerLocations(merged);
               }
               setLocalCache(table, merged);
+              fetchedTables.add(table);
               return true;
             }
           }
@@ -4781,7 +5034,12 @@ export async function forceRefreshAllDataFromPostgres(): Promise<boolean> {
 
     if (successCount > 0) {
       recalculateAllContractsFromPayments(undefined, undefined, true);
-      recalculateLocalFundBalances(true);
+      if (fetchedTables.has('fund_transactions') && fetchedTables.has('payments')) {
+        setFundTxAuthoritative(true);
+        if (getLocalCache<any>('fund_transactions').length > 0) {
+          recalculateLocalFundBalances(true);
+        }
+      }
       void autoHealMismatchedCustomersOnServer(getLocalCache<any>('contracts'), getLocalCache<any>('customers'));
       mirrorLocalSnapshotToIndexedDb(true);
       emitCacheToSubscribersImmediate();
@@ -5219,7 +5477,13 @@ export async function importExcelContractsAndPayments(
         ...newFts,
         ...existingFts.filter((ft: any) => !newFtIds.has(String(ft.id))),
       ]);
-      recalculateLocalFundBalances(true);
+      if (isFundTxAuthoritative()) {
+        recalculateLocalFundBalances(true);
+      } else {
+        for (const ft of newFts) {
+          adjustLocalFundBalanceByDelta(ft.fundId, ft.amount);
+        }
+      }
     }
   }
 
