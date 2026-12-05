@@ -621,6 +621,7 @@ async function reconcileDatabaseInBackground() {
     const updatedSnapshot = {
       contracts: recalculatedContracts,
       payments: rawPayments,
+      customers: serverData.customers || localSnapshot.customers || [],
       inventory: serverData.inventory || localSnapshot.inventory || [],
       reps: serverData.reps || localSnapshot.reps || [],
       funds: serverData.funds || localSnapshot.funds || [],
@@ -628,7 +629,10 @@ async function reconcileDatabaseInBackground() {
       employees: serverData.employees || localSnapshot.employees || [],
       fundTx: serverData.fundTransactions || localSnapshot.fundTx || [],
       empTx: serverData.employeeTransactions || localSnapshot.empTx || [],
+      appointments: serverData.appointments || localSnapshot.appointments || [],
+      paymentConflicts: serverData.paymentConflicts || localSnapshot.paymentConflicts || [],
       deletedIds: Array.from(deletedIds),
+      syncVersion: serverData.syncVersion || localSnapshot.syncVersion || null,
       timestamp: Date.now(),
     };
 
@@ -1011,7 +1015,7 @@ async function notifyClientsToSync(customType = 'TRIGGER_BACKGROUND_SYNC', extra
 async function handleBackgroundSync() {
   await flushPendingActionsInBackground();
   await reconcileDatabaseInBackground();
-  await notifyClientsToSync('TRIGGER_BACKGROUND_SYNC');
+  await notifyClientsToSync('BACKGROUND_DATA_UPDATED');
 }
 
 // Listen for Background Sync event from browser/OS (triggered even when app is closed)
@@ -1035,6 +1039,7 @@ self.addEventListener('message', (event) => {
       event.data.type === 'NETWORK_ONLINE' ||
       event.data.type === 'FLUSH_QUEUE_IMMEDIATELY' ||
       event.data.type === 'RECONCILE_ON_CLOSE' ||
+      event.data.type === 'TRIGGER_PULL' ||
       event.data.type === 'BACKGROUND_RECONCILE_NOW')
   ) {
     if ('sync' in self.registration) {
@@ -1085,9 +1090,12 @@ self.addEventListener('push', (event) => {
     renotify: true,
   };
   event.waitUntil(
-    self.registration && typeof self.registration.showNotification === 'function'
-      ? self.registration.showNotification(title, options)
-      : Promise.resolve()
+    Promise.allSettled([
+      self.registration && typeof self.registration.showNotification === 'function' && title
+        ? self.registration.showNotification(title, options)
+        : Promise.resolve(),
+      reconcileDatabaseInBackground().catch(() => {}),
+    ])
   );
 });
 

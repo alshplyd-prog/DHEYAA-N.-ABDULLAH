@@ -11,6 +11,8 @@ import {
   mirrorLocalSnapshotToIndexedDb,
   loadSnapshotFromIndexedDbIfAvailable,
   checkNativeBackgroundPulledSnapshot,
+  getLastAppliedPullTsInMemory,
+  isHeadlessBgWebView,
 } from './postgresClient';
 
 export type ActionStatus = 'pending' | 'syncing' | 'synced';
@@ -1762,6 +1764,11 @@ if (typeof window !== 'undefined') {
     }
   } catch (e) {}
 
+  // Re-arm Service Worker one-off background sync whenever connection drops so OS fires 'sync' on reconnect
+  window.addEventListener('offline', () => {
+    notifyServiceWorker();
+  });
+
   // Service Worker background sync triggers
   if ('serviceWorker' in navigator) {
     navigator.serviceWorker.addEventListener('message', (event) => {
@@ -1907,13 +1914,15 @@ export async function requestAllBackgroundAndSyncPermissions(): Promise<{
     console.warn('SW sync registration error:', e);
   }
 
-  // 3. Android Native Bridge / Cordova / Capacitor Runtime Permissions
+  // 3. Android Native Bridge / Cordova / Capacitor Runtime Permissions (skip inside headless bg_service WebView)
   try {
     const androidBridge =
-      (window as any).AndroidPrinter ||
-      (window as any).AndroidInterface ||
-      (window as any).Android ||
-      (window as any).AndroidBridge;
+      !isHeadlessBgWebView()
+        ? (window as any).AndroidPrinter ||
+          (window as any).AndroidInterface ||
+          (window as any).Android ||
+          (window as any).AndroidBridge
+        : null;
 
     if (androidBridge) {
       if (typeof androidBridge.requestAllAndroidPermissions === 'function') {
@@ -2152,7 +2161,7 @@ export function initBackgroundSync(syncCallback?: () => Promise<void>) {
       }
       // Check if native background sync or BackgroundRunner pulled a newer snapshot while app was paused/closed
       try {
-        const lastAppliedTs = Number(localStorage.getItem('alkarrar_last_applied_pull_ts') || '0') || 0;
+        const lastAppliedInMem = getLastAppliedPullTsInMemory();
         const bridge =
           (window as any).AndroidInterface ||
           (window as any).AndroidPrinter ||
@@ -2161,13 +2170,14 @@ export function initBackgroundSync(syncCallback?: () => Promise<void>) {
         let hasNewNativePull = false;
         if (bridge && typeof bridge.getPulledSnapshotTimestamp === 'function') {
           const nativeTs = Number(bridge.getPulledSnapshotTimestamp() || 0) || 0;
-          if (nativeTs > lastAppliedTs) {
+          if (nativeTs > 0 && nativeTs > lastAppliedInMem) {
             hasNewNativePull = true;
           }
         }
         if (!hasNewNativePull) {
           const { value: prefTs } = await Preferences.get({ key: 'alkarrar_background_pulled_at' }).catch(() => ({ value: null }));
-          if (prefTs && Number(prefTs) > lastAppliedTs) {
+          const prefTsNum = Number(prefTs || 0) || 0;
+          if (prefTsNum > 0 && prefTsNum > lastAppliedInMem) {
             hasNewNativePull = true;
           }
         }
@@ -2873,7 +2883,7 @@ export async function triggerForceBackgroundSyncTest(): Promise<{
   if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
     try {
       if (navigator.serviceWorker.controller) {
-        navigator.serviceWorker.controller.postMessage({ type: 'FLUSH_QUEUE_IMMEDIATELY' });
+        navigator.serviceWorker.controller.postMessage({ type: 'BACKGROUND_RECONCILE_NOW' });
         layersTriggered.push('ServiceWorkerMessage');
       }
       const reg = await navigator.serviceWorker.ready;
@@ -2903,8 +2913,9 @@ export async function triggerForceBackgroundSyncTest(): Promise<{
     layersTriggered.push('KeepAliveMediaHeartbeat');
   }
 
-  // Layer 5: Direct Client Flush
+  // Layer 5: Direct Client Push & Background Pull
   const flushRes = await flushPendingQueue();
+  await reconcileAllLocalWithDatabase({ force: true }).catch(() => null);
   layersTriggered.push('BatchPostgresPipeline');
 
   const latencyMs = Date.now() - startTime;

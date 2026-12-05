@@ -9660,6 +9660,7 @@ async function startServer() {
         if (contracts.length > 0 || payments.length > 0 || (!hasFileDbContracts && !hasFileDbPayments)) {
           return res.json({
             success: true,
+            syncVersion: globalSyncVersion,
             serverTimestamp: new Date().toISOString(),
             contracts,
             customers: customersRows || [],
@@ -9688,6 +9689,7 @@ async function startServer() {
       const fallbackContracts = assignListOrderedRecordNumbers(fileDb.get("contracts") || [], fallbackLists);
       res.json({
         success: true,
+        syncVersion: globalSyncVersion,
         serverTimestamp: new Date().toISOString(),
         contracts: fallbackContracts,
         customers: fileDb.get("customers") || [],

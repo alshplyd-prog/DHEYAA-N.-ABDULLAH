@@ -1288,6 +1288,25 @@ export async function saveCurrentRepToIndexedDb(rep: any): Promise<void> {
   } catch (e) {}
 }
 
+let lastAppliedPullSigInMemory = '';
+let lastAppliedPullTsInMemory = 0;
+
+export function getLastAppliedPullTsInMemory(): number {
+  return lastAppliedPullTsInMemory;
+}
+
+export function isHeadlessBgWebView(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    return (
+      window.location.search.includes('bg_service=1') ||
+      (window as any).__ALKARRAR_BG_SERVICE_WEBVIEW__ === true
+    );
+  } catch {
+    return false;
+  }
+}
+
 export async function checkNativeBackgroundPulledSnapshot(force = false): Promise<boolean> {
   try {
     let raw: string | null = null;
@@ -1349,7 +1368,7 @@ export async function checkNativeBackgroundPulledSnapshot(force = false): Promis
     const sig = `${sourceTs}:${raw.length}:${raw.slice(0, 64)}:${raw.slice(-64)}`;
     if (!force && typeof localStorage !== 'undefined') {
       const lastSig = localStorage.getItem('alkarrar_last_applied_pull_sig');
-      if (lastSig && lastSig === sig) {
+      if (lastSig && lastSig === sig && lastAppliedPullSigInMemory === sig) {
         return false;
       }
     }
@@ -1411,7 +1430,9 @@ export async function checkNativeBackgroundPulledSnapshot(force = false): Promis
     }
 
     const appliedTs = Math.max(sourceTs, Number(snapshot.timestamp || snapshot.pulledAt || 0), Date.now());
-    if (typeof localStorage !== 'undefined') {
+    lastAppliedPullSigInMemory = sig;
+    lastAppliedPullTsInMemory = appliedTs;
+    if (typeof localStorage !== 'undefined' && !isHeadlessBgWebView()) {
       try {
         localStorage.setItem('alkarrar_last_applied_pull_sig', sig);
         localStorage.setItem('alkarrar_last_applied_pull_ts', String(appliedTs));
@@ -1464,7 +1485,8 @@ export async function loadSnapshotFromIndexedDbIfAvailable(): Promise<boolean> {
 
     const idbIsFresherOrLocalEmpty =
       lastAppliedPullTs === 0 ||
-      idbSnapshotTs > lastAppliedPullTs ||
+      lastAppliedPullTsInMemory === 0 ||
+      idbSnapshotTs > Math.max(lastAppliedPullTs, lastAppliedPullTsInMemory) ||
       existingContractsCount === 0;
 
     if (snapshot && typeof snapshot === 'object' && snapshotHasRealContracts) {
@@ -1480,11 +1502,14 @@ export async function loadSnapshotFromIndexedDbIfAvailable(): Promise<boolean> {
         const merged = mergeRemoteWithPendingLocal('payments', snapshot.payments);
         setLocalCache('payments', merged);
       }
+      if (Array.isArray(snapshot.customers)) {
+        setLocalCache('customers', mergeRemoteWithPendingLocal('customers', snapshot.customers));
+      }
       if (Array.isArray(snapshot.contracts)) {
         const merged = mergeRemoteWithPendingLocal('contracts', snapshot.contracts);
         const currentPayments = getLocalCache<any>('payments');
         const recalculated = recalculateAllContractsFromPayments(merged, currentPayments, false);
-        setLocalCache('contracts', recalculated);
+        setLocalCache('contracts', enrichContractsWithCustomerLocations(recalculated, snapshot.customers));
       }
       if (Array.isArray(snapshot.inventory) && snapshot.inventory.length > 0) setLocalCache('inventory', mergeRemoteWithPendingLocal('inventory', snapshot.inventory));
       if (Array.isArray(snapshot.reps) && snapshot.reps.length > 0) setLocalCache('reps', mergeRemoteWithPendingLocal('reps', snapshot.reps));
@@ -1499,8 +1524,16 @@ export async function loadSnapshotFromIndexedDbIfAvailable(): Promise<boolean> {
         ? snapshot.fundTransactions
         : (Array.isArray(snapshot.fundTx) ? snapshot.fundTx : null);
       if (snapFundTx) setLocalCache('fund_transactions', mergeRemoteWithPendingLocal('fund_transactions', snapFundTx));
+      if (Array.isArray(snapshot.paymentConflicts)) {
+        const realConflicts = snapshot.paymentConflicts.filter((c: any) => c.id !== '__appointments_sync_master__' && c.status !== 'appointment_sync_record' && c.contractId !== 'appointments_container');
+        setLocalCache('payment_conflicts', mergeRemoteWithPendingLocal('payment_conflicts', realConflicts));
+      }
       if (Array.isArray(snapshot.appointments)) setLocalCache('appointments', mergeRemoteWithPendingLocal('appointments', snapshot.appointments));
 
+      if (idbSnapshotTs > lastAppliedPullTsInMemory) {
+        lastAppliedPullTsInMemory = idbSnapshotTs;
+      }
+      emitCacheToSubscribersImmediate();
       notifySubscribersRefresh();
       return true;
     }
@@ -4970,9 +5003,16 @@ export const syncAllEmployeesDebtBalances = async (..._args: any[]) => {
   return 0;
 };
 
+let lastSilentSyncAt = 0;
+
 export const silentBackgroundSync = async (..._args: any[]) => {
   try {
     await flushPendingQueue();
+    if (!isUserActivelyTypingOrInputFocused() && Date.now() - lastSilentSyncAt > 4000) {
+      lastSilentSyncAt = Date.now();
+      await checkNativeBackgroundPulledSnapshot(false).catch(() => false);
+      await reconcileAllLocalWithDatabase({ force: false }).catch(() => null);
+    }
   } catch (e) {
     console.warn('silentBackgroundSync queue flush error:', e);
   } finally {

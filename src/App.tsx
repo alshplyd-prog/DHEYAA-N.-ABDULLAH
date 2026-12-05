@@ -586,6 +586,16 @@ export default function App() {
 
     const handleOffline = () => {
       setSyncError(true);
+      if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
+        navigator.serviceWorker.ready
+          .then((reg: any) => {
+            if (reg && 'sync' in reg) {
+              reg.sync.register('postgres-background-sync').catch(() => {});
+              reg.sync.register('alkarrar-background-sync').catch(() => {});
+            }
+          })
+          .catch(() => {});
+      }
     };
 
     const handleAppCloseOrHide = () => {
@@ -629,7 +639,7 @@ export default function App() {
     document.addEventListener('visibilitychange', handleVisibilityChange);
 
     // Listen to messages from Service Worker background sync
-    const handleSwMessage = (event: MessageEvent) => {
+    const handleSwMessage = async (event: MessageEvent) => {
       if (
         event.data &&
         (event.data.type === 'TRIGGER_BACKGROUND_SYNC' ||
@@ -637,6 +647,9 @@ export default function App() {
           event.data.type === 'SYNC_COMPLETE')
       ) {
         if (!isUserActivelyTypingOrInputFocused()) {
+          if (event.data.type === 'BACKGROUND_DATA_UPDATED') {
+            await loadSnapshotFromIndexedDbIfAvailable().catch(() => {});
+          }
           handleOnline();
         }
       }
@@ -1034,8 +1047,14 @@ export default function App() {
 
   // Subscribe to PostgreSQL collections
   useEffect(() => {
-    // Hydrate local snapshot from IndexedDB in case Service Worker reconciled in background while app was closed
-    loadSnapshotFromIndexedDbIfAvailable().catch(() => {});
+    // Force-hydrate any snapshot pulled in the background while the app was closed
+    checkNativeBackgroundPulledSnapshot(true)
+      .then((applied) => {
+        if (!applied) {
+          return loadSnapshotFromIndexedDbIfAvailable();
+        }
+      })
+      .catch(() => {});
 
     setIsSyncing(true);
     setSyncError(false);

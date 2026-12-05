@@ -82,6 +82,9 @@ public class ForegroundSyncService extends Service {
     private Runnable periodicRunnable;
     private ExecutorService executorService;
     private boolean isSyncing = false;
+    private boolean pendingSync = false;
+    private boolean pendingForcePull = false;
+    private String pendingReason = null;
     private volatile boolean wasNetworkValidated = false;
 
     public static ForegroundSyncService getInstance() {
@@ -122,7 +125,12 @@ public class ForegroundSyncService extends Service {
                 public void run() {
                     try {
                         performNativeStorageSync(appCtx);
-                        performNativeServerPullSync(appCtx, true);
+                        int pulled = performNativeServerPullSync(appCtx, true);
+                        if (pulled == 1) {
+                            Intent pullIntent = new Intent("com.alkarrar.mobile.BACKGROUND_PULL_COMPLETE");
+                            pullIntent.setPackage(appCtx.getPackageName());
+                            appCtx.sendBroadcast(pullIntent);
+                        }
                     } catch (Throwable ignored) {}
                 }
             }).start();
@@ -155,9 +163,9 @@ public class ForegroundSyncService extends Service {
             AlarmManager alarmManager = (AlarmManager) getSystemService(Context.ALARM_SERVICE);
             if (alarmManager == null) return;
 
-            Intent intent = new Intent(this, ForegroundSyncService.class);
-            intent.setAction("ACTION_HEARTBEAT_SYNC");
-            PendingIntent pendingIntent = PendingIntent.getService(
+            Intent intent = new Intent(this, BootReceiver.class);
+            intent.setAction(BootReceiver.ACTION_ALARM_SYNC);
+            PendingIntent pendingIntent = PendingIntent.getBroadcast(
                 this,
                 9982,
                 intent,
@@ -334,7 +342,7 @@ public class ForegroundSyncService extends Service {
                                 Log.i(TAG, "Background WebView loaded successfully: " + url);
                                 try {
                                     view.evaluateJavascript(
-                                        "(function(){try{var r=localStorage.getItem('sami_app_logged_rep');if(r&&window.AndroidInterface&&typeof window.AndroidInterface.syncCurrentRepToNative==='function'){window.AndroidInterface.syncCurrentRepToNative(r);}}catch(e){}})();",
+                                        "(function(){try{window.__ALKARRAR_BG_SERVICE_WEBVIEW__=true;var r=localStorage.getItem('sami_app_logged_rep');if(r&&window.AndroidInterface&&typeof window.AndroidInterface.syncCurrentRepToNative==='function'){window.AndroidInterface.syncCurrentRepToNative(r);}}catch(e){}})();",
                                         null
                                     );
                                 } catch (Throwable ignored) {}
@@ -342,8 +350,8 @@ public class ForegroundSyncService extends Service {
                             }
                         });
 
-                        // Load Capacitor local app instance
-                        backgroundWebView.loadUrl("https://localhost");
+                        // Load Capacitor local app instance in isolated bg_service mode
+                        backgroundWebView.loadUrl("https://localhost/?bg_service=1");
                         Log.i(TAG, "Background headless WebView initiated with AndroidInterface.");
                     }
                 } catch (Throwable e) {
@@ -410,6 +418,9 @@ public class ForegroundSyncService extends Service {
                     super.onLost(network);
                     wasNetworkValidated = false;
                     Log.i(TAG, "Network disconnected. Standing by for reconnection...");
+                    try {
+                        SyncWorker.enqueueConnectedSyncOnReconnect(ForegroundSyncService.this);
+                    } catch (Throwable ignored) {}
                     mainHandler.post(new Runnable() {
                         @Override
                         public void run() {
@@ -472,7 +483,14 @@ public class ForegroundSyncService extends Service {
 
     public synchronized void triggerImmediateSync(final String reason, final boolean forceFullPull) {
         if (isSyncing) {
-            Log.d(TAG, "Sync already in progress, skipping duplicate trigger (" + reason + ")");
+            pendingSync = true;
+            if (forceFullPull) {
+                pendingForcePull = true;
+            }
+            if (reason != null) {
+                pendingReason = reason;
+            }
+            Log.d(TAG, "Sync in progress, queued follow-up sync (" + reason + ", forcePull=" + forceFullPull + ")");
             return;
         }
         isSyncing = true;
@@ -537,14 +555,25 @@ public class ForegroundSyncService extends Service {
                 } finally {
                     final int count = syncedCount;
                     final int pulled = pullStatus;
-                    isSyncing = false;
+                    final boolean shouldFollowUp;
+                    final boolean followUpForce;
+                    final String followUpReason;
+                    synchronized (ForegroundSyncService.this) {
+                        isSyncing = false;
+                        shouldFollowUp = pendingSync;
+                        followUpForce = pendingForcePull;
+                        followUpReason = pendingReason != null ? pendingReason : "Queued Follow-Up";
+                        pendingSync = false;
+                        pendingForcePull = false;
+                        pendingReason = null;
+                    }
                     mainHandler.post(new Runnable() {
                         @Override
                         public void run() {
-                            if (pulled > 0) {
+                            if (pulled == 1) {
                                 notifyWebViewsPulledSnapshotReady();
                             }
-                            if (count > 0) {
+                            if (count > 0 || pulled == 1) {
                                 updateNotification("تمت مزامنة وجلب البيانات بنجاح ✓");
                                 mainHandler.postDelayed(new Runnable() {
                                     @Override
@@ -557,6 +586,9 @@ public class ForegroundSyncService extends Service {
                             }
                         }
                     });
+                    if (shouldFollowUp) {
+                        triggerImmediateSync(followUpReason, followUpForce);
+                    }
                 }
             }
         });
@@ -1094,7 +1126,8 @@ public class ForegroundSyncService extends Service {
 
             // Lightweight syncVersion check on 15s periodic polling to avoid redundant heavy /api/sync/all downloads when unchanged
             String latestVersionStr = null;
-            if (!forceFullPull) {
+            File existingSnapFile = new File(context.getFilesDir(), FILE_NAME_PULLED_SNAPSHOT);
+            if (!forceFullPull && existingSnapFile.exists() && existingSnapFile.length() > 10) {
                 long lastPulledAt = prefs.getLong(KEY_PULLED_AT, 0L);
                 String lastVer = prefs.getString(KEY_LAST_SYNC_VERSION, "");
                 for (String base : baseUrls) {
@@ -1116,9 +1149,12 @@ public class ForegroundSyncService extends Service {
                             vConn.disconnect();
                             JSONObject vJson = new JSONObject(vBaos.toString("UTF-8"));
                             if (vJson.has("syncVersion")) {
-                                latestVersionStr = String.valueOf(vJson.optLong("syncVersion", 0L));
-                                if (!lastVer.isEmpty() && latestVersionStr.equals(lastVer) && (System.currentTimeMillis() - lastPulledAt) < 90000L) {
-                                    return 2; // Already up to date
+                                long sv = vJson.optLong("syncVersion", 0L);
+                                if (sv > 0L) {
+                                    latestVersionStr = String.valueOf(sv);
+                                    if (!lastVer.isEmpty() && latestVersionStr.equals(lastVer) && (System.currentTimeMillis() - lastPulledAt) < 90000L) {
+                                        return 2; // Already up to date
+                                    }
                                 }
                             }
                             break;
@@ -1169,6 +1205,11 @@ public class ForegroundSyncService extends Service {
                                     }
                                     if (tempFile.exists()) {
                                         tempFile.renameTo(file);
+                                    }
+
+                                    long rootSyncVersion = root.optLong("syncVersion", 0L);
+                                    if ((latestVersionStr == null || latestVersionStr.isEmpty()) && rootSyncVersion > 0L) {
+                                        latestVersionStr = String.valueOf(rootSyncVersion);
                                     }
 
                                     SharedPreferences.Editor ed = prefs.edit()
@@ -1741,14 +1782,14 @@ public class ForegroundSyncService extends Service {
         // Schedule immediate WorkManager sync to guarantee background completion
         try {
             SyncWorker.enqueueImmediateWork(getApplicationContext());
-            SyncWorker.enqueueWork(getApplicationContext());
+            SyncWorker.enqueueConnectedSyncOnReconnect(getApplicationContext());
         } catch (Throwable ignored) {}
 
-        // Keep service active / restart with AlarmManager
+        // Keep service active / restart cleanly via BootReceiver broadcast on Android 8+
         try {
-            Intent restartIntent = new Intent(getApplicationContext(), ForegroundSyncService.class);
-            restartIntent.setPackage(getPackageName());
-            PendingIntent pendingIntent = PendingIntent.getService(
+            Intent restartIntent = new Intent(getApplicationContext(), BootReceiver.class);
+            restartIntent.setAction(BootReceiver.ACTION_ALARM_SYNC);
+            PendingIntent pendingIntent = PendingIntent.getBroadcast(
                 getApplicationContext(),
                 1001,
                 restartIntent,

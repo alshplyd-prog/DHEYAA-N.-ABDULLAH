@@ -39,15 +39,20 @@ public class SyncWorker extends Worker {
             // 2. Pull latest authoritative server snapshot (/api/sync/all) & dispatch OS notifications if closed
             int pulled = ForegroundSyncService.performNativeServerPullSync(appContext, true);
 
-            // 3. Ensure periodic connected background sync remains scheduled permanently
+            // 3. Ensure periodic connected background sync & foreground service remain active
             enqueuePeriodicWork(appContext);
+            try {
+                ForegroundSyncService.startSyncService(appContext);
+            } catch (Throwable ignored) {}
 
-            if (pulled > 0) {
+            if (pulled == 1) {
                 try {
                     Intent pullIntent = new Intent("com.alkarrar.mobile.BACKGROUND_PULL_COMPLETE");
                     pullIntent.setPackage(appContext.getPackageName());
                     appContext.sendBroadcast(pullIntent);
                 } catch (Throwable ignored) {}
+                return Result.success();
+            } else if (pulled == 2) {
                 return Result.success();
             }
 
@@ -83,6 +88,29 @@ public class SyncWorker extends Worker {
                 .enqueueUniqueWork(UNIQUE_WORK_NAME, ExistingWorkPolicy.KEEP, syncRequest);
 
         enqueuePeriodicWork(appCtx);
+    }
+
+    public static void enqueueConnectedSyncOnReconnect(@NonNull Context context) {
+        if (context == null) {
+            return;
+        }
+        try {
+            Context appCtx = context.getApplicationContext();
+            Constraints constraints = new Constraints.Builder()
+                    .setRequiredNetworkType(NetworkType.CONNECTED)
+                    .build();
+
+            OneTimeWorkRequest reconnectRequest = new OneTimeWorkRequest.Builder(SyncWorker.class)
+                    .setConstraints(constraints)
+                    .setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
+                    .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 10, TimeUnit.SECONDS)
+                    .build();
+
+            WorkManager.getInstance(appCtx)
+                    .enqueueUniqueWork(UNIQUE_WORK_NAME, ExistingWorkPolicy.REPLACE, reconnectRequest);
+
+            enqueuePeriodicWork(appCtx);
+        } catch (Throwable ignored) {}
     }
 
     public static void enqueuePeriodicWork(@NonNull Context context) {
