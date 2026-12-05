@@ -1,6 +1,6 @@
 {
   "appId": "com.alkarrar.mobile",
-  "appName": "الكرار للموبايل",
+  "appName": "تطبيق المندوب",
   "webDir": "dist",
   "bundledWebRuntime": false,
   "server": {
