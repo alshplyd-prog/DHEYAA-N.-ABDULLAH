@@ -1319,13 +1319,12 @@ export default function App() {
             knownEmpTxIdsRef.current.add(t.id);
             const rep = currentRepRef.current;
             const isTargetRep = Boolean(
-              !rep ||
-              rep.role === 'admin' ||
-              rep.role === 'supervisor' ||
-              (t.employeeName && rep.name && t.employeeName.trim().toLowerCase() === rep.name.trim().toLowerCase()) ||
-              t.employeeId === rep.id ||
-              t.employeeId === `rep-emp-${rep.id}` ||
-              t.employeeId === `rep_${rep.id}`
+              rep &&
+              (canRepAccessList(rep, undefined, undefined, customerListsRef.current) ||
+                (t.employeeName && rep.name && t.employeeName.trim().toLowerCase() === rep.name.trim().toLowerCase()) ||
+                t.employeeId === rep.id ||
+                t.employeeId === `rep-emp-${rep.id}` ||
+                t.employeeId === `rep_${rep.id}`)
             );
             if (isTargetRep) {
               const amtFmt = Number(t.amount || 0).toLocaleString('en-US');
@@ -1439,6 +1438,9 @@ export default function App() {
   const currentRepListsKey = JSON.stringify(currentRep?.allowedListIds || []);
   useEffect(() => {
     if (!currentRep) return;
+    if (typeof window !== 'undefined' && (window.location.search.includes('bg_service=1') || (window as any).__ALKARRAR_BG_SERVICE_WEBVIEW__)) {
+      return;
+    }
     let cancelled = false;
     const setupExternalPush = async () => {
       try {

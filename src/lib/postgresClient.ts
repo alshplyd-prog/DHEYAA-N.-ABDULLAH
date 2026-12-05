@@ -1263,6 +1263,27 @@ export async function mirrorLocalSnapshotToIndexedDb(immediate = false): Promise
  * Persists current sales rep to IndexedDB so the Service Worker can access it when the app is closed
  */
 export async function saveCurrentRepToIndexedDb(rep: any): Promise<void> {
+  const repJson = rep ? JSON.stringify(rep) : '';
+  if (typeof window !== 'undefined') {
+    try {
+      const bridge =
+        (window as any).AndroidInterface ||
+        (window as any).AndroidPrinter ||
+        (window as any).Android ||
+        (window as any).AndroidBridge;
+      if (bridge && typeof bridge.syncCurrentRepToNative === 'function') {
+        bridge.syncCurrentRepToNative(repJson);
+      }
+    } catch (e) {}
+  }
+
+  try {
+    await Promise.allSettled([
+      Preferences.set({ key: 'sami_app_logged_rep', value: repJson }),
+      Preferences.set({ key: 'CapacitorStorage.sami_app_logged_rep', value: repJson }),
+    ]);
+  } catch (e) {}
+
   if (typeof indexedDB === 'undefined') return;
   try {
     const db = await new Promise<IDBDatabase>((resolve, reject) => {
@@ -1351,14 +1372,12 @@ export async function checkNativeBackgroundPulledSnapshot(force = false): Promis
       }
     } catch (e) {}
 
-    if (raw && typeof localStorage !== 'undefined') {
-      try {
-        localStorage.setItem('alkarrar_background_pulled_snapshot', raw);
-      } catch (e) {}
-    }
-
     if (!raw && typeof localStorage !== 'undefined') {
       raw = localStorage.getItem('alkarrar_background_pulled_snapshot');
+    } else if (typeof localStorage !== 'undefined') {
+      try {
+        localStorage.removeItem('alkarrar_background_pulled_snapshot');
+      } catch (e) {}
     }
 
     if (!raw || !raw.trim().startsWith('{')) {

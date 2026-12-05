@@ -153,7 +153,13 @@ public class ForegroundSyncService extends Service {
         acquirePartialWakeLock();
         acquireWifiLock();
         startPeriodicSyncLoop();
-        scheduleRepeatingAlarmHeartbeat(10000);
+        scheduleRepeatingAlarmHeartbeat(15000);
+        try {
+            SyncWorker.enqueuePeriodicWork(this);
+            if (!isInternetAvailable()) {
+                SyncWorker.enqueueConnectedSyncOnReconnect(this);
+            }
+        } catch (Throwable ignored) {}
 
         Log.i(TAG, "ForegroundSyncService created and initialized successfully.");
     }
@@ -173,7 +179,13 @@ public class ForegroundSyncService extends Service {
             );
 
             long triggerAt = SystemClock.elapsedRealtime() + delayMs;
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                if (alarmManager.canScheduleExactAlarms()) {
+                    alarmManager.setExactAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pendingIntent);
+                } else {
+                    alarmManager.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pendingIntent);
+                }
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                 alarmManager.setExactAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pendingIntent);
             } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.KITKAT) {
                 alarmManager.setExact(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pendingIntent);
@@ -181,7 +193,21 @@ public class ForegroundSyncService extends Service {
                 alarmManager.set(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pendingIntent);
             }
         } catch (Throwable e) {
-            Log.w(TAG, "scheduleRepeatingAlarmHeartbeat error: " + e.getMessage());
+            try {
+                AlarmManager fallbackAm = (AlarmManager) getSystemService(Context.ALARM_SERVICE);
+                if (fallbackAm != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                    Intent intent = new Intent(this, BootReceiver.class);
+                    intent.setAction(BootReceiver.ACTION_ALARM_SYNC);
+                    PendingIntent pendingIntent = PendingIntent.getBroadcast(
+                        this,
+                        9982,
+                        intent,
+                        PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
+                    );
+                    fallbackAm.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, SystemClock.elapsedRealtime() + delayMs, pendingIntent);
+                }
+            } catch (Throwable ignored) {}
+            Log.w(TAG, "scheduleRepeatingAlarmHeartbeat fallback: " + e.getMessage());
         }
     }
 
@@ -310,6 +336,19 @@ public class ForegroundSyncService extends Service {
         @JavascriptInterface
         public void syncCurrentRepToNative(String repJson) {
             saveCurrentRepFromWeb(ctx, repJson);
+        }
+
+        @JavascriptInterface
+        public void triggerBackgroundSyncNow() {
+            triggerSyncNow(ctx);
+        }
+
+        @JavascriptInterface
+        public void triggerImmediateCloseSync(String queueJson, String serverUrl) {
+            if (queueJson != null && !queueJson.trim().isEmpty()) {
+                persistPendingQueueFromWeb(ctx, queueJson, serverUrl);
+            }
+            triggerSyncNow(ctx);
         }
     }
 
@@ -476,7 +515,8 @@ public class ForegroundSyncService extends Service {
             reason.contains("Direct") ||
             reason.contains("onStartCommand") ||
             reason.contains("Page Finished") ||
-            reason.contains("HEARTBEAT")
+            reason.contains("HEARTBEAT") ||
+            reason.contains("ALARM")
         );
         triggerImmediateSync(reason, force);
     }
@@ -1058,7 +1098,7 @@ public class ForegroundSyncService extends Service {
             if (file.exists() && file.length() > 2) {
                 try (FileInputStream fis = new FileInputStream(file);
                      ByteArrayOutputStream baos = new ByteArrayOutputStream()) {
-                    byte[] buf = new byte[4096];
+                    byte[] buf = new byte[16384];
                     int len;
                     while ((len = fis.read(buf)) != -1) {
                         baos.write(buf, 0, len);
@@ -1213,7 +1253,7 @@ public class ForegroundSyncService extends Service {
                                     }
 
                                     SharedPreferences.Editor ed = prefs.edit()
-                                        .putString(KEY_PULLED_SNAPSHOT, respText)
+                                        .remove(KEY_PULLED_SNAPSHOT)
                                         .putLong(KEY_PULLED_AT, pulledNow);
                                     if (latestVersionStr != null && !latestVersionStr.isEmpty()) {
                                         ed.putString(KEY_LAST_SYNC_VERSION, latestVersionStr);
@@ -1371,10 +1411,26 @@ public class ForegroundSyncService extends Service {
                 return;
             }
 
-            // Read logged-in representative permissions if saved; if not logged in, block notifications
+            // Read logged-in representative permissions if saved (check AlkarrarSync + CapacitorStorage fallbacks)
             JSONObject currentRep = null;
             try {
                 String repJson = prefs.getString(KEY_CURRENT_REP_JSON, null);
+                if (repJson == null || !repJson.trim().startsWith("{")) {
+                    String[] pNames = { PREFS_CAPACITOR_STORAGE, PREFS_CAPACITOR_PREFERENCES };
+                    String[] kNames = { "sami_app_logged_rep", "CapacitorStorage.sami_app_logged_rep", "CapacitorPreferences.sami_app_logged_rep", "_cap_sami_app_logged_rep" };
+                    for (String pName : pNames) {
+                        SharedPreferences cp = context.getSharedPreferences(pName, Context.MODE_PRIVATE);
+                        for (String kName : kNames) {
+                            String candidate = cp.getString(kName, null);
+                            if (candidate != null && candidate.trim().startsWith("{")) {
+                                repJson = candidate.trim();
+                                prefs.edit().putString(KEY_CURRENT_REP_JSON, repJson).commit();
+                                break;
+                            }
+                        }
+                        if (repJson != null && repJson.trim().startsWith("{")) break;
+                    }
+                }
                 if (repJson != null && repJson.trim().startsWith("{")) {
                     currentRep = new JSONObject(repJson.trim());
                 }
@@ -1593,7 +1649,7 @@ public class ForegroundSyncService extends Service {
                         String body = "\"" + cName + "\" - بتاريخ " + dateStr
                             + (!timeStr.isEmpty() ? (" الساعة " + timeStr) : "")
                             + (!noteStr.isEmpty() ? (" (" + noteStr + ")") : "");
-                        postNativeBusinessNotification(context, "📅 إشعار موعد جديد", body, "appt_" + aid);
+                        postNativeBusinessNotification(context, "📅 إشعار موعد جديد", body, "new_appt_" + aid);
                     }
                 }
             }
@@ -1808,6 +1864,26 @@ public class ForegroundSyncService extends Service {
         super.onTaskRemoved(rootIntent);
     }
 
+    public void onTimeout(int startId) {
+        handleServiceTimeout();
+    }
+
+    public void onTimeout(int startId, int fgsType) {
+        handleServiceTimeout();
+    }
+
+    private void handleServiceTimeout() {
+        Log.w(TAG, "ForegroundService timeout reached. Handing over to WorkManager & AlarmManager...");
+        try {
+            SyncWorker.enqueueConnectedSyncOnReconnect(getApplicationContext());
+            SyncWorker.enqueuePeriodicWork(getApplicationContext());
+            scheduleRepeatingAlarmHeartbeat(30000);
+        } catch (Throwable ignored) {}
+        try {
+            stopSelf();
+        } catch (Throwable ignored) {}
+    }
+
     @Override
     public void onDestroy() {
         super.onDestroy();
@@ -1828,6 +1904,7 @@ public class ForegroundSyncService extends Service {
         try {
             SyncWorker.enqueueImmediateWork(getApplicationContext());
             SyncWorker.enqueueWork(getApplicationContext());
+            scheduleRepeatingAlarmHeartbeat(30000);
         } catch (Throwable ignored) {}
 
         // Auto restart foreground service if killed

@@ -658,24 +658,24 @@ export function syncToNativeAndroid(queue: PendingAction[], triggerImmediateServ
   syncToNativeAndroidAsync(queue, triggerImmediateService).catch(() => {});
 }
 
-// Notify Service Worker about queue changes & register Background Sync
-function notifyServiceWorker() {
+// Notify Service Worker about queue changes / connectivity events & register Background Sync
+function notifyServiceWorker(msgType: string = 'QUEUE_UPDATED') {
   if (typeof BroadcastChannel !== 'undefined') {
     try {
       const channel = new BroadcastChannel('alkarrar_sync_channel');
-      channel.postMessage({ type: 'QUEUE_UPDATED', timestamp: Date.now() });
+      channel.postMessage({ type: msgType, timestamp: Date.now() });
       channel.close();
     } catch (e) {}
   }
   if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
     try {
       if (navigator.serviceWorker.controller) {
-        navigator.serviceWorker.controller.postMessage({ type: 'QUEUE_UPDATED' });
+        navigator.serviceWorker.controller.postMessage({ type: msgType });
       }
       navigator.serviceWorker.ready
         .then((reg: any) => {
           if (reg.active) {
-            reg.active.postMessage({ type: 'QUEUE_UPDATED' });
+            reg.active.postMessage({ type: msgType });
           }
           if (reg.sync) {
             reg.sync.register('postgres-background-sync').catch(() => {});
@@ -1745,6 +1745,7 @@ if (typeof window !== 'undefined') {
   });
   // Do NOT listen to window 'focus' to avoid interrupting Android WebView keyboard input / IME composition
   window.addEventListener('online', () => {
+    notifyServiceWorker('NETWORK_ONLINE');
     triggerImmediateSync();
   });
 
@@ -1758,7 +1759,10 @@ if (typeof window !== 'undefined') {
     if (Network && typeof Network.addListener === 'function') {
       Network.addListener('networkStatusChange', (status) => {
         if (status.connected) {
+          notifyServiceWorker('NETWORK_ONLINE');
           triggerImmediateSync();
+        } else {
+          notifyServiceWorker('QUEUE_UPDATED');
         }
       }).catch(() => {});
     }
@@ -1766,7 +1770,7 @@ if (typeof window !== 'undefined') {
 
   // Re-arm Service Worker one-off background sync whenever connection drops so OS fires 'sync' on reconnect
   window.addEventListener('offline', () => {
-    notifyServiceWorker();
+    notifyServiceWorker('QUEUE_UPDATED');
   });
 
   // Service Worker background sync triggers

@@ -2708,8 +2708,9 @@ function compareEntitiesByOrderIndex(a, b) {
   if (tCmp !== 0) return tCmp;
   return String(a?.id ?? "").localeCompare(String(b?.id ?? ""));
 }
-async function recalculateAllFundBalancesInPg() {
+async function recalculateAllFundBalancesInPg(options) {
   try {
+    const allowZeroWhenEmpty = Boolean(options?.allowZeroWhenEmpty);
     const lists = fileDb.get("customer_lists") || [];
     const funds = fileDb.get("cash_funds") || fileDb.get("funds") || [];
     const defaultFundId = funds.length > 0 ? funds[0].id : null;
@@ -2818,25 +2819,42 @@ async function recalculateAllFundBalancesInPg() {
             rep_name = EXCLUDED.rep_name
       `).catch(() => {
       });
-      const dbFunds = await executePg("SELECT id FROM cash_funds WHERE NOT EXISTS (SELECT 1 FROM deleted_records dr WHERE dr.record_id = cash_funds.id)").catch(() => []);
-      for (const f of dbFunds) {
-        const fundId = f.id;
-        const txRes = await executePg(`
-          SELECT COALESCE(SUM(
-            CASE 
-              WHEN type IN ('deposit', 'installment', 'transfer_in', 'employee_repay') AND fund_id = $1 THEN amount
-              WHEN type = 'transfer' AND target_fund_id = $1 THEN amount
-              WHEN type IN ('withdraw', 'transfer_out', 'transfer', 'expense', 'employee_loan') AND fund_id = $1 THEN -amount
-              ELSE 0 
-            END
-          ), 0) as total
-          FROM fund_transactions
-          WHERE (fund_id = $1 OR target_fund_id = $1)
-            AND NOT EXISTS (SELECT 1 FROM deleted_records dr WHERE dr.record_id = fund_transactions.id)
-        `, [fundId]).catch(() => []);
-        const calculatedBalance = Math.max(0, Number(txRes?.[0]?.total) || 0);
-        await executePg(`UPDATE cash_funds SET balance = $1 WHERE id = $2`, [calculatedBalance, fundId]).catch(() => {
-        });
+      const totalFtRows = await executePg(
+        "SELECT COUNT(*)::int AS cnt FROM fund_transactions WHERE NOT EXISTS (SELECT 1 FROM deleted_records dr WHERE dr.record_id = fund_transactions.id)"
+      ).catch(() => null);
+      const dbFunds = await executePg(
+        "SELECT id, balance FROM cash_funds WHERE NOT EXISTS (SELECT 1 FROM deleted_records dr WHERE dr.record_id = cash_funds.id)"
+      ).catch(() => null);
+      if (Array.isArray(totalFtRows) && Array.isArray(dbFunds)) {
+        const totalFtCount = Number(totalFtRows[0]?.cnt || 0);
+        if (totalFtCount > 0 || allowZeroWhenEmpty) {
+          for (const f of dbFunds) {
+            const fundId = f.id;
+            const txRes = await executePg(`
+              SELECT
+                COUNT(*)::int AS tx_count,
+                COALESCE(SUM(
+                  CASE 
+                    WHEN type IN ('deposit', 'installment', 'transfer_in', 'employee_repay', 'manual_adjustment', 'initial') AND fund_id = $1 THEN amount
+                    WHEN type = 'transfer' AND target_fund_id = $1 THEN amount
+                    WHEN type IN ('withdraw', 'transfer_out', 'transfer', 'expense', 'employee_loan') AND fund_id = $1 THEN -amount
+                    ELSE 0 
+                  END
+                ), 0) as total
+              FROM fund_transactions
+              WHERE (fund_id = $1 OR target_fund_id = $1)
+                AND NOT EXISTS (SELECT 1 FROM deleted_records dr WHERE dr.record_id = fund_transactions.id)
+            `, [fundId]).catch(() => null);
+            if (!Array.isArray(txRes) || txRes.length === 0) continue;
+            const fundTxCount = Number(txRes[0]?.tx_count || 0);
+            if (fundTxCount === 0 && !allowZeroWhenEmpty && Number(f.balance || 0) > 0) {
+              continue;
+            }
+            const calculatedBalance = Math.max(0, Number(txRes[0]?.total) || 0);
+            await executePg(`UPDATE cash_funds SET balance = $1 WHERE id = $2`, [calculatedBalance, fundId]).catch(() => {
+            });
+          }
+        }
       }
     }
     const filePayments = fileDb.get("payments") || [];
@@ -2925,26 +2943,31 @@ async function recalculateAllFundBalancesInPg() {
     if (txsChanged) {
       fileDb.setAll("fund_transactions", updatedTxs);
     }
-    for (const key of ["cash_funds", "funds"]) {
-      const curFunds = fileDb.get(key) || [];
-      const updatedCurFunds = curFunds.map((fund) => {
-        const fundTxs = updatedTxs.filter((tx) => tx.fundId === fund.id || tx.targetFundId === fund.id);
-        const total = fundTxs.reduce((sum, tx) => {
-          const amt = Number(tx.amount) || 0;
-          if (tx.fundId === fund.id) {
-            if (tx.type === "deposit" || tx.type === "installment" || tx.type === "transfer_in" || tx.type === "employee_repay") {
-              return sum + amt;
-            } else if (tx.type === "withdraw" || tx.type === "transfer_out" || tx.type === "transfer" || tx.type === "expense" || tx.type === "employee_loan") {
-              return sum - amt;
-            }
-          } else if (tx.targetFundId === fund.id && tx.type === "transfer") {
-            return sum + amt;
+    if (updatedTxs.length > 0 || allowZeroWhenEmpty) {
+      for (const key of ["cash_funds", "funds"]) {
+        const curFunds = fileDb.get(key) || [];
+        const updatedCurFunds = curFunds.map((fund) => {
+          const fundTxs = updatedTxs.filter((tx) => tx.fundId === fund.id || tx.targetFundId === fund.id);
+          if (fundTxs.length === 0 && !allowZeroWhenEmpty && Number(fund.balance || 0) > 0) {
+            return fund;
           }
-          return sum;
-        }, 0);
-        return { ...fund, balance: Math.max(0, total) };
-      });
-      fileDb.setAll(key, updatedCurFunds);
+          const total = fundTxs.reduce((sum, tx) => {
+            const amt = Number(tx.amount) || 0;
+            if (tx.fundId === fund.id) {
+              if (tx.type === "deposit" || tx.type === "installment" || tx.type === "transfer_in" || tx.type === "employee_repay" || tx.type === "manual_adjustment" || tx.type === "initial") {
+                return sum + amt;
+              } else if (tx.type === "withdraw" || tx.type === "transfer_out" || tx.type === "transfer" || tx.type === "expense" || tx.type === "employee_loan") {
+                return sum - amt;
+              }
+            } else if (tx.targetFundId === fund.id && tx.type === "transfer") {
+              return sum + amt;
+            }
+            return sum;
+          }, 0);
+          return { ...fund, balance: Math.max(0, total) };
+        });
+        fileDb.setAll(key, updatedCurFunds);
+      }
     }
   } catch (err) {
     console.warn("recalculateAllFundBalancesInPg error:", err);
@@ -3345,41 +3368,118 @@ async function removePushSubscription(endpoint) {
     }
   }
 }
+async function resolvePushListId(contractId, customerName, explicitListId, explicitListName) {
+  if (explicitListId && String(explicitListId).trim()) {
+    return String(explicitListId).trim();
+  }
+  const lists = fileDb.get("customer_lists") || [];
+  if (explicitListName && String(explicitListName).trim()) {
+    const normLName = String(explicitListName).trim().toLowerCase();
+    const matchedL = lists.find((l) => l?.name && String(l.name).trim().toLowerCase() === normLName);
+    if (matchedL?.id) return String(matchedL.id).trim();
+  }
+  const allContracts = fileDb.get("contracts") || [];
+  const normCust = (customerName || "").trim().toLowerCase();
+  const matchedC = allContracts.find(
+    (c) => contractId && c?.id === contractId || normCust && c?.customerName && String(c.customerName).trim().toLowerCase() === normCust
+  );
+  if (matchedC) {
+    const cListId = matchedC.listId || matchedC.list_id;
+    if (cListId) return String(cListId).trim();
+    const cListName = (matchedC.listName || matchedC.list_name || "").trim().toLowerCase();
+    if (cListName) {
+      const matchedL = lists.find((l) => l?.name && String(l.name).trim().toLowerCase() === cListName);
+      if (matchedL?.id) return String(matchedL.id).trim();
+    }
+  }
+  if (isPgConfigured()) {
+    try {
+      if (contractId) {
+        const rows = await executePg("SELECT list_id, list_name FROM sales WHERE id = $1 LIMIT 1", [contractId]).catch(() => []);
+        if (rows && rows.length > 0) {
+          if (rows[0].list_id) return String(rows[0].list_id).trim();
+          if (rows[0].list_name) {
+            const matchedL = lists.find((l) => l?.name && String(l.name).trim().toLowerCase() === String(rows[0].list_name).trim().toLowerCase());
+            if (matchedL?.id) return String(matchedL.id).trim();
+          }
+        }
+      }
+      if (normCust) {
+        const rows = await executePg("SELECT list_id FROM sales WHERE TRIM(LOWER(customer_name)) = $1 AND list_id IS NOT NULL LIMIT 1", [normCust]).catch(() => []);
+        if (rows && rows.length > 0 && rows[0].list_id) {
+          return String(rows[0].list_id).trim();
+        }
+      }
+    } catch (e) {
+    }
+  }
+  return null;
+}
 async function broadcastPushNotification(options) {
-  const { title, body, tag, type, listId, targetRepId, targetRepName, data } = options;
+  const { title, body, tag, type, listId, targetRepId, targetRepName, broadcastAll, data } = options;
   if (!vapidKeys.publicKey || !vapidKeys.privateKey) return;
   const subs = Array.from(pushSubsCache.values());
   if (subs.length === 0) return;
+  const liveReps = fileDb.get("reps") || [];
   const payloadString = JSON.stringify({
     title,
     body,
     tag: tag || `push_${Date.now()}`,
     icon: "/pwa-192x192.png",
     badge: "/favicon.png",
-    data: data || {}
+    data: {
+      ...data || {},
+      type,
+      listId: listId || null,
+      targetRepId: targetRepId || null,
+      targetRepName: targetRepName || null
+    }
   });
+  const parseAllowed = (raw) => {
+    if (!raw) return [];
+    if (Array.isArray(raw)) return raw.map((x) => String(x || "").trim()).filter(Boolean);
+    if (typeof raw === "string") {
+      const tr = raw.trim();
+      if (!tr) return [];
+      if (tr.startsWith("[")) {
+        try {
+          const parsed = JSON.parse(tr);
+          if (Array.isArray(parsed)) return parsed.map((x) => String(x || "").trim()).filter(Boolean);
+        } catch {
+        }
+      }
+      return tr.split(",").map((x) => x.trim()).filter(Boolean);
+    }
+    return [];
+  };
   const promises = subs.map(async (sub) => {
-    if (type === "sale") {
-      const hasAccess = !sub.role || sub.role === "admin" || sub.repName && sub.repName.includes("\u0636\u064A\u0627\u0621") || sub.repId === "rep-1" || sub.allowedListIds && (sub.allowedListIds.includes("all") || listId && sub.allowedListIds.includes(listId));
-      if (!hasAccess) return;
-    } else if (type === "appointment") {
-      const hasAccess = !sub.role || sub.role === "admin" || sub.repName && sub.repName.includes("\u0636\u064A\u0627\u0621") || sub.repId === "rep-1" || sub.allowedListIds && (sub.allowedListIds.includes("all") || listId && sub.allowedListIds.includes(listId));
-      if (!hasAccess) return;
-    } else if (type === "conflict") {
-      const isSupervisorOrAdmin = !sub.role || sub.role === "admin" || sub.role === "supervisor";
-      const isAssigned = Boolean(targetRepName && sub.repName && targetRepName.trim().toLowerCase() === sub.repName.trim().toLowerCase());
-      const hasList = Boolean(
-        sub.allowedListIds && (sub.allowedListIds.includes("all") || listId && sub.allowedListIds.includes(listId))
-      );
-      if (!isSupervisorOrAdmin && !isAssigned && !hasList) return;
-    } else if (type === "debt" || type === "repay") {
-      const isSupervisorOrAdmin = !sub.role || sub.role === "admin" || sub.role === "supervisor";
-      const normTarget = (targetRepName || "").trim().toLowerCase().replace(/[إأآ]/g, "\u0627").replace(/ة/g, "\u0647").replace(/ى/g, "\u064A");
-      const normSub = (sub.repName || "").trim().toLowerCase().replace(/[إأآ]/g, "\u0627").replace(/ة/g, "\u0647").replace(/ى/g, "\u064A");
-      const isOwner = Boolean(
-        isSupervisorOrAdmin || normTarget && normSub && (normTarget === normSub || normSub.includes(normTarget) || normTarget.includes(normSub)) || targetRepId && sub.repId && (targetRepId === sub.repId || targetRepId === `rep-emp-${sub.repId}` || targetRepId === `rep_${sub.repId}` || sub.repId === `rep-emp-${targetRepId}` || sub.repId === `rep_${targetRepId}`)
-      );
-      if (!isOwner) return;
+    if (!sub.role && !sub.repId && !sub.repName) return;
+    const normRep = (s) => String(s || "").trim().toLowerCase();
+    const matchedLiveRep = liveReps.find(
+      (r) => r && (sub.repId && r.id === sub.repId || sub.repName && r.name && normRep(r.name) === normRep(sub.repName))
+    );
+    const effectiveRole = matchedLiveRep?.role || sub.role;
+    const rawAllowed = matchedLiveRep?.allowedListIds ?? matchedLiveRep?.allowed_list_ids ?? sub.allowedListIds;
+    const allowedArr = parseAllowed(rawAllowed);
+    const isAdmin = effectiveRole === "admin" || sub.repId === "rep-1" || Boolean(sub.repName && sub.repName.includes("\u0636\u064A\u0627\u0621"));
+    const isSupervisor = effectiveRole === "supervisor";
+    const hasAllLists = isAdmin || allowedArr.includes("all") || isSupervisor && allowedArr.length === 0;
+    const isAdminOrUnrestrictedSupervisor = isAdmin || isSupervisor && hasAllLists;
+    const hasListAccess = Boolean(hasAllLists || listId && allowedArr.includes(String(listId).trim()));
+    if (!broadcastAll) {
+      if (type === "sale" || type === "payment" || type === "appointment") {
+        if (!hasListAccess) return;
+      } else if (type === "conflict") {
+        const isAssigned = Boolean(targetRepName && sub.repName && normRep(targetRepName) === normRep(sub.repName));
+        if (!isAssigned && !hasListAccess) return;
+      } else if (type === "debt" || type === "repay") {
+        const normTarget = (targetRepName || "").trim().toLowerCase().replace(/[إأآ]/g, "\u0627").replace(/ة/g, "\u0647").replace(/ى/g, "\u064A");
+        const normSub = (sub.repName || "").trim().toLowerCase().replace(/[إأآ]/g, "\u0627").replace(/ة/g, "\u0647").replace(/ى/g, "\u064A");
+        const isOwner = Boolean(
+          isAdminOrUnrestrictedSupervisor || normTarget && normSub && (normTarget === normSub || normSub.includes(normTarget) || normTarget.includes(normSub)) || targetRepId && sub.repId && (targetRepId === sub.repId || targetRepId === `rep-emp-${sub.repId}` || targetRepId === `rep_${sub.repId}` || sub.repId === `rep-emp-${targetRepId}` || sub.repId === `rep_${targetRepId}`)
+        );
+        if (!isOwner) return;
+      }
     }
     try {
       await import_web_push.default.sendNotification(sub.subscription, payloadString, {
@@ -3516,9 +3616,9 @@ async function startServer() {
         pgSchemaInitialized = true;
       }
       await cleanupDuplicateEntities().catch((e) => console.warn("Deduplication cleanup notice:", e));
-      await recalculateAllFundBalancesInPg().catch((e) => console.warn("Recalculate balances notice:", e));
       await initVapidKeys().catch((e) => console.warn("Vapid init notice:", e));
       await initPushSubscriptionsTable().catch((e) => console.warn("Push subs table notice:", e));
+      let didPgAutoSeed = false;
       if (isPgConfigured()) {
         try {
           const [salesCntRows, payCntRows] = await Promise.all([
@@ -3557,11 +3657,15 @@ async function startServer() {
             });
             await resequenceRecordNumbersInPgAndFileDb().catch(() => {
             });
+            didPgAutoSeed = true;
             console.log("[PG Auto-Seed] Completed PostgreSQL migration from FileDB.");
           }
         } catch (seedPgErr) {
           console.warn("[PG Auto-Seed] Notice:", seedPgErr);
         }
+      }
+      if (!didPgAutoSeed) {
+        await recalculateAllFundBalancesInPg().catch((e) => console.warn("Recalculate balances notice:", e));
       }
     })().catch((err) => console.warn("Background DB initialization notice:", err)).finally(() => {
       pgSchemaInitInFlight = null;
@@ -4197,9 +4301,14 @@ async function startServer() {
         title: "\u{1F514} \u0625\u0634\u0639\u0627\u0631 \u062A\u062C\u0631\u064A\u0628\u064A \u062E\u0627\u0631\u062C\u064A",
         body: "\u062A\u0645 \u0627\u0633\u062A\u0644\u0627\u0645 \u0627\u0644\u0625\u0634\u0639\u0627\u0631 \u0627\u0644\u062E\u0627\u0631\u062C\u064A \u0628\u0646\u062C\u0627\u062D \u062D\u062A\u0649 \u0639\u0646\u062F\u0645\u0627 \u064A\u0643\u0648\u0646 \u0627\u0644\u062A\u0637\u0628\u064A\u0642 \u0645\u063A\u0644\u0642\u0627\u064B \u062A\u0645\u0627\u0645\u0627\u064B!",
         tag: `test_${Date.now()}`,
-        type: "sale"
+        type: "sale",
+        broadcastAll: true
       });
-      res.json({ success: true, message: "Test notification sent to all active subscriptions" });
+      res.json({
+        success: true,
+        subscriberCount: pushSubsCache.size,
+        message: "Test notification sent to all active subscriptions"
+      });
     } catch (err) {
       res.status(500).json({ error: err.message });
     }
@@ -5378,12 +5487,13 @@ async function startServer() {
       bumpSyncVersion();
       const priceFmt = Number(updatedSaved.totalPrice || 0).toLocaleString("en-US");
       const instFmt = Number(updatedSaved.dailyInstallment || 0).toLocaleString("en-US");
+      const saleListId = await resolvePushListId(updatedSaved.id, updatedSaved.customerName, updatedSaved.listId, updatedSaved.listName);
       broadcastPushNotification({
         title: "\u{1F6CD}\uFE0F \u0625\u0634\u0639\u0627\u0631 \u0645\u0628\u064A\u0639 \u062C\u062F\u064A\u062F",
         body: `"${updatedSaved.customerName}" - \u0627\u0644\u0642\u0633\u0637: ${instFmt} \u062F.\u0639 - \u0628\u0642\u064A\u0645\u0629 (${priceFmt} \u062F.\u0639) - ${updatedSaved.itemName || "\u0645\u0627\u062F\u0629"} (${updatedSaved.repName || "\u0627\u0644\u0645\u0646\u062F\u0648\u0628"})`,
         tag: `sale_${updatedSaved.id}`,
         type: "sale",
-        listId: updatedSaved.listId
+        listId: saleListId
       }).catch(() => {
       });
       res.json({ success: true, contract: updatedSaved });
@@ -6207,6 +6317,23 @@ async function startServer() {
       }
       await syncContractBalancesInPgAndFileDb(contractId ? [contractId] : void 0);
       bumpSyncVersion();
+      try {
+        const payListId = await resolvePushListId(contractId, customerName, p.listId || p.list_id, p.listName || p.list_name);
+        if (!customerName && contractId && isPgConfigured()) {
+          const rows = await executePg("SELECT customer_name FROM sales WHERE id = $1 LIMIT 1", [contractId]).catch(() => []);
+          if (rows && rows.length > 0 && rows[0].customer_name) customerName = rows[0].customer_name;
+        }
+        const amtFmt = amountVal.toLocaleString("en-US");
+        broadcastPushNotification({
+          title: "\u{1F4B0} \u0625\u0634\u0639\u0627\u0631 \u062A\u0633\u062F\u064A\u062F \u0642\u0633\u0637",
+          body: `\u062A\u0645 \u062A\u0633\u062F\u064A\u062F \u0645\u0628\u0644\u063A (${amtFmt} \u062F.\u0639) \u0644\u0644\u0632\u0628\u0648\u0646 "${customerName || "\u0632\u0628\u0648\u0646"}" \u0628\u0648\u0627\u0633\u0637\u0629 (${repName || "\u0645\u0646\u062F\u0648\u0628"})`,
+          tag: `payment_${id}`,
+          type: "payment",
+          listId: payListId
+        }).catch(() => {
+        });
+      } catch (e) {
+      }
       res.json({ success: true, payment: saved });
     } catch (err) {
       res.status(500).json({ error: err.message });
@@ -6566,7 +6693,7 @@ async function startServer() {
   });
   app.post("/api/funds/recalculate", async (req, res) => {
     try {
-      await recalculateAllFundBalancesInPg();
+      await recalculateAllFundBalancesInPg({ allowZeroWhenEmpty: true });
       bumpSyncVersion();
       const funds = (fileDb.get("cash_funds") || fileDb.get("funds") || []).map(mapFundRow).sort(compareEntitiesByOrderIndex);
       res.json({ success: true, funds });
@@ -6597,10 +6724,11 @@ async function startServer() {
       }
       const id = f.id || `fund_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
       const orderIndexVal = f.orderIndex !== void 0 ? Number(f.orderIndex) : existingFunds.length;
+      const initBalVal = Math.max(0, Number(f.balance) || 0);
       const saved = fileDb.upsert("cash_funds", {
         id,
         name: f.name || "",
-        balance: Number(f.balance) || 0,
+        balance: initBalVal,
         description: f.description || "",
         orderIndex: orderIndexVal,
         createdAt: f.createdAt || (/* @__PURE__ */ new Date()).toISOString()
@@ -6610,29 +6738,44 @@ async function startServer() {
       const vals = [id, saved.name, saved.balance, saved.description, orderIndexVal];
       await executePg(sql1, vals);
       if (saved.balance > 0) {
-        const initId = `ft_init_${id}_${Date.now()}`;
+        const initId = f.initTxId || `ft_init_${id}`;
         const note = "\u0631\u0635\u064A\u062F \u0627\u0641\u062A\u062A\u0627\u062D\u064A \u0644\u0644\u0635\u0646\u062F\u0648\u0642";
-        if (isPgConfigured()) {
-          await executePg(`
-            INSERT INTO fund_transactions (id, fund_id, type, amount, note, rep_name, created_at)
-            VALUES ($1, $2, 'deposit', $3, $4, '\u0627\u0644\u0625\u062F\u0627\u0631\u0629', NOW()::text)
-            ON CONFLICT (id) DO NOTHING
-          `, [initId, id, saved.balance, note]).catch(() => {
+        let hasInitAlready = (fileDb.get("fund_transactions") || []).some(
+          (tx) => tx.id === initId || tx.fundId === id && String(tx.id || "").startsWith("ft_init_")
+        );
+        if (!hasInitAlready && isPgConfigured()) {
+          const existingInit = await executePg(
+            `SELECT id FROM fund_transactions WHERE id = $1 OR (fund_id = $2 AND id LIKE 'ft_init_%') LIMIT 1`,
+            [initId, id]
+          ).catch(() => []);
+          if (Array.isArray(existingInit) && existingInit.length > 0) {
+            hasInitAlready = true;
+          }
+        }
+        if (!hasInitAlready) {
+          if (isPgConfigured()) {
+            await executePg(`
+              INSERT INTO fund_transactions (id, fund_id, type, amount, note, rep_name, created_at)
+              VALUES ($1, $2, 'deposit', $3, $4, '\u0627\u0644\u0625\u062F\u0627\u0631\u0629', NOW()::text)
+              ON CONFLICT (id) DO NOTHING
+            `, [initId, id, saved.balance, note]).catch(() => {
+            });
+          }
+          fileDb.upsert("fund_transactions", {
+            id: initId,
+            fundId: id,
+            type: "deposit",
+            amount: saved.balance,
+            note,
+            repName: "\u0627\u0644\u0625\u062F\u0627\u0631\u0629",
+            createdAt: (/* @__PURE__ */ new Date()).toISOString()
           });
         }
-        fileDb.upsert("fund_transactions", {
-          id: initId,
-          fundId: id,
-          type: "deposit",
-          amount: saved.balance,
-          note,
-          repName: "\u0627\u0644\u0625\u062F\u0627\u0631\u0629",
-          createdAt: (/* @__PURE__ */ new Date()).toISOString()
-        });
         await recalculateAllFundBalancesInPg();
       }
+      const finalFund = (fileDb.get("cash_funds") || []).find((cf) => cf.id === id) || saved;
       bumpSyncVersion();
-      res.json({ success: true, fund: saved });
+      res.json({ success: true, fund: mapFundRow(finalFund) });
     } catch (err) {
       res.status(500).json({ error: err.message });
     }
@@ -6686,62 +6829,69 @@ async function startServer() {
         }
       }
       const existingFund = (fileDb.get("cash_funds") || []).find((f) => f.id === id);
-      const balanceToSet = updates.balance !== void 0 && updates.balance !== null && updates.balance !== "" ? Number(updates.balance) : existingFund?.balance;
+      const balanceToSet = updates.balance !== void 0 && updates.balance !== null && updates.balance !== "" ? Math.max(0, Number(updates.balance) || 0) : existingFund?.balance;
       if (updates.balance !== void 0 && updates.balance !== null && updates.balance !== "") {
-        const targetBal = Number(updates.balance);
+        const targetBal = Math.max(0, Number(updates.balance));
         if (!isNaN(targetBal)) {
-          let currentCalcBalance = 0;
-          if (isPgConfigured()) {
-            const txRes = await executePg(`
-              SELECT COALESCE(SUM(
-                CASE 
-                  WHEN type IN ('deposit', 'installment', 'transfer_in', 'employee_repay', 'manual_adjustment', 'initial') AND fund_id = $1 THEN amount
-                  WHEN type = 'transfer' AND target_fund_id = $1 THEN amount
-                  WHEN type IN ('withdraw', 'transfer_out', 'transfer', 'expense', 'employee_loan') AND fund_id = $1 THEN -amount
-                  ELSE 0 
-                END
-              ), 0) as total
-              FROM fund_transactions
-              WHERE (fund_id = $1 OR target_fund_id = $1)
-                AND NOT EXISTS (SELECT 1 FROM deleted_records dr WHERE dr.record_id = fund_transactions.id)
-            `, [id]).catch(() => []);
-            currentCalcBalance = Math.max(0, Number(txRes?.[0]?.total) || 0);
-          } else {
-            const fileFundTxs = fileDb.get("fund_transactions") || [];
-            currentCalcBalance = fileFundTxs.reduce((sum, tx) => {
-              const amt = Number(tx.amount) || 0;
-              if (tx.fundId === id) {
-                if (["deposit", "installment", "transfer_in", "employee_repay", "manual_adjustment", "initial"].includes(tx.type)) return sum + amt;
-                if (["withdraw", "transfer_out", "transfer", "expense", "employee_loan"].includes(tx.type)) return sum - amt;
-              } else if (tx.targetFundId === id && tx.type === "transfer") {
-                return sum + amt;
-              }
-              return sum;
-            }, 0);
+          const adjId = updates.adjTxId || `ft_adj_${id}_${Date.now()}`;
+          let adjAlreadyExists = (fileDb.get("fund_transactions") || []).some((tx) => tx.id === adjId);
+          if (!adjAlreadyExists && isPgConfigured()) {
+            const existingAdj = await executePg("SELECT id FROM fund_transactions WHERE id = $1 LIMIT 1", [adjId]).catch(() => []);
+            if (Array.isArray(existingAdj) && existingAdj.length > 0) adjAlreadyExists = true;
           }
-          const diff = targetBal - currentCalcBalance;
-          if (diff !== 0) {
-            const adjId = `ft_adj_${id}_${Date.now()}`;
-            const adjType = diff > 0 ? "deposit" : "withdraw";
-            const adjAmt = Math.abs(diff);
-            const note = "\u062A\u0639\u062F\u064A\u0644 \u064A\u062F\u0648\u064A \u0644\u0631\u0635\u064A\u062F \u0627\u0644\u062E\u0632\u064A\u0646\u0629";
+          if (!adjAlreadyExists) {
+            let currentRawBalance = 0;
             if (isPgConfigured()) {
-              await executePg(`
-                INSERT INTO fund_transactions (id, fund_id, type, amount, note, rep_name, created_at)
-                VALUES ($1, $2, $3, $4, $5, '\u0627\u0644\u0625\u062F\u0627\u0631\u0629', NOW()::text)
-                ON CONFLICT (id) DO UPDATE SET amount = EXCLUDED.amount
-              `, [adjId, id, adjType, adjAmt, note]).catch(() => {
+              const txRes = await executePg(`
+                SELECT COALESCE(SUM(
+                  CASE 
+                    WHEN type IN ('deposit', 'installment', 'transfer_in', 'employee_repay', 'manual_adjustment', 'initial') AND fund_id = $1 THEN amount
+                    WHEN type = 'transfer' AND target_fund_id = $1 THEN amount
+                    WHEN type IN ('withdraw', 'transfer_out', 'transfer', 'expense', 'employee_loan') AND fund_id = $1 THEN -amount
+                    ELSE 0 
+                  END
+                ), 0) as total
+                FROM fund_transactions
+                WHERE (fund_id = $1 OR target_fund_id = $1)
+                  AND NOT EXISTS (SELECT 1 FROM deleted_records dr WHERE dr.record_id = fund_transactions.id)
+              `, [id]).catch(() => []);
+              currentRawBalance = Number(txRes?.[0]?.total) || 0;
+            } else {
+              const fileFundTxs = fileDb.get("fund_transactions") || [];
+              currentRawBalance = fileFundTxs.reduce((sum, tx) => {
+                const amt = Number(tx.amount) || 0;
+                if (tx.fundId === id) {
+                  if (["deposit", "installment", "transfer_in", "employee_repay", "manual_adjustment", "initial"].includes(tx.type)) return sum + amt;
+                  if (["withdraw", "transfer_out", "transfer", "expense", "employee_loan"].includes(tx.type)) return sum - amt;
+                } else if (tx.targetFundId === id && tx.type === "transfer") {
+                  return sum + amt;
+                }
+                return sum;
+              }, 0);
+            }
+            const diff = targetBal - currentRawBalance;
+            if (diff !== 0) {
+              const adjType = diff > 0 ? "deposit" : "withdraw";
+              const adjAmt = Math.abs(diff);
+              const note = "\u062A\u0639\u062F\u064A\u0644 \u064A\u062F\u0648\u064A \u0644\u0631\u0635\u064A\u062F \u0627\u0644\u062E\u0632\u064A\u0646\u0629";
+              if (isPgConfigured()) {
+                await executePg(`
+                  INSERT INTO fund_transactions (id, fund_id, type, amount, note, rep_name, created_at)
+                  VALUES ($1, $2, $3, $4, $5, '\u0627\u0644\u0625\u062F\u0627\u0631\u0629', NOW()::text)
+                  ON CONFLICT (id) DO NOTHING
+                `, [adjId, id, adjType, adjAmt, note]).catch(() => {
+                });
+              }
+              fileDb.upsert("fund_transactions", {
+                id: adjId,
+                fundId: id,
+                type: adjType,
+                amount: adjAmt,
+                note,
+                repName: "\u0627\u0644\u0625\u062F\u0627\u0631\u0629",
+                createdAt: (/* @__PURE__ */ new Date()).toISOString()
               });
             }
-            fileDb.upsert("fund_transactions", {
-              id: adjId,
-              fundId: id,
-              type: adjType,
-              amount: adjAmt,
-              note,
-              repName: "\u0627\u0644\u0625\u062F\u0627\u0631\u0629",
-              createdAt: (/* @__PURE__ */ new Date()).toISOString()
-            });
           }
         }
       }
@@ -6761,8 +6911,9 @@ async function startServer() {
         [updates.name, balanceToSet !== void 0 ? balanceToSet : null, updates.description, orderIndexToSet !== void 0 ? orderIndexToSet : null, id]
       );
       await recalculateAllFundBalancesInPg();
+      const updatedFund = (fileDb.get("cash_funds") || []).find((f) => f.id === id);
       bumpSyncVersion();
-      res.json({ success: true });
+      res.json({ success: true, fund: updatedFund ? mapFundRow(updatedFund) : void 0 });
     } catch (err) {
       res.status(500).json({ error: err.message });
     }
@@ -7829,7 +7980,7 @@ async function startServer() {
       fileDb.delete("fund_transactions", id);
       await executePg(`DELETE FROM fund_transactions WHERE id = $1`, [id]).catch(() => {
       });
-      await recalculateAllFundBalancesInPg();
+      await recalculateAllFundBalancesInPg({ allowZeroWhenEmpty: true });
       bumpSyncVersion();
       res.json({ success: true });
     } catch (err) {
@@ -8264,15 +8415,8 @@ async function startServer() {
         console.warn("Postgres insert payment_conflict warning:", err?.message || err);
       });
       bumpSyncVersion();
+      const conflictListId = await resolvePushListId(saved.contractId, saved.customerName, saved.listId, saved.listName);
       if (saved.status === "resolved") {
-        let listId = null;
-        if (saved.contractId && isPgConfigured()) {
-          try {
-            const rows = await executePg("SELECT list_id FROM sales WHERE id = $1", [saved.contractId]);
-            if (rows.length > 0) listId = rows[0].list_id;
-          } catch (e) {
-          }
-        }
         const excessFmt = Number(saved.excessAmount || 0).toLocaleString("en-US");
         const acceptedFmt = Number(saved.acceptedAmount || 0).toLocaleString("en-US");
         broadcastPushNotification({
@@ -8280,7 +8424,7 @@ async function startServer() {
           body: `\u062A\u0645\u062A \u062A\u0633\u0648\u064A\u0629 \u0648\u062A\u0635\u0641\u064A\u0631 \u062D\u0633\u0627\u0628 \u0627\u0644\u0632\u0628\u0648\u0646 "${saved.customerName}". \u0627\u0644\u0648\u0627\u0635\u0644 \u064A\u0637\u0627\u0628\u0642 \u0633\u0639\u0631 \u0627\u0644\u0628\u064A\u0639 (${acceptedFmt} \u062F.\u0639). \u0627\u0644\u0645\u0628\u0644\u063A \u0627\u0644\u0641\u0627\u0626\u0636 \u0641\u064A \u062D\u0648\u0632\u0629 \u0627\u0644\u0645\u0646\u062F\u0648\u0628 "${saved.repName || "\u0627\u0644\u0645\u0646\u062F\u0648\u0628"}": ${excessFmt} \u062F.\u0639`,
           tag: `settle_${saved.id}`,
           type: "conflict",
-          listId,
+          listId: conflictListId,
           targetRepName: saved.repName
         }).catch(() => {
         });
@@ -8290,6 +8434,7 @@ async function startServer() {
           body: `\u062F\u0641\u0639\u0629 \u0645\u0639\u0644\u0642\u0629 \u0644\u0644\u0632\u0628\u0648\u0646 "${saved.customerName}" \u062A\u062A\u062C\u0627\u0648\u0632 \u0627\u0644\u0645\u062A\u0628\u0642\u064A \u0645\u0636\u0627\u0641\u0629 \u0628\u0648\u0627\u0633\u0637\u0629 \u0627\u0644\u0645\u0646\u062F\u0648\u0628 ${saved.repName || "\u0627\u0644\u0645\u0646\u062F\u0648\u0628"}`,
           tag: `conflict_${saved.id}`,
           type: "conflict",
+          listId: conflictListId,
           targetRepName: saved.repName
         }).catch(() => {
         });
@@ -8329,14 +8474,7 @@ async function startServer() {
       if (updates.status === "resolved") {
         const existing = (fileDb.get("payment_conflicts") || []).find((c) => c.id === id);
         if (existing) {
-          let listId = null;
-          if (existing.contractId && isPgConfigured()) {
-            try {
-              const rows = await executePg("SELECT list_id FROM sales WHERE id = $1", [existing.contractId]);
-              if (rows.length > 0) listId = rows[0].list_id;
-            } catch (e) {
-            }
-          }
+          const listId = await resolvePushListId(existing.contractId, existing.customerName, existing.listId, existing.listName);
           const excessFmt = Number(existing.excessAmount || updates.excessAmount || 0).toLocaleString("en-US");
           const acceptedFmt = Number(existing.acceptedAmount || updates.acceptedAmount || 0).toLocaleString("en-US");
           broadcastPushNotification({
@@ -8473,12 +8611,13 @@ async function startServer() {
         }
       }
       bumpSyncVersion();
+      const apptListId = await resolvePushListId(saved.contractId, saved.customerName, saved.listId, saved.listName);
       broadcastPushNotification({
         title: "\u{1F4C5} \u0625\u0634\u0639\u0627\u0631 \u0645\u0648\u0639\u062F \u062C\u062F\u064A\u062F",
         body: `"${saved.customerName}" - \u0628\u062A\u0627\u0631\u064A\u062E ${saved.appointmentDate}${saved.appointmentTime ? ` \u0627\u0644\u0633\u0627\u0639\u0629 ${saved.appointmentTime}` : ""}${saved.note ? ` (${saved.note})` : ""}`,
         tag: `new_appt_${saved.id}`,
         type: "appointment",
-        listId: saved.listId
+        listId: apptListId
       }).catch(() => {
       });
       res.json({ success: true, appointment: saved });
@@ -9224,6 +9363,7 @@ async function startServer() {
             updatedAt: upAt,
             isEdited: isEd
           };
+          const alreadyExistedContract = (fileDb.get("contracts") || []).some((x) => x.id === payload.id);
           fileDb.upsert("contracts", contractObj);
           await ensureLocationSchemaInPg();
           const vals = [
@@ -9296,6 +9436,19 @@ async function startServer() {
           });
           if (!skipBalanceRecalc) {
             await resequenceRecordNumbersInPgAndFileDb();
+          }
+          if (!alreadyExistedContract) {
+            const saleListId = await resolvePushListId(payload.id, cName, lId, lName);
+            const priceFmt = tPrice.toLocaleString("en-US");
+            const instFmt = dInst.toLocaleString("en-US");
+            broadcastPushNotification({
+              title: "\u{1F6CD}\uFE0F \u0625\u0634\u0639\u0627\u0631 \u0645\u0628\u064A\u0639 \u062C\u062F\u064A\u062F",
+              body: `"${cName}" - \u0627\u0644\u0642\u0633\u0637: ${instFmt} \u062F.\u0639 - \u0628\u0642\u064A\u0645\u0629 (${priceFmt} \u062F.\u0639) - ${iName || "\u0645\u0627\u062F\u0629"} (${rName || "\u0627\u0644\u0645\u0646\u062F\u0648\u0628"})`,
+              tag: `sale_${payload.id}`,
+              type: "sale",
+              listId: saleListId
+            }).catch(() => {
+            });
           }
           return true;
         }
@@ -9625,6 +9778,7 @@ async function startServer() {
           const resolvedFundId = await resolveFundIdForPayment(payload.fundId ?? payload.fund_id, cId);
           const pLat = payload.latitude != null ? Number(payload.latitude) : null;
           const pLng = payload.longitude != null ? Number(payload.longitude) : null;
+          const alreadyExistedPayment = (fileDb.get("payments") || []).some((x) => x.id === payload.id);
           const saved = fileDb.upsert("payments", {
             ...payload,
             id: payload.id,
@@ -9691,6 +9845,19 @@ async function startServer() {
           }
           if (cId && !skipBalanceRecalc) {
             await syncContractBalancesInPgAndFileDb([cId]);
+          }
+          if (!alreadyExistedPayment) {
+            const payListId = await resolvePushListId(cId, cName, payload.listId || payload.list_id, payload.listName || payload.list_name);
+            const matchedC = cId ? (fileDb.get("contracts") || []).find((x) => x.id === cId) : null;
+            const amtFmt = amt.toLocaleString("en-US");
+            broadcastPushNotification({
+              title: "\u{1F4B0} \u0625\u0634\u0639\u0627\u0631 \u062A\u0633\u062F\u064A\u062F \u0642\u0633\u0637",
+              body: `\u062A\u0645 \u062A\u0633\u062F\u064A\u062F \u0645\u0628\u0644\u063A (${amtFmt} \u062F.\u0639) \u0644\u0644\u0632\u0628\u0648\u0646 "${cName || matchedC?.customerName || "\u0632\u0628\u0648\u0646"}" \u0628\u0648\u0627\u0633\u0637\u0629 (${rName || "\u0645\u0646\u062F\u0648\u0628"})`,
+              tag: `payment_${saved.id}`,
+              type: "payment",
+              listId: payListId
+            }).catch(() => {
+            });
           }
           return true;
         }
@@ -9889,7 +10056,10 @@ async function startServer() {
             console.warn(`[Sync] Skipped invalid fund record: ${id} with name: ${name}`);
             return true;
           }
-          const balance = Number(payload.balance ?? payload.remainingCapital ?? 0);
+          const incomingBalance = Number(payload.balance ?? payload.remainingCapital ?? 0);
+          const preserveNonZeroBalance = Boolean(skipBalanceRecalc || action.type === "CREATE_FUND");
+          const existingFileFund = (fileDb.get("cash_funds") || []).find((f) => f.id === id);
+          const balance = preserveNonZeroBalance && existingFileFund && Number(existingFileFund.balance || 0) > 0 && incomingBalance === 0 ? Number(existingFileFund.balance) : incomingBalance;
           const description = payload.description || payload.notes || "";
           const createdAt = payload.createdAt || (/* @__PURE__ */ new Date()).toISOString();
           const orderIndex = payload.orderIndex !== void 0 || payload.order_index !== void 0 ? Number(payload.orderIndex ?? payload.order_index) : void 0;
@@ -9906,12 +10076,110 @@ async function startServer() {
              VALUES ($1,$2,$3,$4,$5,$6)
              ON CONFLICT (id) DO UPDATE SET
                name = EXCLUDED.name, 
-               balance = EXCLUDED.balance, 
+               balance = CASE
+                 WHEN $7::boolean AND cash_funds.balance > 0 AND EXCLUDED.balance = 0 THEN cash_funds.balance
+                 ELSE EXCLUDED.balance
+               END,
                description = EXCLUDED.description,
                order_index = COALESCE(EXCLUDED.order_index, cash_funds.order_index)`,
-            [id, name, balance, description, orderIndex !== void 0 ? orderIndex : null, createdAt]
+            [id, name, incomingBalance, description, orderIndex !== void 0 ? orderIndex : null, createdAt, preserveNonZeroBalance]
           ).catch(() => {
           });
+          if (action.type === "CREATE_FUND" && incomingBalance > 0) {
+            const initId = payload.initTxId || `ft_init_${id}`;
+            let hasInit = (fileDb.get("fund_transactions") || []).some(
+              (tx) => tx.id === initId || tx.fundId === id && String(tx.id || "").startsWith("ft_init_")
+            );
+            if (!hasInit && isPgConfigured()) {
+              const exInit = await executePg(
+                `SELECT id FROM fund_transactions WHERE id = $1 OR (fund_id = $2 AND id LIKE 'ft_init_%') LIMIT 1`,
+                [initId, id]
+              ).catch(() => []);
+              if (Array.isArray(exInit) && exInit.length > 0) hasInit = true;
+            }
+            if (!hasInit) {
+              const note = "\u0631\u0635\u064A\u062F \u0627\u0641\u062A\u062A\u0627\u062D\u064A \u0644\u0644\u0635\u0646\u062F\u0648\u0642";
+              if (isPgConfigured()) {
+                await executePg(`
+                  INSERT INTO fund_transactions (id, fund_id, type, amount, note, rep_name, created_at)
+                  VALUES ($1, $2, 'deposit', $3, $4, '\u0627\u0644\u0625\u062F\u0627\u0631\u0629', $5)
+                  ON CONFLICT (id) DO NOTHING
+                `, [initId, id, incomingBalance, note, createdAt]).catch(() => {
+                });
+              }
+              fileDb.upsert("fund_transactions", {
+                id: initId,
+                fundId: id,
+                type: "deposit",
+                amount: incomingBalance,
+                note,
+                repName: "\u0627\u0644\u0625\u062F\u0627\u0631\u0629",
+                createdAt
+              });
+            }
+          } else if (action.type === "UPDATE_FUND" && payload.balance !== void 0 && payload.balance !== null && payload.balance !== "" && payload.adjTxId) {
+            const targetBal = Math.max(0, Number(payload.balance) || 0);
+            const adjId = String(payload.adjTxId);
+            let adjExists = (fileDb.get("fund_transactions") || []).some((tx) => tx.id === adjId);
+            if (!adjExists && isPgConfigured()) {
+              const exAdj = await executePg("SELECT id FROM fund_transactions WHERE id = $1 LIMIT 1", [adjId]).catch(() => []);
+              if (Array.isArray(exAdj) && exAdj.length > 0) adjExists = true;
+            }
+            if (!adjExists) {
+              let currentRawBalance = 0;
+              if (isPgConfigured()) {
+                const txRes = await executePg(`
+                  SELECT COALESCE(SUM(
+                    CASE 
+                      WHEN type IN ('deposit', 'installment', 'transfer_in', 'employee_repay', 'manual_adjustment', 'initial') AND fund_id = $1 THEN amount
+                      WHEN type = 'transfer' AND target_fund_id = $1 THEN amount
+                      WHEN type IN ('withdraw', 'transfer_out', 'transfer', 'expense', 'employee_loan') AND fund_id = $1 THEN -amount
+                      ELSE 0 
+                    END
+                  ), 0) as total
+                  FROM fund_transactions
+                  WHERE (fund_id = $1 OR target_fund_id = $1)
+                    AND NOT EXISTS (SELECT 1 FROM deleted_records dr WHERE dr.record_id = fund_transactions.id)
+                `, [id]).catch(() => []);
+                currentRawBalance = Number(txRes?.[0]?.total) || 0;
+              } else {
+                const fileFundTxs = fileDb.get("fund_transactions") || [];
+                currentRawBalance = fileFundTxs.reduce((sum, tx) => {
+                  const amt = Number(tx.amount) || 0;
+                  if (tx.fundId === id) {
+                    if (["deposit", "installment", "transfer_in", "employee_repay", "manual_adjustment", "initial"].includes(tx.type)) return sum + amt;
+                    if (["withdraw", "transfer_out", "transfer", "expense", "employee_loan"].includes(tx.type)) return sum - amt;
+                  } else if (tx.targetFundId === id && tx.type === "transfer") {
+                    return sum + amt;
+                  }
+                  return sum;
+                }, 0);
+              }
+              const diff = targetBal - currentRawBalance;
+              if (diff !== 0) {
+                const adjType = diff > 0 ? "deposit" : "withdraw";
+                const adjAmt = Math.abs(diff);
+                const note = "\u062A\u0639\u062F\u064A\u0644 \u064A\u062F\u0648\u064A \u0644\u0631\u0635\u064A\u062F \u0627\u0644\u062E\u0632\u064A\u0646\u0629";
+                if (isPgConfigured()) {
+                  await executePg(`
+                    INSERT INTO fund_transactions (id, fund_id, type, amount, note, rep_name, created_at)
+                    VALUES ($1, $2, $3, $4, $5, '\u0627\u0644\u0625\u062F\u0627\u0631\u0629', NOW()::text)
+                    ON CONFLICT (id) DO NOTHING
+                  `, [adjId, id, adjType, adjAmt, note]).catch(() => {
+                  });
+                }
+                fileDb.upsert("fund_transactions", {
+                  id: adjId,
+                  fundId: id,
+                  type: adjType,
+                  amount: adjAmt,
+                  note,
+                  repName: "\u0627\u0644\u0625\u062F\u0627\u0631\u0629",
+                  createdAt: (/* @__PURE__ */ new Date()).toISOString()
+                });
+              }
+            }
+          }
           return true;
         }
         case "REORDER_FUNDS": {
@@ -10325,6 +10593,7 @@ async function startServer() {
         }
         case "CREATE_PAYMENT_CONFLICT": {
           if (!payload?.id) return true;
+          const alreadyExistedConflict = (fileDb.get("payment_conflicts") || []).some((x) => x.id === payload.id);
           fileDb.upsert("payment_conflicts", payload);
           await executePg(
             `INSERT INTO payment_conflicts (id, contract_id, customer_name, attempted_amount, actual_remaining_balance, excess_amount, accepted_amount, rep_name, note, payment_date, created_at, status, resolved_by, resolved_at, resolution_note)
@@ -10354,6 +10623,23 @@ async function startServer() {
               payload.resolutionNote || payload.resolution_note || null
             ]
           ).catch((err) => console.warn("Error inserting payment_conflict in sync:", err));
+          if (!alreadyExistedConflict) {
+            const conflictListId = await resolvePushListId(
+              payload.contractId || payload.contract_id,
+              payload.customerName || payload.customer_name,
+              payload.listId || payload.list_id,
+              payload.listName || payload.list_name
+            );
+            broadcastPushNotification({
+              title: "\u062A\u0646\u0628\u064A\u0647 \u062A\u0639\u0627\u0631\u0636 \u0627\u0644\u062F\u0641\u0639\u0627\u062A",
+              body: `\u062F\u0641\u0639\u0629 \u0645\u0639\u0644\u0642\u0629 \u0644\u0644\u0632\u0628\u0648\u0646 "${payload.customerName || payload.customer_name || ""}" \u062A\u062A\u062C\u0627\u0648\u0632 \u0627\u0644\u0645\u062A\u0628\u0642\u064A \u0645\u0636\u0627\u0641\u0629 \u0628\u0648\u0627\u0633\u0637\u0629 \u0627\u0644\u0645\u0646\u062F\u0648\u0628 ${payload.repName || payload.rep_name || "\u0627\u0644\u0645\u0646\u062F\u0648\u0628"}`,
+              tag: `conflict_${payload.id}`,
+              type: "conflict",
+              listId: conflictListId,
+              targetRepName: payload.repName || payload.rep_name
+            }).catch(() => {
+            });
+          }
           return true;
         }
         case "RESOLVE_PAYMENT_CONFLICT": {
@@ -10378,6 +10664,26 @@ async function startServer() {
             [status, resolvedBy, resolvedAt, resolutionNote, acceptedAmount, excessAmount, id]
           ).catch(() => {
           });
+          const existingConflict = (fileDb.get("payment_conflicts") || []).find((c) => c.id === id);
+          if (existingConflict && status === "resolved") {
+            const conflictListId = await resolvePushListId(
+              existingConflict.contractId,
+              existingConflict.customerName,
+              existingConflict.listId,
+              existingConflict.listName
+            );
+            const excessFmt = excessAmount.toLocaleString("en-US");
+            const acceptedFmt = acceptedAmount.toLocaleString("en-US");
+            broadcastPushNotification({
+              title: "\u{1F514} \u0625\u0634\u0639\u0627\u0631 \u062A\u0633\u0648\u064A\u0629 \u062A\u0635\u0641\u064A\u0631 \u0627\u0644\u062D\u0633\u0627\u0628",
+              body: `\u062A\u0645\u062A \u062A\u0633\u0648\u064A\u0629 \u0648\u062A\u0635\u0641\u064A\u0631 \u062D\u0633\u0627\u0628 \u0627\u0644\u0632\u0628\u0648\u0646 "${existingConflict.customerName}". \u0627\u0644\u0648\u0627\u0635\u0644 \u064A\u0637\u0627\u0628\u0642 \u0633\u0639\u0631 \u0627\u0644\u0628\u064A\u0639 (${acceptedFmt} \u062F.\u0639). \u0627\u0644\u0645\u0628\u0644\u063A \u0627\u0644\u0641\u0627\u0626\u0636 \u0641\u064A \u062D\u0648\u0632\u0629 \u0627\u0644\u0645\u0646\u062F\u0648\u0628 "${existingConflict.repName || "\u0627\u0644\u0645\u0646\u062F\u0648\u0628"}": ${excessFmt} \u062F.\u0639`,
+              tag: `settle_${id}`,
+              type: "conflict",
+              listId: conflictListId,
+              targetRepName: existingConflict.repName
+            }).catch(() => {
+            });
+          }
           return true;
         }
         case "REJECT_PAYMENT_CONFLICT":
@@ -10395,6 +10701,7 @@ async function startServer() {
         case "APPOINTMENT_UPDATE": {
           if (!payload?.id) return true;
           const id = payload.id;
+          const alreadyExistedAppt = (fileDb.get("appointments") || []).some((x) => x.id === id);
           const cAt = payload.createdAt || payload.created_at || (/* @__PURE__ */ new Date()).toISOString();
           const apptObj = {
             ...payload,
@@ -10463,6 +10770,26 @@ async function startServer() {
           await executePg(query, vals).catch((err) => console.warn("Error inserting appointment in sync:", err));
           await executePg("DELETE FROM deleted_records WHERE record_id = $1", [id]).catch(() => {
           });
+          if (!alreadyExistedAppt && (action.type === "CREATE_APPOINTMENT" || action.type === "APPOINTMENT_CREATE")) {
+            const apptCustomer = payload.customerName || payload.customer_name || "";
+            const apptDate = payload.appointmentDate || payload.appointment_date || "";
+            const apptTime = payload.appointmentTime || payload.appointment_time || "";
+            const apptNote = payload.note || payload.notes || "";
+            const apptListId = await resolvePushListId(
+              payload.contractId || payload.contract_id,
+              apptCustomer,
+              payload.listId || payload.list_id,
+              payload.listName || payload.list_name
+            );
+            broadcastPushNotification({
+              title: "\u{1F4C5} \u0625\u0634\u0639\u0627\u0631 \u0645\u0648\u0639\u062F \u062C\u062F\u064A\u062F",
+              body: `"${apptCustomer}" - \u0628\u062A\u0627\u0631\u064A\u062E ${apptDate}${apptTime ? ` \u0627\u0644\u0633\u0627\u0639\u0629 ${apptTime}` : ""}${apptNote ? ` (${apptNote})` : ""}`,
+              tag: `new_appt_${id}`,
+              type: "appointment",
+              listId: apptListId
+            }).catch(() => {
+            });
+          }
           return true;
         }
         case "DELETE_APPOINTMENT":
@@ -10739,6 +11066,7 @@ async function startServer() {
         if (contracts.length > 0 || payments2.length > 0 || !hasFileDbContracts && !hasFileDbPayments) {
           return res.json({
             success: true,
+            syncVersion: globalSyncVersion,
             serverTimestamp: (/* @__PURE__ */ new Date()).toISOString(),
             contracts,
             customers: customersRows || [],
@@ -10765,6 +11093,7 @@ async function startServer() {
       const fallbackContracts = assignListOrderedRecordNumbers(fileDb.get("contracts") || [], fallbackLists);
       res.json({
         success: true,
+        syncVersion: globalSyncVersion,
         serverTimestamp: (/* @__PURE__ */ new Date()).toISOString(),
         contracts: fallbackContracts,
         customers: fileDb.get("customers") || [],
@@ -10880,6 +11209,17 @@ async function startServer() {
             if (act?.id) processedIds.push(act.id);
           }
         } else if (dedupedPaymentRows.length > 0) {
+          let existingPaySet = new Set(
+            (fileDb.get("payments") || []).map((x) => String(x?.id || ""))
+          );
+          if (isPgConfigured()) {
+            const pIds = dedupedPaymentRows.map((r) => r.id);
+            const exRows = await executePg(`SELECT id FROM payments WHERE id = ANY($1)`, [pIds]).catch(() => []);
+            if (Array.isArray(exRows)) {
+              existingPaySet = new Set(exRows.map((x) => String(x.id)));
+            }
+          }
+          const newlyInsertedPayments = dedupedPaymentRows.filter((r) => r.amount > 0 && !existingPaySet.has(r.id));
           try {
             await executePg(`
               INSERT INTO payments (
@@ -10938,6 +11278,18 @@ async function startServer() {
                   });
                 }
               }
+            }
+            for (const row of newlyInsertedPayments.slice(0, 15)) {
+              const pListId = await resolvePushListId(row.contract_id, row.customer_name);
+              const amtFmt = Number(row.amount || 0).toLocaleString("en-US");
+              broadcastPushNotification({
+                title: "\u{1F4B0} \u0625\u0634\u0639\u0627\u0631 \u062A\u0633\u062F\u064A\u062F \u0642\u0633\u0637",
+                body: `\u062A\u0645 \u062A\u0633\u062F\u064A\u062F \u0645\u0628\u0644\u063A (${amtFmt} \u062F.\u0639) \u0644\u0644\u0632\u0628\u0648\u0646 "${row.customer_name || "\u0632\u0628\u0648\u0646"}" \u0628\u0648\u0627\u0633\u0637\u0629 (${row.rep_name || "\u0645\u0646\u062F\u0648\u0628"})`,
+                tag: `payment_${row.id}`,
+                type: "payment",
+                listId: pListId
+              }).catch(() => {
+              });
             }
             for (const act of paymentActions) {
               if (act?.id) processedIds.push(act.id);
@@ -11020,6 +11372,17 @@ async function startServer() {
         }
         const dedupedContractRows = Array.from(uniqueContractRowsMap.values());
         if (dedupedContractRows.length > 0) {
+          let existingContractSet = new Set(
+            (fileDb.get("contracts") || []).map((x) => String(x?.id || ""))
+          );
+          if (isPgConfigured()) {
+            const cIds = dedupedContractRows.map((r) => r.id);
+            const exRows = await executePg(`SELECT id FROM sales WHERE id = ANY($1)`, [cIds]).catch(() => []);
+            if (Array.isArray(exRows)) {
+              existingContractSet = new Set(exRows.map((x) => String(x.id)));
+            }
+          }
+          const newlyInsertedContracts = dedupedContractRows.filter((r) => !existingContractSet.has(r.id));
           try {
             await executePg(`
               INSERT INTO sales (
@@ -11070,6 +11433,19 @@ async function startServer() {
                 updated_at = EXCLUDED.updated_at,
                 is_edited = EXCLUDED.is_edited
             `, [JSON.stringify(dedupedContractRows)]);
+            for (const row of newlyInsertedContracts.slice(0, 15)) {
+              const cListId = await resolvePushListId(row.id, row.customer_name, row.list_id, row.list_name);
+              const priceFmt = Number(row.total_price || 0).toLocaleString("en-US");
+              const instFmt = Number(row.daily_installment || 0).toLocaleString("en-US");
+              broadcastPushNotification({
+                title: "\u{1F6CD}\uFE0F \u0625\u0634\u0639\u0627\u0631 \u0645\u0628\u064A\u0639 \u062C\u062F\u064A\u062F",
+                body: `"${row.customer_name || "\u0632\u0628\u0648\u0646"}" - \u0627\u0644\u0642\u0633\u0637: ${instFmt} \u062F.\u0639 - \u0628\u0642\u064A\u0645\u0629 (${priceFmt} \u062F.\u0639) - ${row.item_name || "\u0645\u0627\u062F\u0629"} (${row.rep_name || "\u0627\u0644\u0645\u0646\u062F\u0648\u0628"})`,
+                tag: `sale_${row.id}`,
+                type: "sale",
+                listId: cListId
+              }).catch(() => {
+              });
+            }
             for (const act of contractActions) {
               if (act?.id) processedIds.push(act.id);
             }
@@ -11316,6 +11692,8 @@ async function startServer() {
         });
       }
       await syncContractBalancesInPgAndFileDb().catch(() => {
+      });
+      await recalculateAllFundBalancesInPg().catch(() => {
       });
       await syncCustomersTableInPg().catch(() => {
       });
@@ -11590,6 +11968,17 @@ async function startServer() {
         }
         const dedupedPaymentRows = Array.from(uniquePaymentRowsMap.values());
         if (dedupedPaymentRows.length > 0) {
+          let existingPaySet = new Set(
+            (fileDb.get("payments") || []).map((x) => String(x?.id || ""))
+          );
+          if (isPgConfigured()) {
+            const pIds = dedupedPaymentRows.map((r) => r.id);
+            const exRows = await executePg(`SELECT id FROM payments WHERE id = ANY($1)`, [pIds]).catch(() => []);
+            if (Array.isArray(exRows)) {
+              existingPaySet = new Set(exRows.map((x) => String(x.id)));
+            }
+          }
+          const newlyInsertedPayments = dedupedPaymentRows.filter((r) => r.amount > 0 && !existingPaySet.has(r.id));
           try {
             await executePg(`
               INSERT INTO payments (
@@ -11648,6 +12037,18 @@ async function startServer() {
                   });
                 }
               }
+            }
+            for (const row of newlyInsertedPayments.slice(0, 15)) {
+              const pListId = await resolvePushListId(row.contract_id, row.customer_name);
+              const amtFmt = Number(row.amount || 0).toLocaleString("en-US");
+              broadcastPushNotification({
+                title: "\u{1F4B0} \u0625\u0634\u0639\u0627\u0631 \u062A\u0633\u062F\u064A\u062F \u0642\u0633\u0637",
+                body: `\u062A\u0645 \u062A\u0633\u062F\u064A\u062F \u0645\u0628\u0644\u063A (${amtFmt} \u062F.\u0639) \u0644\u0644\u0632\u0628\u0648\u0646 "${row.customer_name || "\u0632\u0628\u0648\u0646"}" \u0628\u0648\u0627\u0633\u0637\u0629 (${row.rep_name || "\u0645\u0646\u062F\u0648\u0628"})`,
+                tag: `payment_${row.id}`,
+                type: "payment",
+                listId: pListId
+              }).catch(() => {
+              });
             }
             for (const act of paymentActions) {
               if (act?.id) processedIds.push(act.id);
@@ -11730,6 +12131,17 @@ async function startServer() {
         }
         const dedupedContractRows = Array.from(uniqueContractRowsMap.values());
         if (dedupedContractRows.length > 0) {
+          let existingContractSet = new Set(
+            (fileDb.get("contracts") || []).map((x) => String(x?.id || ""))
+          );
+          if (isPgConfigured()) {
+            const cIds = dedupedContractRows.map((r) => r.id);
+            const exRows = await executePg(`SELECT id FROM sales WHERE id = ANY($1)`, [cIds]).catch(() => []);
+            if (Array.isArray(exRows)) {
+              existingContractSet = new Set(exRows.map((x) => String(x.id)));
+            }
+          }
+          const newlyInsertedContracts = dedupedContractRows.filter((r) => !existingContractSet.has(r.id));
           try {
             await executePg(`
               INSERT INTO sales (
@@ -11780,6 +12192,19 @@ async function startServer() {
                 updated_at = EXCLUDED.updated_at,
                 is_edited = EXCLUDED.is_edited
             `, [JSON.stringify(dedupedContractRows)]);
+            for (const row of newlyInsertedContracts.slice(0, 15)) {
+              const cListId = await resolvePushListId(row.id, row.customer_name, row.list_id, row.list_name);
+              const priceFmt = Number(row.total_price || 0).toLocaleString("en-US");
+              const instFmt = Number(row.daily_installment || 0).toLocaleString("en-US");
+              broadcastPushNotification({
+                title: "\u{1F6CD}\uFE0F \u0625\u0634\u0639\u0627\u0631 \u0645\u0628\u064A\u0639 \u062C\u062F\u064A\u062F",
+                body: `"${row.customer_name || "\u0632\u0628\u0648\u0646"}" - \u0627\u0644\u0642\u0633\u0637: ${instFmt} \u062F.\u0639 - \u0628\u0642\u064A\u0645\u0629 (${priceFmt} \u062F.\u0639) - ${row.item_name || "\u0645\u0627\u062F\u0629"} (${row.rep_name || "\u0627\u0644\u0645\u0646\u062F\u0648\u0628"})`,
+                tag: `sale_${row.id}`,
+                type: "sale",
+                listId: cListId
+              }).catch(() => {
+              });
+            }
             for (const act of contractActions) {
               if (act?.id) processedIds.push(act.id);
             }

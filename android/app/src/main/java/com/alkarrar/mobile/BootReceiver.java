@@ -59,15 +59,51 @@ public class BootReceiver extends BroadcastReceiver {
                 }
             } catch (Throwable ignored) {}
 
-            // Run native push & pull immediately in background even if Android 12+ blocks FGS launch
+            // Keep AlarmManager heartbeat alive even when service is stopped by OEM battery saver
+            try {
+                android.app.AlarmManager am = (android.app.AlarmManager) appCtx.getSystemService(Context.ALARM_SERVICE);
+                if (am != null) {
+                    Intent alarmIntent = new Intent(appCtx, BootReceiver.class);
+                    alarmIntent.setAction(ACTION_ALARM_SYNC);
+                    android.app.PendingIntent pi = android.app.PendingIntent.getBroadcast(
+                        appCtx,
+                        9982,
+                        alarmIntent,
+                        android.app.PendingIntent.FLAG_UPDATE_CURRENT | (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M ? android.app.PendingIntent.FLAG_IMMUTABLE : 0)
+                    );
+                    long triggerAt = android.os.SystemClock.elapsedRealtime() + 60000L;
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && !am.canScheduleExactAlarms()) {
+                        am.setAndAllowWhileIdle(android.app.AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi);
+                    } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                        am.setExactAndAllowWhileIdle(android.app.AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi);
+                    } else {
+                        am.set(android.app.AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi);
+                    }
+                }
+            } catch (Throwable ignored) {}
+
+            // Run fast background push & pull with strict <6s watchdog to avoid BroadcastReceiver ANR
             if (hasInternet(appCtx)) {
                 final PendingResult pendingResult = goAsync();
+                final java.util.concurrent.atomic.AtomicBoolean finished = new java.util.concurrent.atomic.AtomicBoolean(false);
+                android.os.Handler timeoutHandler = new android.os.Handler(android.os.Looper.getMainLooper());
+                timeoutHandler.postDelayed(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (finished.compareAndSet(false, true)) {
+                            try {
+                                pendingResult.finish();
+                            } catch (Throwable ignored) {}
+                        }
+                    }
+                }, 5500L);
+
                 new Thread(new Runnable() {
                     @Override
                     public void run() {
                         try {
                             ForegroundSyncService.performNativeStorageSync(appCtx);
-                            int pulled = ForegroundSyncService.performNativeServerPullSync(appCtx, true);
+                            int pulled = ForegroundSyncService.performNativeServerPullSync(appCtx, false);
                             if (pulled == 1) {
                                 Intent pullIntent = new Intent("com.alkarrar.mobile.BACKGROUND_PULL_COMPLETE");
                                 pullIntent.setPackage(appCtx.getPackageName());
@@ -76,9 +112,11 @@ public class BootReceiver extends BroadcastReceiver {
                         } catch (Throwable t) {
                             Log.w(TAG, "BootReceiver background sync error: " + t.getMessage());
                         } finally {
-                            try {
-                                pendingResult.finish();
-                            } catch (Throwable ignored) {}
+                            if (finished.compareAndSet(false, true)) {
+                                try {
+                                    pendingResult.finish();
+                                } catch (Throwable ignored) {}
+                            }
                         }
                     }
                 }).start();

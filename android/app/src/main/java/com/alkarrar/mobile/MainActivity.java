@@ -114,6 +114,23 @@ public class MainActivity extends BridgeActivity {
 
         // Request all necessary permissions (Bluetooth, Location, Notifications) on startup
         checkAndRequestPermissions();
+
+        // One-time battery optimization exemption prompt so OS does not kill background pull when screen is off
+        try {
+            SharedPreferences syncPrefs = getSharedPreferences("AlkarrarSync", Context.MODE_PRIVATE);
+            if (!syncPrefs.getBoolean("alkarrar_battery_prompted_once", false)) {
+                syncPrefs.edit().putBoolean("alkarrar_battery_prompted_once", true).apply();
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                    android.os.PowerManager pm = (android.os.PowerManager) getSystemService(Context.POWER_SERVICE);
+                    if (pm != null && !pm.isIgnoringBatteryOptimizations(getPackageName())) {
+                        Intent batIntent = new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS);
+                        batIntent.setData(android.net.Uri.parse("package:" + getPackageName()));
+                        batIntent.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                        startActivity(batIntent);
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
     }
 
     private void ensureMainNotificationChannel() {
@@ -568,7 +585,7 @@ public class MainActivity extends BridgeActivity {
                 if (file.exists() && file.length() > 2) {
                     try (FileInputStream fis = new FileInputStream(file);
                          ByteArrayOutputStream baos = new ByteArrayOutputStream()) {
-                        byte[] buf = new byte[2048];
+                        byte[] buf = new byte[16384];
                         int len;
                         while ((len = fis.read(buf)) != -1) {
                             baos.write(buf, 0, len);

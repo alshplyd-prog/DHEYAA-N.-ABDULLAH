@@ -489,7 +489,7 @@ function swNormName(name) {
 }
 
 // Background Reconciliation: Reconcile datasets and recalculate contract balances (even when app is closed)
-async function reconcileDatabaseInBackground() {
+async function reconcileDatabaseInBackground(forcePull = false) {
   if (isSwReconciling) return;
   isSwReconciling = true;
   try {
@@ -509,21 +509,62 @@ async function reconcileDatabaseInBackground() {
     } catch (e) {}
 
     const localSnapshot = snapshotItem?.payload || snapshotItem?.snapshot || {};
+    const localSyncVersion = localSnapshot?.syncVersion ? String(localSnapshot.syncVersion) : '';
+    const lastPulledTs = Number(localSnapshot?.timestamp || snapshotItem?.timestamp || 0) || 0;
+    const hasLocalContracts = Array.isArray(localSnapshot?.contracts) && localSnapshot.contracts.length > 2;
+
+    // On periodic 30s ticks, check tiny /api/sync/version first so we avoid downloading ~1.1MB needlessly when nothing changed
+    if (!forcePull && hasLocalContracts && localSyncVersion && (Date.now() - lastPulledTs) < 90000) {
+      let versionUnchanged = false;
+      for (const origin of origins) {
+        try {
+          const vCtrl = new AbortController();
+          const vTimer = setTimeout(() => vCtrl.abort(), 5000);
+          const vRes = await fetch(`${origin}/api/sync/version`, {
+            method: 'GET',
+            headers: { 'Accept': 'application/json' },
+            cache: 'no-store',
+            signal: vCtrl.signal,
+          }).finally(() => clearTimeout(vTimer));
+          if (vRes && vRes.ok) {
+            const vCt = (vRes.headers ? vRes.headers.get('content-type') || '' : '').toLowerCase();
+            if (!vCt.includes('text/html')) {
+              const vJson = await vRes.json().catch(() => null);
+              if (vJson && vJson.syncVersion !== undefined && String(vJson.syncVersion) === localSyncVersion) {
+                versionUnchanged = true;
+                break;
+              }
+              if (vJson && vJson.syncVersion !== undefined) {
+                break;
+              }
+            }
+          }
+        } catch (vErr) {}
+      }
+      if (versionUnchanged) {
+        isSwReconciling = false;
+        return;
+      }
+    }
 
     // 2. Fetch authoritative datasets from server (/api/sync/all)
     let serverData = null;
     for (const origin of origins) {
       if (serverData) break;
       try {
+        const ctrl = new AbortController();
+        const timer = setTimeout(() => ctrl.abort(), 22000);
         const res = await fetch(`${origin}/api/sync/all`, {
           method: 'GET',
-          headers: { 'Content-Type': 'application/json' },
-        });
+          headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+          cache: 'no-store',
+          signal: ctrl.signal,
+        }).finally(() => clearTimeout(timer));
         if (res && res.ok && res.status >= 200 && res.status < 300) {
           const ct = (res.headers ? res.headers.get('content-type') || '' : '').toLowerCase();
           if (!ct.includes('text/html')) {
             const json = await res.json().catch(() => null);
-            if (json && json.success) {
+            if (json && (json.success || Array.isArray(json.contracts))) {
               serverData = json;
               break;
             }
@@ -1012,22 +1053,22 @@ async function notifyClientsToSync(customType = 'TRIGGER_BACKGROUND_SYNC', extra
 }
 
 // Full background sync handler: flushes pending actions and reconciles all data
-async function handleBackgroundSync() {
+async function handleBackgroundSync(forcePull = false) {
   await flushPendingActionsInBackground();
-  await reconcileDatabaseInBackground();
+  await reconcileDatabaseInBackground(forcePull);
   await notifyClientsToSync('BACKGROUND_DATA_UPDATED');
 }
 
 // Listen for Background Sync event from browser/OS (triggered even when app is closed)
 self.addEventListener('sync', (event) => {
   console.log('[Service Worker] Automatic Background Sync triggered by OS/Network:', event.tag);
-  event.waitUntil(handleBackgroundSync());
+  event.waitUntil(handleBackgroundSync(true));
 });
 
 // Listen for Periodic Background Sync
 self.addEventListener('periodicsync', (event) => {
   console.log('[Service Worker] Periodic Background Sync triggered by OS:', event.tag);
-  event.waitUntil(handleBackgroundSync());
+  event.waitUntil(handleBackgroundSync(true));
 });
 
 // Receive messages from application or background triggers
@@ -1046,8 +1087,12 @@ self.addEventListener('message', (event) => {
       self.registration.sync.register(SYNC_TAG).catch(() => {});
       self.registration.sync.register(SYNC_TAG_FALLBACK).catch(() => {});
     }
+    const shouldForce =
+      event.data.type === 'NETWORK_ONLINE' ||
+      event.data.type === 'TRIGGER_PULL' ||
+      event.data.type === 'BACKGROUND_RECONCILE_NOW';
     // Attempt immediate background flush and reconciliation
-    handleBackgroundSync().catch(() => {});
+    handleBackgroundSync(shouldForce).catch(() => {});
   }
 
   // Handle explicit external notification requests from application
@@ -1071,6 +1116,72 @@ self.addEventListener('message', (event) => {
   }
 });
 
+// Helper: verify list access permission for an incoming Web Push payload against locally stored rep profile
+async function canShowPushForStoredRep(pushPayloadData) {
+  try {
+    const meta = pushPayloadData?.data || {};
+    if (!meta || (!meta.type && !meta.listId && !meta.targetRepName && !meta.targetRepId)) {
+      return true;
+    }
+    const db = await openSyncDatabase(DB_NAME, STORE_NAME);
+    const repItem = await new Promise((r) => {
+      const tx = db.transaction(STORE_NAME, 'readonly');
+      const req = tx.objectStore(STORE_NAME).get('__meta_current_rep__');
+      req.onsuccess = () => r(req.result);
+      req.onerror = () => r(null);
+    });
+    const rep = repItem?.payload;
+    if (!rep || !rep.id) return false;
+
+    const snapItem = await new Promise((r) => {
+      const tx = db.transaction(STORE_NAME, 'readonly');
+      const req = tx.objectStore(STORE_NAME).get('__meta_local_snapshot__');
+      req.onsuccess = () => r(req.result);
+      req.onerror = () => r(null);
+    });
+    const snap = snapItem?.payload || {};
+    const norm = (s) => String(s || '').trim().toLowerCase();
+    const reps = Array.isArray(snap.reps) ? snap.reps : [];
+    const liveRep = reps.find((r) => r && (r.id === rep.id || (rep.name && r.name && norm(r.name) === norm(rep.name))));
+    const role = liveRep?.role || rep.role;
+    const rawAllowed = liveRep?.allowedListIds ?? liveRep?.allowed_list_ids ?? rep.allowedListIds;
+    const allowedArr = Array.isArray(rawAllowed)
+      ? rawAllowed.map((x) => String(x || '').trim()).filter(Boolean)
+      : (typeof rawAllowed === 'string' ? rawAllowed.split(',').map((x) => x.trim()).filter(Boolean) : []);
+
+    const isAdmin = role === 'admin' || rep.id === 'rep-1' || Boolean(rep.name && rep.name.includes('ضياء'));
+    const isSupervisor = role === 'supervisor';
+    const hasAllLists = isAdmin || allowedArr.includes('all') || (isSupervisor && allowedArr.length === 0);
+    const isAdminOrUnrestricted = isAdmin || (isSupervisor && hasAllLists);
+
+    if (meta.type === 'sale' || meta.type === 'payment' || meta.type === 'appointment') {
+      if (hasAllLists) return true;
+      const listId = meta.listId ? String(meta.listId).trim() : '';
+      return Boolean(listId && allowedArr.includes(listId));
+    }
+    if (meta.type === 'conflict') {
+      if (hasAllLists) return true;
+      if (meta.targetRepName && rep.name && norm(meta.targetRepName) === norm(rep.name)) return true;
+      const listId = meta.listId ? String(meta.listId).trim() : '';
+      return Boolean(listId && allowedArr.includes(listId));
+    }
+    if (meta.type === 'debt' || meta.type === 'repay') {
+      if (isAdminOrUnrestricted) return true;
+      const normName = (s) => norm(s).replace(/[إأآ]/g, 'ا').replace(/ة/g, 'ه').replace(/ى/g, 'ي');
+      if (meta.targetRepName && rep.name && normName(meta.targetRepName) === normName(rep.name)) return true;
+      if (meta.targetRepId && rep.id && (
+        meta.targetRepId === rep.id ||
+        meta.targetRepId === `rep-emp-${rep.id}` ||
+        meta.targetRepId === `rep_${rep.id}`
+      )) return true;
+      return false;
+    }
+    return true;
+  } catch (e) {
+    return true;
+  }
+}
+
 // Standard Web Push Event (triggers even when browser/app is completely closed)
 self.addEventListener('push', (event) => {
   let data = {};
@@ -1089,14 +1200,15 @@ self.addEventListener('push', (event) => {
     data: data.data || {},
     renotify: true,
   };
-  event.waitUntil(
-    Promise.allSettled([
-      self.registration && typeof self.registration.showNotification === 'function' && title
-        ? self.registration.showNotification(title, options)
-        : Promise.resolve(),
-      reconcileDatabaseInBackground().catch(() => {}),
-    ])
-  );
+  event.waitUntil((async () => {
+    try {
+      const allowed = await canShowPushForStoredRep(data);
+      if (allowed && self.registration && typeof self.registration.showNotification === 'function' && title) {
+        await self.registration.showNotification(title, options).catch(() => {});
+      }
+    } catch (e) {}
+    await reconcileDatabaseInBackground(true).catch(() => {});
+  })());
 });
 
 // Notification click listener: brings the window/tab to focus when clicked

@@ -1478,8 +1478,31 @@ export async function broadcastPushNotification(options: {
     tag: tag || `push_${Date.now()}`,
     icon: '/pwa-192x192.png',
     badge: '/favicon.png',
-    data: data || {},
+    data: {
+      ...(data || {}),
+      type,
+      listId: listId || null,
+      targetRepId: targetRepId || null,
+      targetRepName: targetRepName || null,
+    },
   });
+
+  const parseAllowed = (raw: any): string[] => {
+    if (!raw) return [];
+    if (Array.isArray(raw)) return raw.map((x: any) => String(x || '').trim()).filter(Boolean);
+    if (typeof raw === 'string') {
+      const tr = raw.trim();
+      if (!tr) return [];
+      if (tr.startsWith('[')) {
+        try {
+          const parsed = JSON.parse(tr);
+          if (Array.isArray(parsed)) return parsed.map((x: any) => String(x || '').trim()).filter(Boolean);
+        } catch {}
+      }
+      return tr.split(',').map((x: string) => x.trim()).filter(Boolean);
+    }
+    return [];
+  };
 
   const promises = subs.map(async (sub) => {
     if (!sub.role && !sub.repId && !sub.repName) return;
@@ -1491,9 +1514,7 @@ export async function broadcastPushNotification(options: {
     );
     const effectiveRole = matchedLiveRep?.role || sub.role;
     const rawAllowed = matchedLiveRep?.allowedListIds ?? matchedLiveRep?.allowed_list_ids ?? sub.allowedListIds;
-    const allowedArr: string[] = Array.isArray(rawAllowed)
-      ? rawAllowed.map((x: any) => String(x || '').trim()).filter(Boolean)
-      : (typeof rawAllowed === 'string' ? rawAllowed.split(',').map((x: string) => x.trim()).filter(Boolean) : []);
+    const allowedArr: string[] = parseAllowed(rawAllowed);
 
     const isAdmin = effectiveRole === 'admin' || sub.repId === 'rep-1' || Boolean(sub.repName && sub.repName.includes('ضياء'));
     const isSupervisor = effectiveRole === 'supervisor';
@@ -9822,6 +9843,18 @@ async function startServer() {
             if (act?.id) processedIds.push(act.id);
           }
         } else if (dedupedPaymentRows.length > 0) {
+          let existingPaySet = new Set<string>(
+            (fileDb.get<any>("payments") || []).map((x: any) => String(x?.id || ''))
+          );
+          if (isPgConfigured()) {
+            const pIds = dedupedPaymentRows.map((r) => r.id);
+            const exRows = await executePg(`SELECT id FROM payments WHERE id = ANY($1)`, [pIds]).catch(() => []);
+            if (Array.isArray(exRows)) {
+              existingPaySet = new Set(exRows.map((x: any) => String(x.id)));
+            }
+          }
+          const newlyInsertedPayments = dedupedPaymentRows.filter((r) => r.amount > 0 && !existingPaySet.has(r.id));
+
           try {
             await executePg(`
               INSERT INTO payments (
@@ -9880,6 +9913,18 @@ async function startServer() {
                   ).catch(() => {});
                 }
               }
+            }
+
+            for (const row of newlyInsertedPayments.slice(0, 15)) {
+              const pListId = await resolvePushListId(row.contract_id, row.customer_name);
+              const amtFmt = Number(row.amount || 0).toLocaleString('en-US');
+              broadcastPushNotification({
+                title: '💰 إشعار تسديد قسط',
+                body: `تم تسديد مبلغ (${amtFmt} د.ع) للزبون "${row.customer_name || 'زبون'}" بواسطة (${row.rep_name || 'مندوب'})`,
+                tag: `payment_${row.id}`,
+                type: 'payment',
+                listId: pListId,
+              }).catch(() => {});
             }
 
             for (const act of paymentActions) {
@@ -9971,6 +10016,18 @@ async function startServer() {
         const dedupedContractRows = Array.from(uniqueContractRowsMap.values());
 
         if (dedupedContractRows.length > 0) {
+          let existingContractSet = new Set<string>(
+            (fileDb.get<any>("contracts") || []).map((x: any) => String(x?.id || ''))
+          );
+          if (isPgConfigured()) {
+            const cIds = dedupedContractRows.map((r) => r.id);
+            const exRows = await executePg(`SELECT id FROM sales WHERE id = ANY($1)`, [cIds]).catch(() => []);
+            if (Array.isArray(exRows)) {
+              existingContractSet = new Set(exRows.map((x: any) => String(x.id)));
+            }
+          }
+          const newlyInsertedContracts = dedupedContractRows.filter((r) => !existingContractSet.has(r.id));
+
           try {
             await executePg(`
               INSERT INTO sales (
@@ -10021,6 +10078,19 @@ async function startServer() {
                 updated_at = EXCLUDED.updated_at,
                 is_edited = EXCLUDED.is_edited
             `, [JSON.stringify(dedupedContractRows)]);
+
+            for (const row of newlyInsertedContracts.slice(0, 15)) {
+              const cListId = await resolvePushListId(row.id, row.customer_name, row.list_id, row.list_name);
+              const priceFmt = Number(row.total_price || 0).toLocaleString('en-US');
+              const instFmt = Number(row.daily_installment || 0).toLocaleString('en-US');
+              broadcastPushNotification({
+                title: '🛍️ إشعار مبيع جديد',
+                body: `"${row.customer_name || 'زبون'}" - القسط: ${instFmt} د.ع - بقيمة (${priceFmt} د.ع) - ${row.item_name || 'مادة'} (${row.rep_name || 'المندوب'})`,
+                tag: `sale_${row.id}`,
+                type: 'sale',
+                listId: cListId,
+              }).catch(() => {});
+            }
 
             for (const act of contractActions) {
               if (act?.id) processedIds.push(act.id);
@@ -10598,6 +10668,18 @@ async function startServer() {
         const dedupedPaymentRows = Array.from(uniquePaymentRowsMap.values());
 
         if (dedupedPaymentRows.length > 0) {
+          let existingPaySet = new Set<string>(
+            (fileDb.get<any>("payments") || []).map((x: any) => String(x?.id || ''))
+          );
+          if (isPgConfigured()) {
+            const pIds = dedupedPaymentRows.map((r) => r.id);
+            const exRows = await executePg(`SELECT id FROM payments WHERE id = ANY($1)`, [pIds]).catch(() => []);
+            if (Array.isArray(exRows)) {
+              existingPaySet = new Set(exRows.map((x: any) => String(x.id)));
+            }
+          }
+          const newlyInsertedPayments = dedupedPaymentRows.filter((r) => r.amount > 0 && !existingPaySet.has(r.id));
+
           try {
             await executePg(`
               INSERT INTO payments (
@@ -10656,6 +10738,18 @@ async function startServer() {
                   ).catch(() => {});
                 }
               }
+            }
+
+            for (const row of newlyInsertedPayments.slice(0, 15)) {
+              const pListId = await resolvePushListId(row.contract_id, row.customer_name);
+              const amtFmt = Number(row.amount || 0).toLocaleString('en-US');
+              broadcastPushNotification({
+                title: '💰 إشعار تسديد قسط',
+                body: `تم تسديد مبلغ (${amtFmt} د.ع) للزبون "${row.customer_name || 'زبون'}" بواسطة (${row.rep_name || 'مندوب'})`,
+                tag: `payment_${row.id}`,
+                type: 'payment',
+                listId: pListId,
+              }).catch(() => {});
             }
 
             for (const act of paymentActions) {
@@ -10747,6 +10841,18 @@ async function startServer() {
         const dedupedContractRows = Array.from(uniqueContractRowsMap.values());
 
         if (dedupedContractRows.length > 0) {
+          let existingContractSet = new Set<string>(
+            (fileDb.get<any>("contracts") || []).map((x: any) => String(x?.id || ''))
+          );
+          if (isPgConfigured()) {
+            const cIds = dedupedContractRows.map((r) => r.id);
+            const exRows = await executePg(`SELECT id FROM sales WHERE id = ANY($1)`, [cIds]).catch(() => []);
+            if (Array.isArray(exRows)) {
+              existingContractSet = new Set(exRows.map((x: any) => String(x.id)));
+            }
+          }
+          const newlyInsertedContracts = dedupedContractRows.filter((r) => !existingContractSet.has(r.id));
+
           try {
             await executePg(`
               INSERT INTO sales (
@@ -10797,6 +10903,19 @@ async function startServer() {
                 updated_at = EXCLUDED.updated_at,
                 is_edited = EXCLUDED.is_edited
             `, [JSON.stringify(dedupedContractRows)]);
+
+            for (const row of newlyInsertedContracts.slice(0, 15)) {
+              const cListId = await resolvePushListId(row.id, row.customer_name, row.list_id, row.list_name);
+              const priceFmt = Number(row.total_price || 0).toLocaleString('en-US');
+              const instFmt = Number(row.daily_installment || 0).toLocaleString('en-US');
+              broadcastPushNotification({
+                title: '🛍️ إشعار مبيع جديد',
+                body: `"${row.customer_name || 'زبون'}" - القسط: ${instFmt} د.ع - بقيمة (${priceFmt} د.ع) - ${row.item_name || 'مادة'} (${row.rep_name || 'المندوب'})`,
+                tag: `sale_${row.id}`,
+                type: 'sale',
+                listId: cListId,
+              }).catch(() => {});
+            }
 
             for (const act of contractActions) {
               if (act?.id) processedIds.push(act.id);
