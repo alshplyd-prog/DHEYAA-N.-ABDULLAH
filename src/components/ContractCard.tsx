@@ -1,8 +1,9 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { ShoppingBag, Trash2, ArrowRightLeft, X, ChevronUp, ChevronDown, ShieldAlert, Zap, CalendarClock, MapPin } from 'lucide-react';
 import { InstallmentContract, Language, CustomerList, SalesRepresentative } from '../types';
 import { ActionMenu, ActionMenuItem } from './ActionMenu';
 import { formatDistanceLabel } from '../lib/geolocationHelper';
+import { registerBackHandler } from '../lib/backButtonManager';
 
 interface ContractCardProps {
   contract: InstallmentContract;
@@ -28,7 +29,7 @@ interface ContractCardProps {
   distanceMeters?: number | null;
 }
 
-export const ContractCard: React.FC<ContractCardProps> = ({
+const ContractCardInner: React.FC<ContractCardProps> = ({
   contract,
   index,
   totalCount,
@@ -51,6 +52,14 @@ export const ContractCard: React.FC<ContractCardProps> = ({
 }) => {
   const isAr = lang === 'ar';
   const [showMoveModal, setShowMoveModal] = useState(false);
+
+  useEffect(() => {
+    if (!showMoveModal) return;
+    return registerBackHandler(() => {
+      setShowMoveModal(false);
+      return true;
+    });
+  }, [showMoveModal]);
 
   const showPriceDetails = isExpanded;
 
@@ -102,7 +111,7 @@ export const ContractCard: React.FC<ContractCardProps> = ({
 
   return (
     <div
-      className="bg-white dark:bg-slate-800 border-2 border-slate-200 dark:border-slate-700 rounded-2xl p-3 sm:p-3.5 shadow-xs hover:border-slate-300 dark:hover:border-slate-600 transition-all space-y-2.5 dir-rtl relative"
+      className="contract-card-perf bg-white dark:bg-slate-800 border-2 border-slate-200 dark:border-slate-700 rounded-2xl p-3 sm:p-3.5 shadow-xs hover:border-slate-300 dark:hover:border-slate-600 transition-colors space-y-2.5 dir-rtl relative"
     >
       {/* Top Header Row with Action Menu if edit or delete provided */}
       <div className="flex items-center justify-between pb-1.5 border-b border-slate-100 dark:border-slate-700/60">
@@ -404,4 +413,6 @@ export const ContractCard: React.FC<ContractCardProps> = ({
     </div>
   );
 };
+
+export const ContractCard = React.memo(ContractCardInner);
 

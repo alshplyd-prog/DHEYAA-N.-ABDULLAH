@@ -21,6 +21,7 @@ import {
 import { Employee, EmployeeTransaction, Language, SalesRepresentative, CashFund } from '../types';
 import { ActionMenu } from './ActionMenu';
 import { hasDuplicateName, deduplicateEntitiesByName } from '../lib/nameHelpers';
+import { registerBackHandler } from '../lib/backButtonManager';
 
 interface EmployeesViewProps {
   employees: Employee[];
@@ -141,6 +142,38 @@ export const EmployeesView: React.FC<EmployeesViewProps> = ({
   const [editingTx, setEditingTx] = useState<EmployeeTransaction | null>(null);
   const [editTxAmount, setEditTxAmount] = useState<string>('');
   const [editTxNote, setEditTxNote] = useState<string>('');
+
+  useEffect(() => {
+    if (!isEmpModalOpen) return;
+    return registerBackHandler(() => {
+      setIsEmpModalOpen(false);
+      return true;
+    });
+  }, [isEmpModalOpen]);
+
+  useEffect(() => {
+    if (!isDebtModalOpen) return;
+    return registerBackHandler(() => {
+      setIsDebtModalOpen(false);
+      return true;
+    });
+  }, [isDebtModalOpen]);
+
+  useEffect(() => {
+    if (!selectedEmpForHistory) return;
+    return registerBackHandler(() => {
+      setSelectedEmpForHistory(null);
+      return true;
+    });
+  }, [selectedEmpForHistory]);
+
+  useEffect(() => {
+    if (!editingTx) return;
+    return registerBackHandler(() => {
+      setEditingTx(null);
+      return true;
+    });
+  }, [editingTx]);
 
   // Keep modal employee objects synchronized with live employees prop (so debt balance updates automatically)
   useEffect(() => {

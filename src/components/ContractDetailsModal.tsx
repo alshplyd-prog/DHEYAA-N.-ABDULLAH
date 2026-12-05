@@ -33,6 +33,7 @@ import { normalizeEntityName } from '../lib/nameHelpers';
 import { getPaymentReceiptBalances } from '../lib/paymentCalculator';
 import { updateCustomerLocation } from '../lib/postgresClient';
 import { captureDeviceLocation } from '../lib/geolocationHelper';
+import { registerBackHandler } from '../lib/backButtonManager';
 
 const formatIraqiPhoneForWhatsApp = (phone?: string): string => {
   if (!phone) return '';
@@ -95,18 +96,17 @@ export const ContractDetailsModal: React.FC<ContractDetailsModalProps> = ({
   lang,
   currentRep,
 }) => {
-  // Back gesture / Back button support
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+
+  // Back gesture / Back button support (LIFO stack)
   useEffect(() => {
     if (!isOpen) return;
-    window.history.pushState({ modal: 'contract_details' }, '');
-    const handlePopState = () => {
-      onClose();
-    };
-    window.addEventListener('popstate', handlePopState);
-    return () => {
-      window.removeEventListener('popstate', handlePopState);
-    };
-  }, [isOpen, onClose]);
+    return registerBackHandler(() => {
+      onCloseRef.current?.();
+      return true;
+    });
+  }, [isOpen]);
 
   const prevContractIdRef = useRef<string | null>(null);
   const prevIsOpenRef = useRef<boolean>(false);
@@ -179,6 +179,30 @@ export const ContractDetailsModal: React.FC<ContractDetailsModalProps> = ({
   };
 
   const [deletingPaymentId, setDeletingPaymentId] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!isOpen || !showConfirmDelete) return;
+    return registerBackHandler(() => {
+      setShowConfirmDelete(false);
+      return true;
+    });
+  }, [isOpen, showConfirmDelete]);
+
+  useEffect(() => {
+    if (!isOpen || !editingPayment) return;
+    return registerBackHandler(() => {
+      setEditingPayment(null);
+      return true;
+    });
+  }, [isOpen, editingPayment]);
+
+  useEffect(() => {
+    if (!isOpen || !deletingPaymentId) return;
+    return registerBackHandler(() => {
+      setDeletingPaymentId(null);
+      return true;
+    });
+  }, [isOpen, deletingPaymentId]);
 
   const isAdmin = currentRep?.role === 'admin';
   const canEdit = isAdmin || currentRep?.canEdit !== false;

@@ -5,6 +5,8 @@
  * the top-most open modal/dialog/sheet is closed first.
  */
 
+import { Capacitor } from '@capacitor/core';
+
 type BackActionHandler = () => boolean;
 
 // Priority stack of active handlers
@@ -17,9 +19,12 @@ const activeHandlers: BackActionHandler[] = [];
 export function registerBackHandler(handler: BackActionHandler): () => void {
   activeHandlers.push(handler);
 
-  // Push state to browser history if possible, to enable popstate interception
+  // Push state to browser history on web/PWA to enable popstate interception.
+  // On native Android Capacitor, hardware/gesture back is handled directly via CapApp 'backButton'.
   try {
-    window.history.pushState({ modalLevel: activeHandlers.length }, '');
+    if (!Capacitor.isNativePlatform()) {
+      window.history.pushState({ modalLevel: activeHandlers.length }, '');
+    }
   } catch (e) {
     // Ignore in non-browser envs
   }

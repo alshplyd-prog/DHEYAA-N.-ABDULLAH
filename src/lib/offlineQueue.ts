@@ -2153,17 +2153,17 @@ export function initBackgroundSync(syncCallback?: () => Promise<void>) {
       }).catch(() => {});
     }
 
-    // 3. Setup Periodic Background Task & Dedicated Web Worker Heartbeat
-    const SYNC_INTERVAL_MS = 10 * 1000;
+    // 3. Setup Lightweight Periodic Sync Check (every 20s when active)
+    const SYNC_INTERVAL_MS = 20 * 1000;
     setInterval(async () => {
+      if (typeof document !== 'undefined' && document.hidden) return;
       if (isUserActivelyTypingOrInputFocused()) return;
       const queue = getPendingQueueSync();
       const hasUnsynced = queue.some((i) => i.status !== 'synced');
       if (hasUnsynced && !isFlushing) {
-        console.log('[10-Second Background Task] Detected pending offline actions. Running silent sync to Postgres...');
         flushPendingQueue().catch(() => {});
       }
-      // Check if native background sync or BackgroundRunner pulled a newer snapshot while app was paused/closed
+      // Check if native background sync pulled a newer snapshot while app was paused/closed
       try {
         const lastAppliedInMem = getLastAppliedPullTsInMemory();
         const bridge =
@@ -2189,52 +2189,7 @@ export function initBackgroundSync(syncCallback?: () => Promise<void>) {
           await checkNativeBackgroundPulledSnapshot(true).catch(() => false);
         }
       } catch (e) {}
-      // Also trigger BackgroundRunner event if available
-      try {
-        if (BackgroundRunner && typeof BackgroundRunner.dispatchEvent === 'function' && !isUserActivelyTypingOrInputFocused()) {
-          BackgroundRunner.dispatchEvent({
-            label: 'com.alkarrar.mobile.backgroundsync',
-            event: 'syncOfflineQueue',
-            details: {},
-          }).catch(() => {});
-        }
-      } catch (e) {}
     }, SYNC_INTERVAL_MS);
-
-    // Dedicated Background Web Worker Heartbeat (unaffected by mobile background tab throttling)
-    try {
-      if (typeof window !== 'undefined' && typeof Worker !== 'undefined' && typeof Blob !== 'undefined') {
-        const workerScript = `
-          let timer = null;
-          self.onmessage = function(e) {
-            if (e.data === 'START') {
-              if (timer) clearInterval(timer);
-              timer = setInterval(function() {
-                self.postMessage('TICK');
-              }, 6000);
-            } else if (e.data === 'STOP') {
-              if (timer) clearInterval(timer);
-              timer = null;
-            }
-          };
-        `;
-        const blob = new Blob([workerScript], { type: 'application/javascript' });
-        const worker = new Worker(URL.createObjectURL(blob));
-        worker.onmessage = (e) => {
-          if (e.data === 'TICK') {
-            if (isUserActivelyTypingOrInputFocused()) return;
-            const queue = getPendingQueueSync();
-            const hasUnsynced = queue.some((i) => i.status !== 'synced');
-            if (hasUnsynced && !isFlushing) {
-              flushPendingQueue().catch(() => {});
-            }
-          }
-        };
-        worker.postMessage('START');
-      }
-    } catch (workerErr) {
-      console.warn('[Offline Sync Engine] Web Worker heartbeat fallback notice:', workerErr);
-    }
 
     // 4. Setup Network Status Change Listener for Instant Automatic Sync
     try {
@@ -2444,61 +2399,9 @@ function stopWorkerKeepAlive(): void {
  * Start a silent WebAudio keep-alive loop to prevent Android/iOS from suspending the JS thread
  */
 function startSilentAudioKeepAlive(): void {
-  try {
-    if (typeof window === 'undefined') return;
-
-    // 0. Dedicated Web Worker ticking loop
-    startWorkerKeepAlive();
-
-    // 1. Silent HTML5 Audio Element Loop (extremely reliable across Android WebViews)
-    if (!globalSilentAudioElement) {
-      // 1-second silent WAV base64
-      const silentWavBase64 = 'data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA';
-      const audio = new Audio(silentWavBase64);
-      audio.loop = true;
-      audio.volume = 0.01; // virtually inaudible but informs mobile OS of active media session
-      (audio as any).playsInline = true;
-      
-      const playPromise = audio.play();
-      if (playPromise !== undefined) {
-        playPromise.catch(() => {
-          // On mobile, autoplay might require first user gesture
-          const handleFirstClick = () => {
-            audio.play().catch(() => {});
-            window.removeEventListener('click', handleFirstClick);
-            window.removeEventListener('touchstart', handleFirstClick);
-          };
-          window.addEventListener('click', handleFirstClick, { once: true });
-          window.addEventListener('touchstart', handleFirstClick, { once: true });
-        });
-      }
-      globalSilentAudioElement = audio;
-    }
-
-    // 2. Silent Web Audio API Context
-    const AudioContextClass = (window as any).AudioContext || (window as any).webkitAudioContext;
-    if (AudioContextClass && !globalSilentAudioContext) {
-      const ctx = new AudioContextClass();
-      if (ctx.state === 'suspended') {
-        const resumeCtx = () => {
-          ctx.resume().catch(() => {});
-          window.removeEventListener('click', resumeCtx);
-          window.removeEventListener('touchstart', resumeCtx);
-        };
-        window.addEventListener('click', resumeCtx, { once: true });
-        window.addEventListener('touchstart', resumeCtx, { once: true });
-      }
-      const oscillator = ctx.createOscillator();
-      const gainNode = ctx.createGain();
-      gainNode.gain.value = 0.00001; // Inaudible
-      oscillator.connect(gainNode);
-      gainNode.connect(ctx.destination);
-      oscillator.start();
-      globalSilentAudioContext = ctx;
-    }
-  } catch (err) {
-    console.warn('[KeepAlive] Audio keepalive notice:', err);
-  }
+  // Native WorkManager + AlarmManager + ConnectivityManager handle background execution cleanly
+  // without spawning heavy continuous AudioContext/HTMLAudio threads inside WebView.
+  stopSilentAudioKeepAlive();
 }
 
 /**
@@ -2520,7 +2423,7 @@ function stopSilentAudioKeepAlive(): void {
 }
 
 /**
- * Toggle Field Keep-Alive Mode (Anti-Sleep, WakeLock, Silent Heartbeat, Background Sync)
+ * Toggle Field Keep-Alive Mode (Native WorkManager / Background Sync without draining WebView UI thread)
  */
 export async function setFieldKeepAliveMode(enable: boolean): Promise<boolean> {
   isKeepAliveEngineRunning = enable;
@@ -2537,35 +2440,23 @@ export async function setFieldKeepAliveMode(enable: boolean): Promise<boolean> {
 
     if (androidBridge && typeof androidBridge.setKeepScreenOn === 'function') {
       try {
-        androidBridge.setKeepScreenOn(enable);
+        androidBridge.setKeepScreenOn(false);
       } catch (e) {}
     }
 
+    stopSilentAudioKeepAlive();
+    if (globalWakeLockSentinel) {
+      try {
+        await globalWakeLockSentinel.release();
+      } catch (e) {}
+      globalWakeLockSentinel = null;
+    }
+
     if (enable) {
-      await acquireWakeLock();
-      startSilentAudioKeepAlive();
       await enableForegroundService();
       await requestAllBackgroundAndSyncPermissions();
-      
-      // Listen for visibility to restore WakeLock if screen turned off & on
-      if (typeof document !== 'undefined') {
-        document.addEventListener('visibilitychange', () => {
-          if (document.visibilityState === 'visible' && isKeepAliveEngineRunning) {
-            acquireWakeLock().catch(() => {});
-          }
-        });
-      }
-      console.log('[KeepAlive] Field Keep-Alive mode ACTIVATED (WakeLock + Audio Heartbeat + Foreground Service)');
       return true;
     } else {
-      stopSilentAudioKeepAlive();
-      if (globalWakeLockSentinel) {
-        try {
-          await globalWakeLockSentinel.release();
-        } catch (e) {}
-        globalWakeLockSentinel = null;
-      }
-      console.log('[KeepAlive] Field Keep-Alive mode DEACTIVATED');
       return false;
     }
   } catch (err) {

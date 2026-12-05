@@ -10,6 +10,7 @@ import {
   printCustomEscPosViaBluetooth,
   Platform,
 } from '../lib/bluetoothPrinter';
+import { registerBackHandler } from '../lib/backButtonManager';
 
 export interface RepSummaryItem {
   repName: string;
@@ -525,22 +526,17 @@ export const RepReceiptModal: React.FC<RepReceiptModalProps> = ({
 }) => {
   const [copied, setCopied] = useState(false);
 
-  // Mobile Back Button / Gesture support (popstate)
+  const onCloseRef = React.useRef(onClose);
+  onCloseRef.current = onClose;
+
+  // Mobile Back Button / Gesture support (LIFO stack)
   useEffect(() => {
     if (!isOpen) return;
-
-    window.history.pushState({ modal: 'rep_receipt_modal' }, '');
-
-    const handlePopState = () => {
-      onClose();
-    };
-
-    window.addEventListener('popstate', handlePopState);
-
-    return () => {
-      window.removeEventListener('popstate', handlePopState);
-    };
-  }, [isOpen, onClose]);
+    return registerBackHandler(() => {
+      onCloseRef.current?.();
+      return true;
+    });
+  }, [isOpen]);
 
   useEffect(() => {
     if (isOpen && receipt && autoTriggerPrint) {

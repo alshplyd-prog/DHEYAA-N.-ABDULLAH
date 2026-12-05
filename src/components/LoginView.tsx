@@ -1,10 +1,11 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { UserCheck, Shield, KeyRound, ArrowRight, UserPlus, Sparkles, Building2, Lock, Delete, X, User, Server, Globe, RefreshCw, CheckCircle2, AlertCircle } from 'lucide-react';
 import { SalesRepresentative, Language } from '../types';
 import { DEFAULT_REPS } from '../data/initialContracts';
 import { normalizePin, isPinMatching } from '../lib/pinUtils';
 import { fetchWithFallback, getCustomServerUrl, setCustomServerUrl, checkServerHealth } from '../lib/apiConfig';
 import { getLocalCache, reconcileAllLocalWithDatabase } from '../lib/postgresClient';
+import { registerBackHandler } from '../lib/backButtonManager';
 
 interface LoginViewProps {
   onLogin: (rep: SalesRepresentative) => void;
@@ -31,6 +32,15 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLogin, reps, lang, onVie
   const [pinModalRep, setPinModalRep] = useState<SalesRepresentative | null>(null);
   const [pinCode, setPinCode] = useState('');
   const [error, setError] = useState('');
+
+  useEffect(() => {
+    if (!pinModalRep) return;
+    return registerBackHandler(() => {
+      setPinModalRep(null);
+      setError('');
+      return true;
+    });
+  }, [pinModalRep]);
 
   // Direct login state
   const [inputName, setInputName] = useState('');

@@ -26,10 +26,7 @@ import android.os.PowerManager;
 import android.os.SystemClock;
 import android.util.Log;
 import android.webkit.JavascriptInterface;
-import android.webkit.ValueCallback;
-import android.webkit.WebSettings;
 import android.webkit.WebView;
-import android.webkit.WebViewClient;
 import androidx.annotation.Nullable;
 import androidx.core.app.NotificationCompat;
 import androidx.core.app.NotificationManagerCompat;
@@ -79,7 +76,6 @@ public class ForegroundSyncService extends Service {
     private ConnectivityManager.NetworkCallback networkCallback;
     private PowerManager.WakeLock wakeLock;
     private android.net.wifi.WifiManager.WifiLock wifiLock;
-    private WebView backgroundWebView;
     private Handler mainHandler;
     private Handler periodicHandler;
     private Runnable periodicRunnable;
@@ -147,12 +143,9 @@ public class ForegroundSyncService extends Service {
 
         createNotificationChannel();
         startInForeground("يراقب الاتصال للمزامنة الفورية عند توفر الإنترنت");
-        initBackgroundWebView();
         registerNetworkListener();
-        acquirePartialWakeLock();
-        acquireWifiLock();
         startPeriodicSyncLoop();
-        scheduleRepeatingAlarmHeartbeat(15000);
+        scheduleRepeatingAlarmHeartbeat(20000);
         try {
             SyncWorker.enqueuePeriodicWork(this);
             if (!isInternetAvailable()) {
@@ -235,109 +228,8 @@ public class ForegroundSyncService extends Service {
         // Persistent field-sync notification intentionally hidden per user preference
     }
 
-    private class BackgroundWebBridge {
-        private final Context ctx;
-
-        BackgroundWebBridge(Context context) {
-            this.ctx = context.getApplicationContext();
-        }
-
-        @JavascriptInterface
-        public boolean isNative() {
-            return true;
-        }
-
-        @JavascriptInterface
-        public String getPulledSnapshot() {
-            return readNativePulledSnapshot(ctx);
-        }
-
-        @JavascriptInterface
-        public long getPulledSnapshotTimestamp() {
-            return getNativePulledSnapshotTimestamp(ctx);
-        }
-
-        @JavascriptInterface
-        public void syncPendingQueueToNative(String queueJson, String serverUrl) {
-            persistPendingQueueFromWeb(ctx, queueJson, serverUrl);
-        }
-
-        @JavascriptInterface
-        public String getPendingQueueFromNative() {
-            return readNativePendingQueue(ctx);
-        }
-
-        @JavascriptInterface
-        public String consumeNativeSyncedIds() {
-            return ForegroundSyncService.consumeNativeSyncedIds(ctx);
-        }
-
-        @JavascriptInterface
-        public void syncCurrentRepToNative(String repJson) {
-            saveCurrentRepFromWeb(ctx, repJson);
-        }
-
-        @JavascriptInterface
-        public void triggerBackgroundSyncNow() {
-            triggerSyncNow(ctx);
-        }
-
-        @JavascriptInterface
-        public void triggerImmediateCloseSync(String queueJson, String serverUrl) {
-            if (queueJson != null && !queueJson.trim().isEmpty()) {
-                persistPendingQueueFromWeb(ctx, queueJson, serverUrl);
-            }
-            triggerSyncNow(ctx);
-        }
-    }
-
-    private void initBackgroundWebView() {
-        mainHandler.post(new Runnable() {
-            @Override
-            public void run() {
-                try {
-                    if (backgroundWebView == null) {
-                        backgroundWebView = new WebView(getApplicationContext());
-                        WebSettings settings = backgroundWebView.getSettings();
-                        settings.setJavaScriptEnabled(true);
-                        settings.setDomStorageEnabled(true);
-                        settings.setDatabaseEnabled(true);
-                        settings.setAllowFileAccess(true);
-                        settings.setAllowContentAccess(true);
-                        settings.setCacheMode(WebSettings.LOAD_DEFAULT);
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
-                            settings.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
-                        }
-
-                        BackgroundWebBridge bgBridge = new BackgroundWebBridge(getApplicationContext());
-                        backgroundWebView.addJavascriptInterface(bgBridge, "AndroidInterface");
-                        backgroundWebView.addJavascriptInterface(bgBridge, "AndroidPrinter");
-
-                        backgroundWebView.setWebViewClient(new WebViewClient() {
-                            @Override
-                            public void onPageFinished(WebView view, String url) {
-                                super.onPageFinished(view, url);
-                                Log.i(TAG, "Background WebView loaded successfully: " + url);
-                                try {
-                                    view.evaluateJavascript(
-                                        "(function(){try{window.__ALKARRAR_BG_SERVICE_WEBVIEW__=true;var r=localStorage.getItem('sami_app_logged_rep');if(r&&window.AndroidInterface&&typeof window.AndroidInterface.syncCurrentRepToNative==='function'){window.AndroidInterface.syncCurrentRepToNative(r);}}catch(e){}})();",
-                                        null
-                                    );
-                                } catch (Throwable ignored) {}
-                                triggerImmediateSync("Background WebView Page Finished", true);
-                            }
-                        });
-
-                        // Load Capacitor local app instance in isolated bg_service mode
-                        backgroundWebView.loadUrl("https://localhost/?bg_service=1");
-                        Log.i(TAG, "Background headless WebView initiated with AndroidInterface.");
-                    }
-                } catch (Throwable e) {
-                    Log.e(TAG, "Error initiating background WebView: " + e.getMessage());
-                }
-            }
-        });
-    }
+    // Native Java HTTP sync (performNativeStorageSync & performNativeServerPullSync) handles
+    // background push/pull directly without spawning a second heavy Chromium WebView.
 
     private void registerNetworkListener() {
         try {
@@ -419,17 +311,15 @@ public class ForegroundSyncService extends Service {
             @Override
             public void run() {
                 try {
-                    acquirePartialWakeLock();
-                    acquireWifiLock();
                     if (isInternetAvailable()) {
-                        triggerImmediateSync("Periodic Loop (15s)", false);
+                        triggerImmediateSync("Periodic Loop (30s)", false);
                     }
-                    scheduleRepeatingAlarmHeartbeat(20000);
+                    scheduleRepeatingAlarmHeartbeat(30000);
                 } catch (Throwable ignored) {}
-                periodicHandler.postDelayed(this, 15000); // Check every 15 seconds
+                periodicHandler.postDelayed(this, 30000); // Lightweight check every 30 seconds
             }
         };
-        periodicHandler.postDelayed(periodicRunnable, 15000);
+        periodicHandler.postDelayed(periodicRunnable, 30000);
     }
 
     private boolean isInternetAvailable() {
@@ -477,37 +367,16 @@ public class ForegroundSyncService extends Service {
 
         acquirePartialWakeLock();
 
-        // 1. Trigger upload flush in UI WebView and Background WebView
+        // 1. Trigger upload flush in UI WebView if active
         mainHandler.post(new Runnable() {
             @Override
             public void run() {
                 try {
-                    if (activeActivityWebView != null && activeActivityWebView.get() != null) {
+                    if (isAppUiForeground && activeActivityWebView != null && activeActivityWebView.get() != null) {
                         WebView uiView = activeActivityWebView.get();
                         uiView.evaluateJavascript(
                             "if (typeof window !== 'undefined' && typeof window.alkarrarFlushQueue === 'function') { window.alkarrarFlushQueue(); }",
                             null
-                        );
-                    }
-                } catch (Throwable ignored) {}
-
-                try {
-                    if (backgroundWebView != null) {
-                        backgroundWebView.evaluateJavascript(
-                            "(function() {" +
-                            "  try {" +
-                            "    if (typeof window !== 'undefined' && typeof window.alkarrarFlushQueue === 'function') {" +
-                            "      return window.alkarrarFlushQueue();" +
-                            "    }" +
-                            "  } catch (e) { return 'ERR: ' + e.message; }" +
-                            "  return 'NOT_FOUND';" +
-                            "})();",
-                            new ValueCallback<String>() {
-                                @Override
-                                public void onReceiveValue(String value) {
-                                    Log.d(TAG, "Background WebView sync eval result: " + value);
-                                }
-                            }
                         );
                     }
                 } catch (Throwable ignored) {}
@@ -532,6 +401,7 @@ public class ForegroundSyncService extends Service {
                 } catch (Throwable e) {
                     Log.w(TAG, "Native storage sync/pull error: " + e.getMessage());
                 } finally {
+                    releasePartialWakeLock();
                     final int count = syncedCount;
                     final int pulled = pullStatus;
                     final boolean shouldFollowUp;
@@ -578,15 +448,6 @@ public class ForegroundSyncService extends Service {
             if (activeActivityWebView != null && activeActivityWebView.get() != null) {
                 WebView uiView = activeActivityWebView.get();
                 uiView.evaluateJavascript(
-                    "if (typeof window !== 'undefined' && typeof window.alkarrarOnBackgroundPull === 'function') { window.alkarrarOnBackgroundPull(); }",
-                    null
-                );
-            }
-        } catch (Throwable ignored) {}
-
-        try {
-            if (backgroundWebView != null) {
-                backgroundWebView.evaluateJavascript(
                     "if (typeof window !== 'undefined' && typeof window.alkarrarOnBackgroundPull === 'function') { window.alkarrarOnBackgroundPull(); }",
                     null
                 );
@@ -1709,12 +1570,20 @@ public class ForegroundSyncService extends Service {
                     wakeLock.setReferenceCounted(false);
                 }
                 if (!wakeLock.isHeld()) {
-                    wakeLock.acquire(10 * 60 * 1000L); // 10 minutes hold
+                    wakeLock.acquire(25 * 1000L); // Short bounded hold during active sync only
                 }
             }
         } catch (Throwable e) {
             Log.w(TAG, "WakeLock acquisition warning: " + e.getMessage());
         }
+    }
+
+    private void releasePartialWakeLock() {
+        try {
+            if (wakeLock != null && wakeLock.isHeld()) {
+                wakeLock.release();
+            }
+        } catch (Throwable ignored) {}
     }
 
     private void acquireWifiLock() {
@@ -1748,11 +1617,9 @@ public class ForegroundSyncService extends Service {
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         startInForeground("يراقب الاتصال للمزامنة الفورية عند توفر الإنترنت");
-        acquirePartialWakeLock();
-        acquireWifiLock();
         String triggerSource = (intent != null && intent.getAction() != null) ? intent.getAction() : "onStartCommand";
         triggerImmediateSync(triggerSource);
-        scheduleRepeatingAlarmHeartbeat(20000);
+        scheduleRepeatingAlarmHeartbeat(30000);
         return START_STICKY; // Restart service automatically if memory pressured
     }
 
@@ -1761,7 +1628,6 @@ public class ForegroundSyncService extends Service {
         Log.i(TAG, "Application task removed / closed by user. Triggering immediate background sync & persistence...");
         try {
             acquirePartialWakeLock();
-            acquireWifiLock();
             new Thread(new Runnable() {
                 @Override
                 public void run() {
@@ -1839,17 +1705,11 @@ public class ForegroundSyncService extends Service {
             releaseWifiLock();
         } catch (Throwable ignored) {}
 
-        // Enqueue WorkManager so sync never stops
+        // Enqueue WorkManager & AlarmManager so background sync remains active without background startService errors
         try {
             SyncWorker.enqueueImmediateWork(getApplicationContext());
             SyncWorker.enqueueWork(getApplicationContext());
             scheduleRepeatingAlarmHeartbeat(30000);
-        } catch (Throwable ignored) {}
-
-        // Auto restart background service silently when allowed by OS/battery settings
-        try {
-            Intent restartIntent = new Intent(getApplicationContext(), ForegroundSyncService.class);
-            getApplicationContext().startService(restartIntent);
         } catch (Throwable ignored) {}
     }
 

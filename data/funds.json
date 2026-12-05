@@ -2,7 +2,7 @@
   {
     "id": "fund-4",
     "name": "صندوق ماهر 1",
-    "balance": 1093000,
+    "balance": 1113000,
     "description": "",
     "orderIndex": 0,
     "createdAt": "2026-09-04T18:20:53.845Z"
@@ -18,7 +18,7 @@
   {
     "id": "fund_1787350326789_erqgt",
     "name": "صندوق الديوانية العام 🌟🌹",
-    "balance": 0,
+    "balance": 10000,
     "description": "",
     "orderIndex": 2,
     "createdAt": "2026-08-21T22:12:07.489Z"
@@ -26,7 +26,7 @@
   {
     "id": "fund_1787350349137_204v6",
     "name": "صندوق الاولى",
-    "balance": 113500,
+    "balance": 170000,
     "description": "",
     "orderIndex": 3,
     "createdAt": "2026-08-21T22:12:29.884Z"

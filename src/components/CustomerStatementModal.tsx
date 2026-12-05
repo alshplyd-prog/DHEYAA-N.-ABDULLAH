@@ -6,6 +6,7 @@ import { getLocalDateString, isZeroBalanceExpired24h, formatZeroBalanceCountdown
 import { ZeroBalanceCountdown } from './ZeroBalanceCountdown';
 import { openUniversalPdfPrintWindow } from '../lib/bluetoothPrinter';
 import { exportToExcelFile, ExcelSheetData } from '../lib/excelExportHelper';
+import { registerBackHandler } from '../lib/backButtonManager';
 
 interface CustomerStatementModalProps {
   isOpen: boolean;
@@ -34,17 +35,13 @@ export const CustomerStatementModal: React.FC<CustomerStatementModalProps> = ({
 
 
 
-  // Back gesture / Back button support isolated from date state
+  // Back gesture / Back button support (LIFO stack)
   useEffect(() => {
     if (!isOpen) return;
-    window.history.pushState({ modal: 'customer_statement' }, '');
-    const handlePopState = () => {
+    return registerBackHandler(() => {
       onCloseRef.current?.();
-    };
-    window.addEventListener('popstate', handlePopState);
-    return () => {
-      window.removeEventListener('popstate', handlePopState);
-    };
+      return true;
+    });
   }, [isOpen]);
   const [selectedListIds, setSelectedListIds] = useState<string[]>(['all']);
   const [isListDropdownOpen, setIsListDropdownOpen] = useState<boolean>(false);
@@ -76,6 +73,22 @@ export const CustomerStatementModal: React.FC<CustomerStatementModalProps> = ({
   const [historyModalContract, setHistoryModalContract] = useState<InstallmentContract | null>(null);
   const [subColResult, setSubColResult] = useState<SubCollectionStatementResult | null>(null);
   const [loadingSubCol, setLoadingSubCol] = useState<boolean>(false);
+
+  useEffect(() => {
+    if (!isOpen || !isListDropdownOpen) return;
+    return registerBackHandler(() => {
+      setIsListDropdownOpen(false);
+      return true;
+    });
+  }, [isOpen, isListDropdownOpen]);
+
+  useEffect(() => {
+    if (!isOpen || !historyModalContract) return;
+    return registerBackHandler(() => {
+      setHistoryModalContract(null);
+      return true;
+    });
+  }, [isOpen, historyModalContract]);
 
   const isAr = lang === 'ar';
 

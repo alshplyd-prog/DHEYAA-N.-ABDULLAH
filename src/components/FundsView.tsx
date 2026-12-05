@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import {
   Wallet,
   ArrowUpRight,
@@ -24,6 +24,7 @@ import {
 import { CashFund, CustomerList, FundTransaction, InstallmentContract, Language, SalesRepresentative } from '../types';
 import { ActionMenu } from './ActionMenu';
 import { hasDuplicateName, deduplicateEntitiesByName, normalizeEntityName } from '../lib/nameHelpers';
+import { registerBackHandler } from '../lib/backButtonManager';
 
 interface FundsViewProps {
   funds: CashFund[];
@@ -147,6 +148,54 @@ export const FundsView: React.FC<FundsViewProps> = ({
   const [listDescription, setListDescription] = useState('');
   const [listReceiptTemplate, setListReceiptTemplate] = useState<'template_1' | 'template_2'>('template_1');
   const [listError, setListError] = useState('');
+
+  useEffect(() => {
+    if (activeSubTab === 'funds') return;
+    return registerBackHandler(() => {
+      setActiveSubTab('funds');
+      return true;
+    });
+  }, [activeSubTab]);
+
+  useEffect(() => {
+    if (!isDepositWithdrawModalOpen) return;
+    return registerBackHandler(() => {
+      setIsDepositWithdrawModalOpen(false);
+      return true;
+    });
+  }, [isDepositWithdrawModalOpen]);
+
+  useEffect(() => {
+    if (!isTransferModalOpen) return;
+    return registerBackHandler(() => {
+      setIsTransferModalOpen(false);
+      return true;
+    });
+  }, [isTransferModalOpen]);
+
+  useEffect(() => {
+    if (!isFundModalOpen) return;
+    return registerBackHandler(() => {
+      setIsFundModalOpen(false);
+      return true;
+    });
+  }, [isFundModalOpen]);
+
+  useEffect(() => {
+    if (!isListModalOpen) return;
+    return registerBackHandler(() => {
+      setIsListModalOpen(false);
+      return true;
+    });
+  }, [isListModalOpen]);
+
+  useEffect(() => {
+    if (!editingTx) return;
+    return registerBackHandler(() => {
+      setEditingTx(null);
+      return true;
+    });
+  }, [editingTx]);
 
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedFundIdFilter, setSelectedFundIdFilter] = useState<string>('all');

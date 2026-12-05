@@ -82,6 +82,7 @@ import { ImportExcelModal } from './components/ImportExcelModal';
 import type { ParsedImportRow } from './lib/excelImportHelper';
 import { executeBackAction, hasActiveBackHandlers } from './lib/backButtonManager';
 import { silentAutoPrintReceipt, directPrintReceipt, openThermalPrintWindow, printOrQueueInvoice, processPrintQueue, getSavedPrinterConfig, ThermalReceiptData, Platform } from './lib/bluetoothPrinter';
+import { Capacitor } from '@capacitor/core';
 import { App as CapApp } from '@capacitor/app';
 import { Network } from '@capacitor/network';
 import { initBackgroundSync, registerBackgroundSyncWorker, sendBeaconOnExit, runBackgroundExitSync, enableForegroundService, syncToNativeAndroid, requestAllBackgroundAndSyncPermissions } from './lib/offlineQueue';
@@ -306,6 +307,22 @@ export default function App() {
   const isFirstApptsLoadRef = useRef(true);
   const knownApptIdsRef = useRef<Set<string>>(new Set());
   const [activeTab, setActiveTab] = useState<ActiveTab>('home');
+  const tabHistoryRef = useRef<ActiveTab[]>([]);
+  const navigateTab = useCallback((nextTab: ActiveTab) => {
+    setActiveTab((prevTab) => {
+      if (prevTab === nextTab) return prevTab;
+      if (nextTab === 'home') {
+        tabHistoryRef.current = [];
+      } else {
+        const stack = tabHistoryRef.current;
+        if (stack[stack.length - 1] !== prevTab) {
+          stack.push(prevTab);
+          if (stack.length > 10) stack.shift();
+        }
+      }
+      return nextTab;
+    });
+  }, []);
 
   const [lang, setLang] = useState<Language>(() => {
     try {
@@ -374,9 +391,28 @@ export default function App() {
     }
   }, [activeTab, refreshUserLocationForSort]);
 
-  const handleToggleAllCards = () => {
+  const handleToggleAllCards = useCallback(() => {
     setAllCardsExpanded((prev) => !prev);
-  };
+  }, []);
+
+  const handleSelectContract = useCallback((c: InstallmentContract) => {
+    setSelectedContract(c);
+  }, []);
+
+  const handleEditContractCard = useCallback((e: React.MouseEvent, c: InstallmentContract) => {
+    e.stopPropagation();
+    setEditingContract(c);
+    setIsFormModalOpen(true);
+  }, []);
+
+  const handleAddAppointmentCard = useCallback((c: InstallmentContract) => {
+    setSelectedContractForAppointment(c);
+    setIsAddAppointmentModalOpen(true);
+  }, []);
+
+  const handleClearSearch = useCallback(() => {
+    setSearchQuery('');
+  }, []);
 
   // Modals state
   const [selectedContract, setSelectedContract] = useState<InstallmentContract | null>(null);
@@ -793,8 +829,9 @@ export default function App() {
     };
   }, [isPinUnlocked, currentRep?.id, currentRep?.name, currentRep?.role]);
 
-  // Push initial history state once on app boot to support popstate interception
+  // Push initial history state on non-native web/PWA to support browser gesture/back interception
   useEffect(() => {
+    if (Capacitor.isNativePlatform()) return;
     try {
       window.history.pushState({ app: 'sami_installments' }, '');
     } catch (e) {
@@ -824,34 +861,35 @@ export default function App() {
     bootSync();
   }, []);
 
-  // Centralized hardware back button and browser gesture-back handler
-  const prevModalOpenRef = React.useRef(false);
+  // Centralized hardware back button and browser gesture-back handler (mounted once, ref-driven)
+  const prevModalOpenRef = useRef(false);
+  const lastBackExitPressRef = useRef<number>(0);
+
+  const isAnyModalOpen = !!(
+    isReceiptModalOpen ||
+    addPaymentModalContract ||
+    isAddAppointmentModalOpen ||
+    isFormModalOpen ||
+    isImportExcelModalOpen ||
+    selectedContract ||
+    isCustomerMapsModalOpen ||
+    isAppointmentsBoxModalOpen ||
+    isPaymentsHistoryOpen ||
+    isInventoryModalOpen ||
+    isRepsModalOpen ||
+    isStatementModalOpen ||
+    isSalesBoxModalOpen ||
+    isPrinterSettingsOpen ||
+    isRepsPaymentsSummaryOpen ||
+    isBackgroundSyncOpen ||
+    isOfflineConflictsOpen ||
+    isServerQueriesOpen ||
+    isDatabaseSchemaOpen ||
+    hasActiveBackHandlers()
+  );
 
   useEffect(() => {
-    const isAnyModalOpen = !!(
-      isReceiptModalOpen ||
-      addPaymentModalContract ||
-      isAddAppointmentModalOpen ||
-      isFormModalOpen ||
-      isImportExcelModalOpen ||
-      selectedContract ||
-      isCustomerMapsModalOpen ||
-      isAppointmentsBoxModalOpen ||
-      isPaymentsHistoryOpen ||
-      isInventoryModalOpen ||
-      isRepsModalOpen ||
-      isStatementModalOpen ||
-      isSalesBoxModalOpen ||
-      isPrinterSettingsOpen ||
-      isRepsPaymentsSummaryOpen ||
-      isBackgroundSyncOpen ||
-      isOfflineConflictsOpen ||
-      isServerQueriesOpen ||
-      isDatabaseSchemaOpen ||
-      hasActiveBackHandlers()
-    );
-
-    // Push state when transitioning from "no modals open" to "at least one modal open"
+    if (Capacitor.isNativePlatform()) return;
     if (isAnyModalOpen && !prevModalOpenRef.current) {
       try {
         window.history.pushState({ modalOpen: true }, '');
@@ -862,113 +900,154 @@ export default function App() {
     } else if (!isAnyModalOpen && prevModalOpenRef.current) {
       prevModalOpenRef.current = false;
     }
+  }, [isAnyModalOpen]);
 
-    const handleBackAction = (): boolean => {
-      // 1. First, check if any registered sub-modal/sheet handles the back action
-      if (executeBackAction()) {
-        return true;
+  const handleBackActionRef = useRef<() => 'HANDLED' | 'EXIT_PROMPT' | 'EXIT_APP'>(() => 'EXIT_APP');
+  handleBackActionRef.current = (): 'HANDLED' | 'EXIT_PROMPT' | 'EXIT_APP' => {
+    // 0. Dismiss splash screen if active
+    if (showSplash) {
+      setShowSplash(false);
+      return 'HANDLED';
+    }
+
+    // 1. Sub-modals, dropdowns, PIN lock popup, FundsView/EmployeesView/InventoryView/ContractDetails sub-dialogs
+    if (executeBackAction()) {
+      return 'HANDLED';
+    }
+
+    // 2. Close open top-level modals in reverse hierarchy order
+    if (isReceiptModalOpen) {
+      setIsReceiptModalOpen(false);
+      setAutoTriggerReceiptPrint(false);
+      setActiveReceiptData(null);
+      return 'HANDLED';
+    }
+    if (addPaymentModalContract) {
+      setAddPaymentModalContract(null);
+      return 'HANDLED';
+    }
+    if (isAddAppointmentModalOpen) {
+      setIsAddAppointmentModalOpen(false);
+      setSelectedContractForAppointment(null);
+      return 'HANDLED';
+    }
+    if (isFormModalOpen) {
+      setIsFormModalOpen(false);
+      setEditingContract(null);
+      return 'HANDLED';
+    }
+    if (isImportExcelModalOpen) {
+      setIsImportExcelModalOpen(false);
+      return 'HANDLED';
+    }
+    if (selectedContract) {
+      setSelectedContract(null);
+      return 'HANDLED';
+    }
+    if (isCustomerMapsModalOpen) {
+      setIsCustomerMapsModalOpen(false);
+      setCustomerMapsInitialContract(null);
+      setCustomerMapsAutoDrawRoute(false);
+      setCustomerMapsInitialRepId(null);
+      setCustomerMapsShowOnlineReps(false);
+      return 'HANDLED';
+    }
+    if (isAppointmentsBoxModalOpen) {
+      setIsAppointmentsBoxModalOpen(false);
+      return 'HANDLED';
+    }
+    if (isPaymentsHistoryOpen) {
+      setIsPaymentsHistoryOpen(false);
+      setCustomerPaymentsFilter(null);
+      return 'HANDLED';
+    }
+    if (isSalesBoxModalOpen) {
+      setIsSalesBoxModalOpen(false);
+      return 'HANDLED';
+    }
+    if (isRepsPaymentsSummaryOpen) {
+      setIsRepsPaymentsSummaryOpen(false);
+      return 'HANDLED';
+    }
+    if (isStatementModalOpen) {
+      setIsStatementModalOpen(false);
+      return 'HANDLED';
+    }
+    if (isRepsModalOpen) {
+      setIsRepsModalOpen(false);
+      return 'HANDLED';
+    }
+    if (isInventoryModalOpen) {
+      setIsInventoryModalOpen(false);
+      return 'HANDLED';
+    }
+    if (isPrinterSettingsOpen) {
+      setIsPrinterSettingsOpen(false);
+      return 'HANDLED';
+    }
+    if (isBackgroundSyncOpen) {
+      setIsBackgroundSyncOpen(false);
+      return 'HANDLED';
+    }
+    if (isOfflineConflictsOpen) {
+      setIsOfflineConflictsOpen(false);
+      return 'HANDLED';
+    }
+    if (isServerQueriesOpen) {
+      setIsServerQueriesOpen(false);
+      return 'HANDLED';
+    }
+    if (isDatabaseSchemaOpen) {
+      setIsDatabaseSchemaOpen(false);
+      return 'HANDLED';
+    }
+
+    // 3. Step back through active customers search/filter/list and tab navigation history
+    if (isPinUnlocked && currentRep) {
+      if (activeTab === 'customers') {
+        if (searchQuery.trim() !== '') {
+          setSearchQuery('');
+          return 'HANDLED';
+        }
+        if (activeFilter !== 'all') {
+          setActiveFilter('all');
+          return 'HANDLED';
+        }
+        if (selectedListId !== 'all') {
+          handleSelectListId('all');
+          return 'HANDLED';
+        }
       }
 
-      // 2. Close open top-level modals in reverse hierarchy order (child/nested first)
-      if (isReceiptModalOpen) {
-        setIsReceiptModalOpen(false);
-        setActiveReceiptData(null);
-        return true;
-      }
-      if (addPaymentModalContract) {
-        setAddPaymentModalContract(null);
-        return true;
-      }
-      if (isAddAppointmentModalOpen) {
-        setIsAddAppointmentModalOpen(false);
-        setSelectedContractForAppointment(null);
-        return true;
-      }
-      if (isFormModalOpen) {
-        setIsFormModalOpen(false);
-        setEditingContract(null);
-        return true;
-      }
-      if (isImportExcelModalOpen) {
-        setIsImportExcelModalOpen(false);
-        return true;
-      }
-      if (selectedContract) {
-        setSelectedContract(null);
-        return true;
-      }
-      if (isCustomerMapsModalOpen) {
-        setIsCustomerMapsModalOpen(false);
-        setCustomerMapsInitialContract(null);
-        setCustomerMapsAutoDrawRoute(false);
-        setCustomerMapsInitialRepId(null);
-        setCustomerMapsShowOnlineReps(false);
-        return true;
-      }
-      if (isAppointmentsBoxModalOpen) {
-        setIsAppointmentsBoxModalOpen(false);
-        return true;
-      }
-      if (isPaymentsHistoryOpen) {
-        setIsPaymentsHistoryOpen(false);
-        setCustomerPaymentsFilter(null);
-        return true;
-      }
-      if (isSalesBoxModalOpen) {
-        setIsSalesBoxModalOpen(false);
-        return true;
-      }
-      if (isRepsPaymentsSummaryOpen) {
-        setIsRepsPaymentsSummaryOpen(false);
-        return true;
-      }
-      if (isStatementModalOpen) {
-        setIsStatementModalOpen(false);
-        return true;
-      }
-      if (isRepsModalOpen) {
-        setIsRepsModalOpen(false);
-        return true;
-      }
-      if (isInventoryModalOpen) {
-        setIsInventoryModalOpen(false);
-        return true;
-      }
-      if (isPrinterSettingsOpen) {
-        setIsPrinterSettingsOpen(false);
-        return true;
-      }
-      if (isBackgroundSyncOpen) {
-        setIsBackgroundSyncOpen(false);
-        return true;
-      }
-      if (isOfflineConflictsOpen) {
-        setIsOfflineConflictsOpen(false);
-        return true;
-      }
-      if (isServerQueriesOpen) {
-        setIsServerQueriesOpen(false);
-        return true;
-      }
-      if (isDatabaseSchemaOpen) {
-        setIsDatabaseSchemaOpen(false);
-        return true;
+      if (tabHistoryRef.current.length > 0) {
+        const prevTab = tabHistoryRef.current.pop() || 'home';
+        setActiveTab(prevTab);
+        return 'HANDLED';
       }
 
-      // If no modals are open, check if activeTab is not 'home'
       if (activeTab !== 'home') {
         setActiveTab('home');
-        return true;
+        return 'HANDLED';
       }
+    }
 
-      return false; // Let default action occur (minimize/exit)
-    };
+    // 4. At root screen: require second press within 2.2s to exit so accidental taps don't close app
+    const now = Date.now();
+    if (now - lastBackExitPressRef.current > 2200) {
+      lastBackExitPressRef.current = now;
+      setToastMessage(isArRef.current ? 'اضغط زر الرجوع مرة أخرى للخروج من التطبيق' : 'Press back again to exit');
+      return 'EXIT_PROMPT';
+    }
 
-    // 1. Web/Browser Back Gesture Handling
-    const handlePopState = (e: PopStateEvent) => {
-      const intercepted = handleBackAction();
-      if (intercepted) {
-        // Restore history state so subsequent back operations can also be intercepted
+    lastBackExitPressRef.current = 0;
+    return 'EXIT_APP';
+  };
+
+  useEffect(() => {
+    const handlePopState = () => {
+      if (Capacitor.isNativePlatform()) return;
+      const result = handleBackActionRef.current();
+      if (result !== 'EXIT_APP') {
         try {
           window.history.pushState({ modalOpen: true }, '');
         } catch (err) {
@@ -979,19 +1058,18 @@ export default function App() {
 
     window.addEventListener('popstate', handlePopState);
 
-    // 2. Capacitor Native Back Button Handling
+    let disposed = false;
     let capBackHandle: any = null;
     try {
       if (CapApp && typeof CapApp.addListener === 'function') {
         CapApp.addListener('backButton', () => {
           try {
-            const intercepted = handleBackAction();
-            if (!intercepted) {
+            const result = handleBackActionRef.current();
+            if (result === 'EXIT_APP') {
               runBackgroundExitSync();
               const queue = getPendingQueueSync();
               const hasUnsynced = queue.some((i) => i.status !== 'synced');
               if (hasUnsynced) {
-                // Give a 600ms grace window for the beacon/keepalive packets to hit the network before minimizing
                 setTimeout(() => {
                   if (CapApp && typeof CapApp.minimizeApp === 'function') {
                     CapApp.minimizeApp().catch(() => {});
@@ -1007,7 +1085,11 @@ export default function App() {
             console.warn('Back button action notice:', btnErr);
           }
         }).then((h) => {
-          capBackHandle = h;
+          if (disposed) {
+            if (h && typeof h.remove === 'function') h.remove();
+          } else {
+            capBackHandle = h;
+          }
         }).catch(() => {});
       }
     } catch (err) {
@@ -1015,33 +1097,13 @@ export default function App() {
     }
 
     return () => {
+      disposed = true;
       window.removeEventListener('popstate', handlePopState);
       if (capBackHandle && typeof capBackHandle.remove === 'function') {
         capBackHandle.remove();
       }
     };
-  }, [
-    isReceiptModalOpen,
-    addPaymentModalContract,
-    isAddAppointmentModalOpen,
-    isFormModalOpen,
-    isImportExcelModalOpen,
-    selectedContract,
-    isCustomerMapsModalOpen,
-    isAppointmentsBoxModalOpen,
-    isPaymentsHistoryOpen,
-    isSalesBoxModalOpen,
-    isRepsPaymentsSummaryOpen,
-    isStatementModalOpen,
-    isRepsModalOpen,
-    isInventoryModalOpen,
-    isPrinterSettingsOpen,
-    isBackgroundSyncOpen,
-    isOfflineConflictsOpen,
-    isServerQueriesOpen,
-    isDatabaseSchemaOpen,
-    activeTab,
-  ]);
+  }, []);
 
   // Purge any old legacy collections (such as 'contacts' from old templates) on boot
   useEffect(() => {
@@ -1930,17 +1992,17 @@ export default function App() {
   }, [funds]);
 
   // Quick Pay from Card - Opens Payment Window & Receipt Printing
-  const handleQuickPay = (e: React.MouseEvent, contract: InstallmentContract) => {
+  const handleQuickPay = useCallback((e: React.MouseEvent, contract: InstallmentContract) => {
     e.stopPropagation();
     setAddPaymentModalContract(contract);
-  };
+  }, []);
 
   // View Payments History for specific customer card
-  const handleViewCustomerPayments = (e: React.MouseEvent, contract: InstallmentContract) => {
+  const handleViewCustomerPayments = useCallback((e: React.MouseEvent, contract: InstallmentContract) => {
     e.stopPropagation();
     setCustomerPaymentsFilter(contract.id);
     setIsPaymentsHistoryOpen(true);
-  };
+  }, []);
 
   const handleClosePaymentsHistory = useCallback(() => {
     setIsPaymentsHistoryOpen(false);
@@ -2634,19 +2696,20 @@ export default function App() {
   };
 
   // Direct Phone Call
-  const handleCall = (e: React.MouseEvent, phone: string) => {
+  const handleCall = useCallback((e: React.MouseEvent, phone: string) => {
     e.stopPropagation();
     const link = document.createElement('a');
     link.href = `tel:${phone}`;
     link.click();
-    showToast(isAr ? `جاري الاتصال برقم ${phone}` : `Dialing ${phone}`);
-  };
+    setToastMessage(isArRef.current ? `جاري الاتصال برقم ${phone}` : `Dialing ${phone}`);
+  }, []);
 
   // New Sale for existing Customer
-  const handleNewSaleForCustomer = (e: React.MouseEvent, contract: InstallmentContract) => {
+  const handleNewSaleForCustomer = useCallback((e: React.MouseEvent, contract: InstallmentContract) => {
     e.stopPropagation();
-    if (currentRep?.role !== 'admin' && currentRep?.canSell === false) {
-      showToast(isAr ? 'عفواً، لا تملك صلاحية إجراء مبيعات جديدة' : 'You do not have permission to create sales');
+    const rep = currentRepRef.current;
+    if (rep?.role !== 'admin' && rep?.canSell === false) {
+      setToastMessage(isArRef.current ? 'عفواً، لا تملك صلاحية إجراء مبيعات جديدة' : 'You do not have permission to create sales');
       return;
     }
     setEditingContract({
@@ -2667,7 +2730,7 @@ export default function App() {
       status: 'active',
     });
     setIsFormModalOpen(true);
-  };
+  }, []);
 
   // Save Contract (Add / Edit)
   const handleSaveContract = async (
@@ -2740,7 +2803,7 @@ export default function App() {
           handleSelectListId(ensuredListId);
         }
       }
-      setActiveTab('customers');
+      navigateTab('customers');
     } catch (err) {
       console.error('Failed to save contract:', err);
       showToast(isAr ? 'حدث خطأ أثناء الحفظ' : 'Error saving');
@@ -2748,21 +2811,26 @@ export default function App() {
   };
 
   // Delete Contract
-  const handleDeleteContract = async (id: string) => {
+  const handleDeleteContract = useCallback(async (id: string) => {
     try {
       setContracts((prev) => prev.filter((c) => c.id !== id));
-      if (selectedContract && selectedContract.id === id) {
-        setSelectedContract(null);
-      }
+      setSelectedContract((prev) => (prev && prev.id === id ? null : prev));
       await deleteContractFromFirestore(id);
-      showToast(isAr ? 'تم حذف الزبون والعقد بنجاح' : 'Contract deleted');
+      setToastMessage(isArRef.current ? 'تم حذف الزبون والعقد بنجاح' : 'Contract deleted');
     } catch (err) {
       console.error('Failed to delete contract:', err);
-      showToast(isAr ? 'حدث خطأ في الحذف' : 'Error deleting contract');
+      setToastMessage(isArRef.current ? 'حدث خطأ في الحذف' : 'Error deleting contract');
     }
-  };
+  }, []);
 
-  const handleMoveCustomer = async (contractId: string, newListId: string, newListName: string) => {
+  const handleDeleteContractCard = useCallback((e: React.MouseEvent, c: InstallmentContract) => {
+    e.stopPropagation();
+    if (confirm(isArRef.current ? 'هل أنت متأكد من حذف هذا العقد والزبون؟' : 'Delete contract?')) {
+      void handleDeleteContract(c.id);
+    }
+  }, [handleDeleteContract]);
+
+  const handleMoveCustomer = useCallback(async (contractId: string, newListId: string, newListName: string) => {
     try {
       setContracts((prev) =>
         prev.map((c) => (c.id === contractId ? { ...c, listId: newListId, listName: newListName } : c))
@@ -2771,19 +2839,17 @@ export default function App() {
         listId: newListId,
         listName: newListName,
       });
-      if (selectedContract && selectedContract.id === contractId) {
-        setSelectedContract({
-          ...selectedContract,
-          listId: newListId,
-          listName: newListName,
-        });
-      }
-      showToast(isAr ? `تم نقل الزبون إلى قائمة (${newListName}) بنجاح` : `Customer moved to ${newListName}`);
+      setSelectedContract((prev) =>
+        prev && prev.id === contractId
+          ? { ...prev, listId: newListId, listName: newListName }
+          : prev
+      );
+      setToastMessage(isArRef.current ? `تم نقل الزبون إلى قائمة (${newListName}) بنجاح` : `Customer moved to ${newListName}`);
     } catch (err) {
       console.error('Failed to move customer:', err);
-      showToast(isAr ? 'حدث خطأ أثناء نقل الزبون' : 'Error moving customer');
+      setToastMessage(isArRef.current ? 'حدث خطأ أثناء نقل الزبون' : 'Error moving customer');
     }
-  };
+  }, []);
 
   // Inventory actions
   const handleAddInventoryItem = async (item: Omit<InventoryItem, 'id'>) => {
@@ -4241,13 +4307,14 @@ export default function App() {
         }}
         activeTab={activeTab}
         onTabChange={(tab) => {
-          setActiveTab(tab);
-          if (tab === 'customers') {
-            setShowCustomerList(true);
-          }
           if (tab === 'history') {
             setCustomerPaymentsFilter(null);
             setIsPaymentsHistoryOpen(true);
+            return;
+          }
+          navigateTab(tab);
+          if (tab === 'customers') {
+            setShowCustomerList(true);
           }
         }}
         onOpenPaymentsHistoryWithFilter={(customerName) => {
@@ -4335,7 +4402,7 @@ export default function App() {
                   onClick={() => {
                     setSelectedListId('all');
                     setShowCustomerList(false);
-                    setActiveTab('customers');
+                    navigateTab('customers');
                   }}
                   className="bg-sky-50/70 dark:bg-slate-800/90 border-2 border-sky-200/80 dark:border-slate-700 hover:border-sky-400 dark:hover:border-sky-500 rounded-2xl sm:rounded-3xl p-3.5 sm:p-4 md:p-5 text-right transition-all shadow-xs hover:shadow-md group flex flex-col justify-between cursor-pointer min-w-0"
                 >
@@ -4461,7 +4528,7 @@ export default function App() {
                 {/* 4. Rep Debts & Loans Page Card (صندوق ديوني والسلف) */}
                 <button
                   type="button"
-                  onClick={() => setActiveTab('employees')}
+                  onClick={() => navigateTab('employees')}
                   className="bg-purple-50/70 dark:bg-slate-800/90 border-2 border-purple-200/80 dark:border-slate-700 hover:border-purple-400 dark:hover:border-purple-500 rounded-2xl sm:rounded-3xl p-3.5 sm:p-4 md:p-5 text-right transition-all shadow-xs hover:shadow-md group flex flex-col justify-between cursor-pointer min-w-0"
                 >
                   <div className="flex items-center justify-between mb-2.5 sm:mb-3 gap-1 min-w-0">
@@ -4538,7 +4605,7 @@ export default function App() {
                   onClick={() => {
                     setSelectedListId('all');
                     setShowCustomerList(false);
-                    setActiveTab('customers');
+                    navigateTab('customers');
                   }}
                   className="bg-sky-50/70 dark:bg-slate-800/90 border-2 border-sky-200/80 dark:border-slate-700 hover:border-sky-400 dark:hover:border-sky-500 rounded-2xl sm:rounded-3xl p-3 sm:p-4 md:p-5 text-right transition-all shadow-xs hover:shadow-md group flex flex-col justify-between cursor-pointer"
                 >
@@ -4728,7 +4795,7 @@ export default function App() {
                 {/* 5. Inventory Box Card (صندوق المخزن والمواد) */}
                 <button
                   type="button"
-                  onClick={() => setActiveTab('inventory')}
+                  onClick={() => navigateTab('inventory')}
                   className="bg-amber-50/70 dark:bg-slate-800/90 border-2 border-amber-200/80 dark:border-slate-700 hover:border-amber-400 dark:hover:border-amber-500 rounded-2xl sm:rounded-3xl p-3 sm:p-4 md:p-5 text-right transition-all shadow-xs hover:shadow-md group flex flex-col justify-between cursor-pointer"
                 >
                   <div className="flex items-center justify-between mb-2 sm:mb-3">
@@ -4794,7 +4861,7 @@ export default function App() {
                 {/* 7. Funds Management Card (الصناديق والخزائن) */}
                 <button
                   type="button"
-                  onClick={() => setActiveTab('funds')}
+                  onClick={() => navigateTab('funds')}
                   className="bg-blue-50/70 dark:bg-slate-800/90 border-2 border-blue-200/80 dark:border-slate-700 hover:border-blue-400 dark:hover:border-blue-500 rounded-2xl sm:rounded-3xl p-3 sm:p-4 md:p-5 text-right transition-all shadow-xs hover:shadow-md group flex flex-col justify-between cursor-pointer"
                 >
                   <div className="flex items-center justify-between mb-2 sm:mb-3">
@@ -4824,7 +4891,7 @@ export default function App() {
                 {/* 8. Employees & Debts Card (صندوق الديون والسلف) */}
                 <button
                   type="button"
-                  onClick={() => setActiveTab('employees')}
+                  onClick={() => navigateTab('employees')}
                   className="bg-indigo-50/70 dark:bg-slate-800/90 border-2 border-indigo-200/80 dark:border-slate-700 hover:border-indigo-400 dark:hover:border-indigo-500 rounded-2xl sm:rounded-3xl p-3 sm:p-4 md:p-5 text-right transition-all shadow-xs hover:shadow-md group flex flex-col justify-between cursor-pointer"
                 >
                   <div className="flex items-center justify-between mb-2 sm:mb-3">
@@ -5004,30 +5071,18 @@ export default function App() {
                     isExpanded={allCardsExpanded}
                     showExpandToggle={index === 0}
                     onToggleExpand={handleToggleAllCards}
-                    onSelect={(c) => setSelectedContract(c)}
+                    onSelect={handleSelectContract}
                     onPay={handleQuickPay}
                     onViewPayments={handleViewCustomerPayments}
                     onNewSale={handleNewSaleForCustomer}
                     onCall={handleCall}
-                    onEdit={canEdit ? (e, c) => {
-                      e.stopPropagation();
-                      setEditingContract(c);
-                      setIsFormModalOpen(true);
-                    } : undefined}
-                    onDelete={canDelete ? (e, c) => {
-                      e.stopPropagation();
-                      if (confirm(isAr ? 'هل أنت متأكد من حذف هذا العقد والزبون؟' : 'Delete contract?')) {
-                        handleDeleteContract(c.id);
-                      }
-                    } : undefined}
+                    onEdit={canEdit ? handleEditContractCard : undefined}
+                    onDelete={canDelete ? handleDeleteContractCard : undefined}
                     customerLists={customerLists}
                     currentRep={currentRep}
                     isAdmin={isAdmin}
                     onMoveCustomer={handleMoveCustomer}
-                    onAddAppointment={(c) => {
-                      setSelectedContractForAppointment(c);
-                      setIsAddAppointmentModalOpen(true);
-                    }}
+                    onAddAppointment={handleAddAppointmentCard}
                     onSettleExcess={handleSettleExcessPayment}
                   />
                 ))}
@@ -5045,344 +5100,380 @@ export default function App() {
                   setEditingContract(null);
                   setIsFormModalOpen(true);
                 }}
-                onClearSearch={() => setSearchQuery('')}
+                onClearSearch={handleClearSearch}
               />
             )}
           </div>
         )}
       </main>
 
-      {/* Modals */}
-      <AddPaymentModal
-        contract={addPaymentModalContract}
-        isOpen={Boolean(addPaymentModalContract)}
-        onClose={() => setAddPaymentModalContract(null)}
-        onSavePayment={handleRecordCustomPayment}
-        lang={lang}
-        isAdmin={isAdmin}
-        paymentCount={
-          addPaymentModalContract
-            ? payments.filter((p) => p.contractId === addPaymentModalContract.id).length
-            : 0
-        }
-      />
+      {/* Modals (conditionally mounted only when open to keep RAM & render speed fast) */}
+      {Boolean(addPaymentModalContract) && (
+        <AddPaymentModal
+          contract={addPaymentModalContract}
+          isOpen={Boolean(addPaymentModalContract)}
+          onClose={() => setAddPaymentModalContract(null)}
+          onSavePayment={handleRecordCustomPayment}
+          lang={lang}
+          isAdmin={isAdmin}
+          paymentCount={
+            addPaymentModalContract
+              ? payments.filter((p) => p.contractId === addPaymentModalContract.id).length
+              : 0
+          }
+        />
+      )}
 
       <ReceiptPrintTemplate receipt={activeReceiptData} />
 
-      <ReceiptModal
-        receipt={activeReceiptData}
-        isOpen={isReceiptModalOpen}
-        onClose={() => {
-          setIsReceiptModalOpen(false);
-          setAutoTriggerReceiptPrint(false);
-        }}
-        autoTriggerPrint={autoTriggerReceiptPrint}
-        onOpenPrinterSettings={() => setIsPrinterSettingsOpen(true)}
-      />
+      {isReceiptModalOpen && (
+        <ReceiptModal
+          receipt={activeReceiptData}
+          isOpen={isReceiptModalOpen}
+          onClose={() => {
+            setIsReceiptModalOpen(false);
+            setAutoTriggerReceiptPrint(false);
+          }}
+          autoTriggerPrint={autoTriggerReceiptPrint}
+          onOpenPrinterSettings={() => setIsPrinterSettingsOpen(true)}
+        />
+      )}
 
-      <ContractDetailsModal
-        contract={liveSelectedContract}
-        payments={payments}
-        customerLists={customerLists}
-        isOpen={Boolean(selectedContract)}
-        onClose={() => setSelectedContract(null)}
-        onRecordPayment={handleRecordCustomPayment}
-        onUpdatePayment={handleUpdatePayment}
-        onDeletePayment={handleDeletePayment}
-        onPrintReceipt={(receipt) => {
-          setActiveReceiptData(receipt);
-          directPrintReceipt(receipt);
-          showToast(isAr ? 'تم إرسال الوصل للطباعة المباشرة' : 'Receipt sent to printer');
-        }}
-        onEdit={(c) => {
-          setEditingContract(c);
-          setIsFormModalOpen(true);
-        }}
-        onDelete={handleDeleteContract}
-        onMoveCustomer={handleMoveCustomer}
-        onOpenPaymentKeypad={(c) => {
-          setSelectedContract(null);
-          setAddPaymentModalContract(c);
-        }}
-        onSettleExcess={handleSettleExcessPayment}
-        onOpenCustomerMaps={(c) => {
-          setSelectedContract(null);
-          setCustomerMapsInitialContract(c);
-          setCustomerMapsAutoDrawRoute(false);
-          setIsCustomerMapsModalOpen(true);
-        }}
-        onDrawRouteOnMap={(c) => {
-          setSelectedContract(null);
-          setCustomerMapsInitialContract(c);
-          setCustomerMapsAutoDrawRoute(true);
-          setIsCustomerMapsModalOpen(true);
-        }}
-        lang={lang}
-        currentRep={effectiveRep}
-      />
+      {Boolean(selectedContract) && (
+        <ContractDetailsModal
+          contract={liveSelectedContract}
+          payments={payments}
+          customerLists={customerLists}
+          isOpen={Boolean(selectedContract)}
+          onClose={() => setSelectedContract(null)}
+          onRecordPayment={handleRecordCustomPayment}
+          onUpdatePayment={handleUpdatePayment}
+          onDeletePayment={handleDeletePayment}
+          onPrintReceipt={(receipt) => {
+            setActiveReceiptData(receipt);
+            directPrintReceipt(receipt);
+            showToast(isAr ? 'تم إرسال الوصل للطباعة المباشرة' : 'Receipt sent to printer');
+          }}
+          onEdit={(c) => {
+            setEditingContract(c);
+            setIsFormModalOpen(true);
+          }}
+          onDelete={handleDeleteContract}
+          onMoveCustomer={handleMoveCustomer}
+          onOpenPaymentKeypad={(c) => {
+            setSelectedContract(null);
+            setAddPaymentModalContract(c);
+          }}
+          onSettleExcess={handleSettleExcessPayment}
+          onOpenCustomerMaps={(c) => {
+            setSelectedContract(null);
+            setCustomerMapsInitialContract(c);
+            setCustomerMapsAutoDrawRoute(false);
+            setIsCustomerMapsModalOpen(true);
+          }}
+          onDrawRouteOnMap={(c) => {
+            setSelectedContract(null);
+            setCustomerMapsInitialContract(c);
+            setCustomerMapsAutoDrawRoute(true);
+            setIsCustomerMapsModalOpen(true);
+          }}
+          lang={lang}
+          currentRep={effectiveRep}
+        />
+      )}
 
-      <ContractFormModal
-        isOpen={isFormModalOpen}
-        onClose={() => {
-          setIsFormModalOpen(false);
-          setEditingContract(null);
-        }}
-        onSave={handleSaveContract}
-        editingContract={editingContract}
-        inventory={inventory}
-        customerLists={customerLists}
-        defaultListId={selectedListId !== 'all' ? selectedListId : customerLists[0]?.id}
-        lang={lang}
-        currentRep={effectiveRep}
-        reps={reps}
-        onAddItemToInventory={handleAddInventoryItem}
-        onUpdateInventoryItem={handleUpdateInventoryItem}
-        onDeleteInventoryItem={handleDeleteInventoryItem}
-      />
+      {isFormModalOpen && (
+        <ContractFormModal
+          isOpen={isFormModalOpen}
+          onClose={() => {
+            setIsFormModalOpen(false);
+            setEditingContract(null);
+          }}
+          onSave={handleSaveContract}
+          editingContract={editingContract}
+          inventory={inventory}
+          customerLists={customerLists}
+          defaultListId={selectedListId !== 'all' ? selectedListId : customerLists[0]?.id}
+          lang={lang}
+          currentRep={effectiveRep}
+          reps={reps}
+          onAddItemToInventory={handleAddInventoryItem}
+          onUpdateInventoryItem={handleUpdateInventoryItem}
+          onDeleteInventoryItem={handleDeleteInventoryItem}
+        />
+      )}
 
-      <ImportExcelModal
-        isOpen={isAdmin && isImportExcelModalOpen}
-        onClose={() => setIsImportExcelModalOpen(false)}
-        lang={lang}
-        customerLists={customerLists}
-        defaultListId={selectedListId !== 'all' ? selectedListId : customerLists[0]?.id}
-        currentRep={effectiveRep}
-        onConfirmImport={handleImportExcelRows}
-      />
+      {isAdmin && isImportExcelModalOpen && (
+        <ImportExcelModal
+          isOpen={isAdmin && isImportExcelModalOpen}
+          onClose={() => setIsImportExcelModalOpen(false)}
+          lang={lang}
+          customerLists={customerLists}
+          defaultListId={selectedListId !== 'all' ? selectedListId : customerLists[0]?.id}
+          currentRep={effectiveRep}
+          onConfirmImport={handleImportExcelRows}
+        />
+      )}
 
-      <InventoryModal
-        isOpen={isInventoryModalOpen}
-        onClose={() => setIsInventoryModalOpen(false)}
-        items={inventory}
-        lang={lang}
-        onAddItem={handleAddInventoryItem}
-        onUpdateItem={handleUpdateInventoryItem}
-        onDeleteItem={handleDeleteInventoryItem}
-      />
+      {isInventoryModalOpen && (
+        <InventoryModal
+          isOpen={isInventoryModalOpen}
+          onClose={() => setIsInventoryModalOpen(false)}
+          items={inventory}
+          lang={lang}
+          onAddItem={handleAddInventoryItem}
+          onUpdateItem={handleUpdateInventoryItem}
+          onDeleteItem={handleDeleteInventoryItem}
+        />
+      )}
 
-      <DatabaseSchemaModal
-        isOpen={isDatabaseSchemaOpen}
-        onClose={() => setIsDatabaseSchemaOpen(false)}
-      />
+      {isDatabaseSchemaOpen && (
+        <DatabaseSchemaModal
+          isOpen={isDatabaseSchemaOpen}
+          onClose={() => setIsDatabaseSchemaOpen(false)}
+        />
+      )}
 
-      <PaymentsHistoryModal
-        isOpen={isPaymentsHistoryOpen}
-        onClose={handleClosePaymentsHistory}
-        customerFilterId={customerPaymentsFilter}
-        payments={
-          customerPaymentsFilter
-            ? (() => {
-                const filterTrim = String(customerPaymentsFilter).trim();
-                const normFilter = normalizeEntityName(customerPaymentsFilter);
-                const exactContractById = contractsWithLiveBalances.find((c) => String(c.id).trim() === filterTrim);
-                if (exactContractById) {
-                  const targetCid = String(exactContractById.id).trim();
-                  const targetNorm = normalizeEntityName(exactContractById.customerName);
+      {isPaymentsHistoryOpen && (
+        <PaymentsHistoryModal
+          isOpen={isPaymentsHistoryOpen}
+          onClose={handleClosePaymentsHistory}
+          customerFilterId={customerPaymentsFilter}
+          payments={
+            customerPaymentsFilter
+              ? (() => {
+                  const filterTrim = String(customerPaymentsFilter).trim();
+                  const normFilter = normalizeEntityName(customerPaymentsFilter);
+                  const exactContractById = contractsWithLiveBalances.find((c) => String(c.id).trim() === filterTrim);
+                  if (exactContractById) {
+                    const targetCid = String(exactContractById.id).trim();
+                    const targetNorm = normalizeEntityName(exactContractById.customerName);
+                    return payments.filter((p) => {
+                      const pCid = p.contractId ? String(p.contractId).trim() : '';
+                      if (pCid) return pCid === targetCid;
+                      return Boolean(p.customerName && targetNorm && normalizeEntityName(p.customerName) === targetNorm);
+                    });
+                  }
                   return payments.filter((p) => {
                     const pCid = p.contractId ? String(p.contractId).trim() : '';
-                    if (pCid) return pCid === targetCid;
-                    return Boolean(p.customerName && targetNorm && normalizeEntityName(p.customerName) === targetNorm);
+                    if (pCid && pCid === filterTrim) return true;
+                    if (p.customerName && normFilter && normalizeEntityName(p.customerName) === normFilter) return true;
+                    return false;
                   });
-                }
-                return payments.filter((p) => {
-                  const pCid = p.contractId ? String(p.contractId).trim() : '';
-                  if (pCid && pCid === filterTrim) return true;
-                  if (p.customerName && normFilter && normalizeEntityName(p.customerName) === normFilter) return true;
-                  return false;
-                });
-              })()
-            : payments
-        }
-        contracts={contractsWithLiveBalances}
-        customerLists={customerLists}
-        lang={lang}
-        currentRep={effectiveRep}
-        onUpdatePayment={handleUpdatePayment}
-        onUpdateMultiplePaymentsDate={handleUpdateMultiplePaymentsDate}
-        onDeletePayment={handleDeletePayment}
-        onDeleteMultiplePayments={handleDeleteMultiplePayments}
-        onSettleExcessPayment={handleSettleExcessPayment}
-        onPrintReceipt={(receipt) => {
-          setActiveReceiptData(receipt);
-          directPrintReceipt(receipt);
-          showToast(isAr ? 'تم إرسال الوصل للطباعة المباشرة' : 'Receipt sent to printer');
-        }}
-      />
-
-      <RepsManagementModal
-        isOpen={isRepsModalOpen}
-        onClose={() => setIsRepsModalOpen(false)}
-        reps={reps}
-        customerLists={customerLists}
-        currentRep={effectiveRep}
-        onSelectRep={(rep) => {
-          setCurrentRep(rep);
-          try {
-            localStorage.setItem(REP_STORAGE_KEY, JSON.stringify(rep));
-          } catch (e) {}
-          setIsRepsModalOpen(false);
-          showToast(isAr ? `تم التبديل إلى حساب: ${rep.name}` : `Switched to ${rep.name}`);
-        }}
-        onAddRep={handleAddRep}
-        onUpdateRep={handleUpdateRep}
-        onDeleteRep={handleDeleteRep}
-        onOpenRepLiveMap={(repId) => {
-          setCustomerMapsInitialContract(null);
-          setCustomerMapsAutoDrawRoute(false);
-          setCustomerMapsInitialRepId(repId);
-          setCustomerMapsShowOnlineReps(false);
-          setIsCustomerMapsModalOpen(true);
-        }}
-        lang={lang}
-      />
-
-      <CustomerStatementModal
-        isOpen={isStatementModalOpen}
-        onClose={handleCloseCustomerStatement}
-        contracts={contractsWithLiveBalances}
-        payments={payments}
-        customerLists={customerLists}
-        lang={lang}
-        currentRep={currentRep}
-      />
-
-      <SalesBoxModal
-        isOpen={isSalesBoxModalOpen}
-        onClose={() => setIsSalesBoxModalOpen(false)}
-        contracts={contractsWithLiveBalances}
-        customerLists={customerLists}
-        inventory={inventory}
-        reps={reps}
-        currentRep={currentRep}
-        lang={lang}
-        onOpenCustomerHistory={(contract) => {
-          setSelectedContract(contract);
-          setActiveTab('customers');
-          setShowCustomerList(false);
-        }}
-      />
-
-      <PrinterSettingsModal
-        isOpen={isPrinterSettingsOpen}
-        onClose={() => setIsPrinterSettingsOpen(false)}
-        lang={lang}
-        onOpenServerQueries={() => setIsServerQueriesOpen(true)}
-        onOpenImportExcel={() => setIsImportExcelModalOpen(true)}
-        currentRep={currentRep}
-        isAdmin={isAdmin}
-      />
-
-      <BackgroundSyncModal
-        isOpen={isBackgroundSyncOpen}
-        onClose={() => setIsBackgroundSyncOpen(false)}
-        lang={lang}
-      />
-
-      <ServerQueriesModal
-        isOpen={isServerQueriesOpen}
-        onClose={() => setIsServerQueriesOpen(false)}
-        lang={lang}
-        appContracts={contractsWithLiveBalances}
-        appPayments={payments}
-        appFunds={funds}
-        appInventory={inventory}
-        appEmployees={employees}
-        appReps={reps}
-        appCustomerLists={customerLists}
-        onRefreshApp={async () => {
-          await verifyAndReconcileWithServer().catch(() => {});
-          await forceRefreshAllDataFromPostgres();
-        }}
-        onDeleteAllCustomersAndPayments={handleDeleteAllCustomersAndPayments}
-      />
-
-      <OfflinePaymentConflictsModal
-        isOpen={isOfflineConflictsOpen}
-        onClose={() => setIsOfflineConflictsOpen(false)}
-        conflicts={paymentConflicts}
-        contracts={contractsWithLiveBalances}
-        currentRep={currentRep}
-        onResolveConflict={handleResolveConflict}
-        onRejectConflict={async (conflict) => {
-          try {
-            setPaymentConflicts((prev) => prev.filter((c) => c.id !== conflict.id));
-            await rejectPaymentConflictInFirestore(
-              conflict,
-              currentRep?.name || 'المدير'
-            );
-            showToast(isAr ? 'تم إلغاء الدفعة المعلقة بنجاح' : 'Payment conflict rejected');
-          } catch (err: any) {
-            console.error('Error rejecting payment conflict:', err);
-            showToast(isAr ? `حدث خطأ أثناء الإلغاء: ${err?.message || err}` : `Error rejecting conflict: ${err?.message || err}`);
+                })()
+              : payments
           }
-        }}
-        lang={lang}
-      />
+          contracts={contractsWithLiveBalances}
+          customerLists={customerLists}
+          lang={lang}
+          currentRep={effectiveRep}
+          onUpdatePayment={handleUpdatePayment}
+          onUpdateMultiplePaymentsDate={handleUpdateMultiplePaymentsDate}
+          onDeletePayment={handleDeletePayment}
+          onDeleteMultiplePayments={handleDeleteMultiplePayments}
+          onSettleExcessPayment={handleSettleExcessPayment}
+          onPrintReceipt={(receipt) => {
+            setActiveReceiptData(receipt);
+            directPrintReceipt(receipt);
+            showToast(isAr ? 'تم إرسال الوصل للطباعة المباشرة' : 'Receipt sent to printer');
+          }}
+        />
+      )}
+
+      {isRepsModalOpen && (
+        <RepsManagementModal
+          isOpen={isRepsModalOpen}
+          onClose={() => setIsRepsModalOpen(false)}
+          reps={reps}
+          customerLists={customerLists}
+          currentRep={effectiveRep}
+          onSelectRep={(rep) => {
+            setCurrentRep(rep);
+            try {
+              localStorage.setItem(REP_STORAGE_KEY, JSON.stringify(rep));
+            } catch (e) {}
+            setIsRepsModalOpen(false);
+            showToast(isAr ? `تم التبديل إلى حساب: ${rep.name}` : `Switched to ${rep.name}`);
+          }}
+          onAddRep={handleAddRep}
+          onUpdateRep={handleUpdateRep}
+          onDeleteRep={handleDeleteRep}
+          onOpenRepLiveMap={(repId) => {
+            setCustomerMapsInitialContract(null);
+            setCustomerMapsAutoDrawRoute(false);
+            setCustomerMapsInitialRepId(repId);
+            setCustomerMapsShowOnlineReps(false);
+            setIsCustomerMapsModalOpen(true);
+          }}
+          lang={lang}
+        />
+      )}
+
+      {isStatementModalOpen && (
+        <CustomerStatementModal
+          isOpen={isStatementModalOpen}
+          onClose={handleCloseCustomerStatement}
+          contracts={contractsWithLiveBalances}
+          payments={payments}
+          customerLists={customerLists}
+          lang={lang}
+          currentRep={currentRep}
+        />
+      )}
+
+      {isSalesBoxModalOpen && (
+        <SalesBoxModal
+          isOpen={isSalesBoxModalOpen}
+          onClose={() => setIsSalesBoxModalOpen(false)}
+          contracts={contractsWithLiveBalances}
+          customerLists={customerLists}
+          inventory={inventory}
+          reps={reps}
+          currentRep={currentRep}
+          lang={lang}
+          onOpenCustomerHistory={(contract) => {
+            setSelectedContract(contract);
+            navigateTab('customers');
+            setShowCustomerList(false);
+          }}
+        />
+      )}
+
+      {isPrinterSettingsOpen && (
+        <PrinterSettingsModal
+          isOpen={isPrinterSettingsOpen}
+          onClose={() => setIsPrinterSettingsOpen(false)}
+          lang={lang}
+          onOpenServerQueries={() => setIsServerQueriesOpen(true)}
+          onOpenImportExcel={() => setIsImportExcelModalOpen(true)}
+          currentRep={currentRep}
+          isAdmin={isAdmin}
+        />
+      )}
+
+      {isBackgroundSyncOpen && (
+        <BackgroundSyncModal
+          isOpen={isBackgroundSyncOpen}
+          onClose={() => setIsBackgroundSyncOpen(false)}
+          lang={lang}
+        />
+      )}
+
+      {isServerQueriesOpen && (
+        <ServerQueriesModal
+          isOpen={isServerQueriesOpen}
+          onClose={() => setIsServerQueriesOpen(false)}
+          lang={lang}
+          appContracts={contractsWithLiveBalances}
+          appPayments={payments}
+          appFunds={funds}
+          appInventory={inventory}
+          appEmployees={employees}
+          appReps={reps}
+          appCustomerLists={customerLists}
+          onRefreshApp={async () => {
+            await verifyAndReconcileWithServer().catch(() => {});
+            await forceRefreshAllDataFromPostgres();
+          }}
+          onDeleteAllCustomersAndPayments={handleDeleteAllCustomersAndPayments}
+        />
+      )}
+
+      {isOfflineConflictsOpen && (
+        <OfflinePaymentConflictsModal
+          isOpen={isOfflineConflictsOpen}
+          onClose={() => setIsOfflineConflictsOpen(false)}
+          conflicts={paymentConflicts}
+          contracts={contractsWithLiveBalances}
+          currentRep={currentRep}
+          onResolveConflict={handleResolveConflict}
+          onRejectConflict={async (conflict) => {
+            try {
+              setPaymentConflicts((prev) => prev.filter((c) => c.id !== conflict.id));
+              await rejectPaymentConflictInFirestore(
+                conflict,
+                currentRep?.name || 'المدير'
+              );
+              showToast(isAr ? 'تم إلغاء الدفعة المعلقة بنجاح' : 'Payment conflict rejected');
+            } catch (err: any) {
+              console.error('Error rejecting payment conflict:', err);
+              showToast(isAr ? `حدث خطأ أثناء الإلغاء: ${err?.message || err}` : `Error rejecting conflict: ${err?.message || err}`);
+            }
+          }}
+          lang={lang}
+        />
+      )}
 
       {/* Add Appointment Modal */}
-      <AddAppointmentModal
-        isOpen={isAddAppointmentModalOpen}
-        onClose={() => setIsAddAppointmentModalOpen(false)}
-        contract={selectedContractForAppointment}
-        currentRep={currentRep}
-        lang={lang}
-        onSaveAppointment={handleSaveAppointment}
-      />
+      {isAddAppointmentModalOpen && (
+        <AddAppointmentModal
+          isOpen={isAddAppointmentModalOpen}
+          onClose={() => setIsAddAppointmentModalOpen(false)}
+          contract={selectedContractForAppointment}
+          currentRep={currentRep}
+          lang={lang}
+          onSaveAppointment={handleSaveAppointment}
+        />
+      )}
 
       {/* Appointments Box Modal */}
-      <AppointmentsBoxModal
-        isOpen={isAppointmentsBoxModalOpen}
-        onClose={() => setIsAppointmentsBoxModalOpen(false)}
-        appointments={appointments}
-        customerLists={customerLists}
-        contracts={contractsWithLiveBalances}
-        currentRep={currentRep}
-        isAdmin={isAdmin}
-        lang={lang}
-        onDeleteAppointment={handleDeleteAppointment}
-        onUpdateAppointment={handleUpdateAppointment}
-        onOpenAddModal={() => {
-          if (contractsWithLiveBalances.length > 0) {
-            setSelectedContractForAppointment(contractsWithLiveBalances[0]);
-            setIsAddAppointmentModalOpen(true);
-          }
-        }}
-        onSelectCustomer={(contract) => {
-          setSelectedContract(contract);
-          setIsAppointmentsBoxModalOpen(false);
-        }}
-      />
+      {isAppointmentsBoxModalOpen && (
+        <AppointmentsBoxModal
+          isOpen={isAppointmentsBoxModalOpen}
+          onClose={() => setIsAppointmentsBoxModalOpen(false)}
+          appointments={appointments}
+          customerLists={customerLists}
+          contracts={contractsWithLiveBalances}
+          currentRep={currentRep}
+          isAdmin={isAdmin}
+          lang={lang}
+          onDeleteAppointment={handleDeleteAppointment}
+          onUpdateAppointment={handleUpdateAppointment}
+          onOpenAddModal={() => {
+            if (contractsWithLiveBalances.length > 0) {
+              setSelectedContractForAppointment(contractsWithLiveBalances[0]);
+              setIsAddAppointmentModalOpen(true);
+            }
+          }}
+          onSelectCustomer={(contract) => {
+            setSelectedContract(contract);
+            setIsAppointmentsBoxModalOpen(false);
+          }}
+        />
+      )}
 
       {/* Customer Maps Modal (صندوق خرائط الزبائن ومواقع المندوبين المباشرة) */}
-      <CustomerMapsModal
-        isOpen={isCustomerMapsModalOpen}
-        onClose={() => {
-          setIsCustomerMapsModalOpen(false);
-          setCustomerMapsInitialContract(null);
-          setCustomerMapsAutoDrawRoute(false);
-          setCustomerMapsInitialRepId(null);
-          setCustomerMapsShowOnlineReps(false);
-        }}
-        contracts={contractsWithLiveBalances}
-        customerLists={customerLists}
-        customers={customers}
-        currentRep={currentRep}
-        isAdmin={isAdmin}
-        lang={lang}
-        initialCustomer={customerMapsInitialContract}
-        autoDrawRoute={customerMapsAutoDrawRoute}
-        initialRepId={customerMapsInitialRepId}
-        initialShowOnlineReps={customerMapsShowOnlineReps}
-        reps={reps}
-        onSelectCustomer={(contract) => {
-          setSelectedContract(contract);
-          setIsCustomerMapsModalOpen(false);
-        }}
-        onViewCustomerPayments={(contract) => {
-          setCustomerPaymentsFilter(contract.id);
-          setIsPaymentsHistoryOpen(true);
-        }}
-      />
+      {isCustomerMapsModalOpen && (
+        <CustomerMapsModal
+          isOpen={isCustomerMapsModalOpen}
+          onClose={() => {
+            setIsCustomerMapsModalOpen(false);
+            setCustomerMapsInitialContract(null);
+            setCustomerMapsAutoDrawRoute(false);
+            setCustomerMapsInitialRepId(null);
+            setCustomerMapsShowOnlineReps(false);
+          }}
+          contracts={contractsWithLiveBalances}
+          customerLists={customerLists}
+          customers={customers}
+          currentRep={currentRep}
+          isAdmin={isAdmin}
+          lang={lang}
+          initialCustomer={customerMapsInitialContract}
+          autoDrawRoute={customerMapsAutoDrawRoute}
+          initialRepId={customerMapsInitialRepId}
+          initialShowOnlineReps={customerMapsShowOnlineReps}
+          reps={reps}
+          onSelectCustomer={(contract) => {
+            setSelectedContract(contract);
+            setIsCustomerMapsModalOpen(false);
+          }}
+          onViewCustomerPayments={(contract) => {
+            setCustomerPaymentsFilter(contract.id);
+            setIsPaymentsHistoryOpen(true);
+          }}
+        />
+      )}
 
 
 

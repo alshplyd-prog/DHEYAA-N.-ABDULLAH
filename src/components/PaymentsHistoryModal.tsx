@@ -6,6 +6,7 @@ import { DEFAULT_DUPLICATE_RECEIPT_WARNING } from '../lib/bluetoothPrinter';
 import { formatPaymentDateTime, formatPaymentTime, getLocalDateString } from '../lib/dateUtils';
 import { normalizeEntityName } from '../lib/nameHelpers';
 import { getPaymentReceiptBalances } from '../lib/paymentCalculator';
+import { registerBackHandler } from '../lib/backButtonManager';
 
 interface PaymentsHistoryModalProps {
   isOpen: boolean;
@@ -71,17 +72,13 @@ export const PaymentsHistoryModal: React.FC<PaymentsHistoryModalProps> = ({
     prevCustomerFilterIdRef.current = customerFilterId;
   }, [isOpen, customerFilterId]);
 
-  // Mobile Back Button / Gesture support (popstate) isolated from date state
+  // Mobile Back Button / Gesture support (LIFO stack)
   useEffect(() => {
     if (!isOpen) return;
-    window.history.pushState({ modal: 'payments_history' }, '');
-    const handlePopState = () => {
+    return registerBackHandler(() => {
       onCloseRef.current?.();
-    };
-    window.addEventListener('popstate', handlePopState);
-    return () => {
-      window.removeEventListener('popstate', handlePopState);
-    };
+      return true;
+    });
   }, [isOpen]);
 
   const [filterListId, setFilterListId] = useState<string>('all');
@@ -98,6 +95,22 @@ export const PaymentsHistoryModal: React.FC<PaymentsHistoryModalProps> = ({
   const [isSavingEdit, setIsSavingEdit] = useState<boolean>(false);
 
   const [deletingPaymentId, setDeletingPaymentId] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!isOpen || !editingPayment) return;
+    return registerBackHandler(() => {
+      setEditingPayment(null);
+      return true;
+    });
+  }, [isOpen, editingPayment]);
+
+  useEffect(() => {
+    if (!isOpen || !deletingPaymentId) return;
+    return registerBackHandler(() => {
+      setDeletingPaymentId(null);
+      return true;
+    });
+  }, [isOpen, deletingPaymentId]);
 
   const [selectedPaymentIds, setSelectedPaymentIds] = useState<string[]>([]);
   const [confirmBulkDelete, setConfirmBulkDelete] = useState<boolean>(false);

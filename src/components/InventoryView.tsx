@@ -1,7 +1,8 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { Package, Plus, Search, Edit3, Trash2, AlertCircle, CheckCircle, Boxes, X } from 'lucide-react';
 import { InventoryItem, Language, SalesRepresentative } from '../types';
 import { ActionMenu } from './ActionMenu';
+import { registerBackHandler } from '../lib/backButtonManager';
 
 interface InventoryViewProps {
   items: InventoryItem[];
@@ -27,6 +28,14 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
   const [searchQuery, setSearchQuery] = useState('');
   const [isAddModalOpen, setIsAddModalOpen] = useState(false);
   const [editingItem, setEditingItem] = useState<InventoryItem | null>(null);
+
+  useEffect(() => {
+    if (!isAddModalOpen) return;
+    return registerBackHandler(() => {
+      setIsAddModalOpen(false);
+      return true;
+    });
+  }, [isAddModalOpen]);
 
   // Form states
   const [name, setName] = useState('');

@@ -8,6 +8,7 @@ import { numberToArabicWords } from '../lib/tafqeet';
 import { getPaymentFormattedDateAndTime, getLocalDateString } from '../lib/dateUtils';
 import { getPaymentReceiptBalances } from '../lib/paymentCalculator';
 import { normalizeEntityName } from '../lib/nameHelpers';
+import { registerBackHandler } from '../lib/backButtonManager';
 
 interface RepsPaymentsSummaryBoxProps {
   currentRep: SalesRepresentative | null;
@@ -71,17 +72,13 @@ export const RepsPaymentsSummaryBox: React.FC<RepsPaymentsSummaryBoxProps> = ({
   const [activePaymentReceipt, setActivePaymentReceipt] = useState<ReceiptData | null>(null);
   const [isPaymentReceiptModalOpen, setIsPaymentReceiptModalOpen] = useState<boolean>(false);
 
-  // Mobile Back Button / popstate handling for rep details modal
+  // Mobile Back Button handling for rep details sub-modal (LIFO stack)
   useEffect(() => {
     if (!selectedRepDetails) return;
-    window.history.pushState({ modal: 'rep_payments_details' }, '');
-    const handlePopState = () => {
+    return registerBackHandler(() => {
       setSelectedRepDetails(null);
-    };
-    window.addEventListener('popstate', handlePopState);
-    return () => {
-      window.removeEventListener('popstate', handlePopState);
-    };
+      return true;
+    });
   }, [selectedRepDetails]);
 
   // Date quick preset handler

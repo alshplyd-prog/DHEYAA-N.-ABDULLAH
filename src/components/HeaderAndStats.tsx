@@ -47,6 +47,7 @@ import { DEFAULT_REPS } from '../data/initialContracts';
 import { reconcileAllLocalWithDatabase } from '../lib/postgresClient';
 import { requestAllBackgroundAndSyncPermissions } from '../lib/offlineQueue';
 import { isAppointmentDueForNotification, requestExternalNotificationPermission, showBrowserNotification, canRepAccessList, resolveEffectiveListId } from '../lib/dateUtils';
+import { registerBackHandler } from '../lib/backButtonManager';
 
 interface AppNotificationItem {
   id: string;
@@ -316,6 +317,38 @@ export const HeaderAndStats: React.FC<HeaderAndStatsProps> = ({
   const [isMyPhotoModalOpen, setIsMyPhotoModalOpen] = useState(false);
   const [isProcessingPhoto, setIsProcessingPhoto] = useState(false);
   const [photoFeedback, setPhotoFeedback] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
+
+  useEffect(() => {
+    if (!isListDropdownOpen) return;
+    return registerBackHandler(() => {
+      setIsListDropdownOpen(false);
+      return true;
+    });
+  }, [isListDropdownOpen]);
+
+  useEffect(() => {
+    if (!isNotificationsOpen) return;
+    return registerBackHandler(() => {
+      setIsNotificationsOpen(false);
+      return true;
+    });
+  }, [isNotificationsOpen]);
+
+  useEffect(() => {
+    if (!isMyPhotoModalOpen) return;
+    return registerBackHandler(() => {
+      setIsMyPhotoModalOpen(false);
+      return true;
+    });
+  }, [isMyPhotoModalOpen]);
+
+  useEffect(() => {
+    if (!quickExcessEdit) return;
+    return registerBackHandler(() => {
+      setQuickExcessEdit(null);
+      return true;
+    });
+  }, [quickExcessEdit]);
 
   // Compress image file to compact data URL
   const compressImage = (file: File, maxSize = 240, quality = 0.82): Promise<string> => {

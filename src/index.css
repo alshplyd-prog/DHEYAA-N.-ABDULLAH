@@ -101,3 +101,22 @@ input[type="date"] {
   border: none !important;
   overflow: visible !important;
 }
+
+/* Smooth scrolling & layout skipping for off-screen customer cards */
+.contract-card-perf {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 235px;
+}
+
+/* Prevent heavy GPU backdrop-filter compositing stutter on mobile touch devices & Android WebView */
+@media (pointer: coarse) {
+  .backdrop-blur-xs,
+  .backdrop-blur-sm,
+  .backdrop-blur-md,
+  .backdrop-blur-lg,
+  .backdrop-blur-xl {
+    -webkit-backdrop-filter: none !important;
+    backdrop-filter: none !important;
+  }
+}
+

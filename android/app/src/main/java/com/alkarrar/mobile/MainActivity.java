@@ -20,6 +20,7 @@ import android.util.Base64;
 import android.util.Log;
 import android.webkit.CookieManager;
 import android.webkit.JavascriptInterface;
+import android.webkit.RenderProcessGoneDetail;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.net.Uri;
@@ -35,6 +36,7 @@ import androidx.core.app.ActivityCompat;
 import androidx.core.content.ContextCompat;
 import androidx.core.content.FileProvider;
 import com.getcapacitor.BridgeActivity;
+import com.getcapacitor.WebViewListener;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
@@ -59,6 +61,7 @@ public class MainActivity extends BridgeActivity {
 
     private BluetoothAdapter bluetoothAdapter;
     private BroadcastReceiver syncReceiver;
+    private boolean webViewInterfaceAttached = false;
 
     @Override
     public void onCreate(Bundle savedInstanceState) {
@@ -267,6 +270,11 @@ public class MainActivity extends BridgeActivity {
             if (getBridge() != null && getBridge().getWebView() != null) {
                 WebView webView = getBridge().getWebView();
                 ForegroundSyncService.setActiveWebView(webView);
+                if (webViewInterfaceAttached) {
+                    return;
+                }
+                webViewInterfaceAttached = true;
+
                 WebSettings settings = webView.getSettings();
                 settings.setJavaScriptEnabled(true);
                 settings.setDomStorageEnabled(true);
@@ -286,6 +294,28 @@ public class MainActivity extends BridgeActivity {
                 PrinterJavascriptInterface nativeInterface = new PrinterJavascriptInterface();
                 webView.addJavascriptInterface(nativeInterface, "AndroidPrinter");
                 webView.addJavascriptInterface(nativeInterface, "AndroidInterface");
+
+                getBridge().addWebViewListener(new WebViewListener() {
+                    @Override
+                    public boolean onRenderProcessGone(final WebView view, RenderProcessGoneDetail detail) {
+                        Log.w(TAG, "WebView render process gone (didCrash=" + (detail != null && detail.didCrash()) + "), recovering...");
+                        runOnUiThread(new Runnable() {
+                            @Override
+                            public void run() {
+                                try {
+                                    if (getBridge() != null && getBridge().getWebView() != null) {
+                                        getBridge().getWebView().reload();
+                                    } else if (view != null) {
+                                        view.reload();
+                                    }
+                                } catch (Throwable e) {
+                                    Log.w(TAG, "WebView recovery reload failed: " + e.getMessage());
+                                }
+                            }
+                        });
+                        return true;
+                    }
+                });
             }
         } catch (Throwable e) {
             Log.w(TAG, "Failed to attach AndroidPrinter JavascriptInterface: " + e.getMessage());

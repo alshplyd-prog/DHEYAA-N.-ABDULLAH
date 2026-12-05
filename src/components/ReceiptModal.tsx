@@ -3,6 +3,7 @@ import { X, CheckCircle, ExternalLink, Download, Copy, Info, FileText, Share2, P
 import { numberToArabicWords } from '../lib/tafqeet';
 import { openThermalPrintWindow, directPrintReceipt, sendToRawBTDirectly, downloadReceiptImage, shareReceiptImage, generateReceiptCanvasDataUrl, sendReceiptToRawBTIntent, sendReceiptPdfToRawBTIntent, downloadReceiptPdf, DEFAULT_DUPLICATE_RECEIPT_WARNING } from '../lib/bluetoothPrinter';
 import { openReceiptPdfWindow } from '../lib/receiptPdf';
+import { registerBackHandler } from '../lib/backButtonManager';
 
 export interface ReceiptData {
   shopTitle?: string;
@@ -38,22 +39,17 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({
 }) => {
   const [imageUrl, setImageUrl] = useState<string>('');
 
-  // Mobile Back Button / Gesture support (popstate)
+  const onCloseRef = React.useRef(onClose);
+  onCloseRef.current = onClose;
+
+  // Mobile Back Button / Gesture support (LIFO stack)
   useEffect(() => {
     if (!isOpen) return;
-
-    window.history.pushState({ modal: 'receipt_modal' }, '');
-
-    const handlePopState = () => {
-      onClose();
-    };
-
-    window.addEventListener('popstate', handlePopState);
-
-    return () => {
-      window.removeEventListener('popstate', handlePopState);
-    };
-  }, [isOpen, onClose]);
+    return registerBackHandler(() => {
+      onCloseRef.current?.();
+      return true;
+    });
+  }, [isOpen]);
 
   useEffect(() => {
     if (isOpen && receipt) {
