@@ -873,6 +873,7 @@ async function checkAndDispatchBackgroundNotifications(serverData, localSnapshot
           body: `"${c.customerName || c.customer_name || 'زبون'}" - القسط: ${instFmt} د.ع - بقيمة (${priceFmt} د.ع) - ${c.itemName || c.item_name || 'مادة'} (${c.repName || c.rep_name || 'المندوب'})`,
           icon: '/pwa-192x192.png',
           badge: '/favicon.png',
+          sound: '/superqi_transfer.wav',
           tag: `sale_${c.id}`,
           vibrate: [200, 100, 200],
           renotify: true,
@@ -881,28 +882,11 @@ async function checkAndDispatchBackgroundNotifications(serverData, localSnapshot
     }
   }
 
-  // B. Installments / Payments -> Anyone who has access to the customer list
+  // B. Installments / Payments notifications disabled per user preference
   if (Array.isArray(serverData.payments)) {
     for (const p of serverData.payments) {
-      if (!p || !p.id || notifiedIds.has(p.id)) continue;
-      newNotifiedIds.push(p.id);
-
-      const amt = Number(p.amountPaid ?? p.amount_paid ?? p.amount ?? 0);
-      if (amt <= 0) continue;
-
-      const effectiveListId = resolveSwListId(p);
-      if (swCanAccessList(effectiveListId, p.listName || p.list_name)) {
-        const pContractId = String(p.contractId || p.contract_id || '').trim();
-        const cName = p.customerName || p.customer_name || (pContractId && contractIdToCustomerName.get(pContractId)) || 'زبون';
-        const rName = p.repName || p.rep_name || 'مندوب';
-        self.registration.showNotification('💰 إشعار تسديد قسط', {
-          body: `تم تسديد مبلغ (${amt.toLocaleString('en-US')} د.ع) للزبون "${cName}" بواسطة (${rName})`,
-          icon: '/pwa-192x192.png',
-          badge: '/favicon.png',
-          tag: `payment_${p.id}`,
-          vibrate: [200, 100, 200],
-          renotify: true,
-        }).catch(() => {});
+      if (p && p.id && !notifiedIds.has(p.id)) {
+        newNotifiedIds.push(p.id);
       }
     }
   }
@@ -923,6 +907,7 @@ async function checkAndDispatchBackgroundNotifications(serverData, localSnapshot
           body: `"${cName}" - بتاريخ ${apptDate}${apptTime ? ` الساعة ${apptTime}` : ''}${apptNote ? ` (${apptNote})` : ''}`,
           icon: '/pwa-192x192.png',
           badge: '/favicon.png',
+          sound: '/superqi_transfer.wav',
           tag: `new_appt_${a.id}`,
           vibrate: [200, 100, 200],
           renotify: true,
@@ -953,6 +938,7 @@ async function checkAndDispatchBackgroundNotifications(serverData, localSnapshot
             body: `دفعة معلقة للزبون "${cName}" تتجاوز المتبقي مضافة بواسطة المندوب ${cRep}`,
             icon: '/pwa-192x192.png',
             badge: '/favicon.png',
+            sound: '/superqi_transfer.wav',
             tag: `conflict_${c.id}_${c.status}`,
             vibrate: [200, 100, 200],
             renotify: true,
@@ -967,6 +953,7 @@ async function checkAndDispatchBackgroundNotifications(serverData, localSnapshot
             body: `تمت تسوية حساب "${cName}" (المقبول: ${accepted.toLocaleString('en-US')} د.ع | الفائض بحوزة ${cRep}: ${excess.toLocaleString('en-US')} د.ع)`,
             icon: '/pwa-192x192.png',
             badge: '/favicon.png',
+            sound: '/superqi_transfer.wav',
             tag: `conflict_${c.id}_${c.status}`,
             vibrate: [200, 100, 200],
             renotify: true,
@@ -976,20 +963,27 @@ async function checkAndDispatchBackgroundNotifications(serverData, localSnapshot
     }
   }
 
-  // E. Debts / Advances / Repayments -> Admin/Unrestricted Supervisor or the representative who owns the debt/repayment
+  // E. Debts / Advances / Repayments -> STRICTLY only the representative/employee who owns the debt/repayment
+  const swEmployees = Array.isArray(serverData.employees) ? serverData.employees : [];
+  const normSwArName = (s) => normSwStr(s).replace(/[إأآ]/g, 'ا').replace(/ة/g, 'ه').replace(/ى/g, 'ي');
   if (Array.isArray(serverData.employeeTransactions)) {
     for (const t of serverData.employeeTransactions) {
       if (!t || !t.id || notifiedIds.has(t.id)) continue;
       newNotifiedIds.push(t.id);
 
-      const empName = t.employeeName || t.employee_name || '';
-      const empId = t.employeeId || t.employee_id || '';
+      const empId = String(t.employeeId || t.employee_id || '').trim();
+      const empRec = swEmployees.find((e) => e && (e.id === empId || e.repId === empId));
+      const empName = t.employeeName || t.employee_name || empRec?.name || '';
+      const linkedRepId = String(empRec?.repId || '').trim();
+      const myRepId = String(currentRep.id || '').trim();
       const isTargetRep = Boolean(
-        isAdminOrUnrestrictedSupervisor ||
-        (empName && currentRep.name && normSwStr(empName) === normSwStr(currentRep.name)) ||
-        empId === currentRep.id ||
-        empId === `rep-emp-${currentRep.id}` ||
-        empId === `rep_${currentRep.id}`
+        (empName && currentRep.name && normSwArName(empName) === normSwArName(currentRep.name)) ||
+        (myRepId && (
+          empId === myRepId ||
+          empId === `rep-emp-${myRepId}` ||
+          empId === `rep_${myRepId}` ||
+          (linkedRepId && linkedRepId === myRepId)
+        ))
       );
 
       if (isTargetRep) {
@@ -999,6 +993,7 @@ async function checkAndDispatchBackgroundNotifications(serverData, localSnapshot
             body: `تم تسجيل سلفة/دين بمبلغ (${amtFmt} د.ع) لـ "${empName || 'الموظف'}"${t.note ? ` - ${t.note}` : ''}`,
             icon: '/pwa-192x192.png',
             badge: '/favicon.png',
+            sound: '/superqi_transfer.wav',
             tag: `emp_debt_${t.id}`,
             vibrate: [200, 100, 200],
             renotify: true,
@@ -1008,6 +1003,7 @@ async function checkAndDispatchBackgroundNotifications(serverData, localSnapshot
             body: `تم تسجيل سداد/راجع دين بمبلغ (${amtFmt} د.ع) من "${empName || 'الموظف'}"${t.note ? ` - ${t.note}` : ''}`,
             icon: '/pwa-192x192.png',
             badge: '/favicon.png',
+            sound: '/superqi_transfer.wav',
             tag: `emp_repay_${t.id}`,
             vibrate: [200, 100, 200],
             renotify: true,
@@ -1103,6 +1099,7 @@ self.addEventListener('message', (event) => {
       body: p.body || '',
       icon: p.icon || '/pwa-192x192.png',
       badge: p.badge || '/favicon.png',
+      sound: p.sound || '/superqi_transfer.wav',
       tag: p.tag || `notif-${Date.now()}`,
       vibrate: p.vibrate || [200, 100, 200],
       data: p.data || {},
@@ -1154,7 +1151,10 @@ async function canShowPushForStoredRep(pushPayloadData) {
     const hasAllLists = isAdmin || allowedArr.includes('all') || (isSupervisor && allowedArr.length === 0);
     const isAdminOrUnrestricted = isAdmin || (isSupervisor && hasAllLists);
 
-    if (meta.type === 'sale' || meta.type === 'payment' || meta.type === 'appointment') {
+    if (meta.type === 'payment') {
+      return false;
+    }
+    if (meta.type === 'sale' || meta.type === 'appointment') {
       if (hasAllLists) return true;
       const listId = meta.listId ? String(meta.listId).trim() : '';
       return Boolean(listId && allowedArr.includes(listId));
@@ -1166,10 +1166,19 @@ async function canShowPushForStoredRep(pushPayloadData) {
       return Boolean(listId && allowedArr.includes(listId));
     }
     if (meta.type === 'debt' || meta.type === 'repay') {
-      if (isAdminOrUnrestricted) return true;
       const normName = (s) => norm(s).replace(/[إأآ]/g, 'ا').replace(/ة/g, 'ه').replace(/ى/g, 'ي');
-      if (meta.targetRepName && rep.name && normName(meta.targetRepName) === normName(rep.name)) return true;
-      if (meta.targetRepId && rep.id && (
+      const snapEmployees = Array.isArray(snap.employees) ? snap.employees : [];
+      const empRec = snapEmployees.find((e) =>
+        e && ((meta.targetRepId && (e.id === meta.targetRepId || e.repId === meta.targetRepId)) ||
+          (meta.targetRepName && e.name && normName(e.name) === normName(meta.targetRepName)))
+      );
+      const ownerName = empRec?.name || meta.targetRepName;
+      const ownerRepId = empRec?.repId || meta.targetRepId;
+      if (ownerName && rep.name && normName(ownerName) === normName(rep.name)) return true;
+      if (rep.id && (
+        ownerRepId === rep.id ||
+        ownerRepId === `rep-emp-${rep.id}` ||
+        ownerRepId === `rep_${rep.id}` ||
         meta.targetRepId === rep.id ||
         meta.targetRepId === `rep-emp-${rep.id}` ||
         meta.targetRepId === `rep_${rep.id}`
@@ -1195,6 +1204,7 @@ self.addEventListener('push', (event) => {
     body: data.body || '',
     icon: data.icon || '/pwa-192x192.png',
     badge: data.badge || '/favicon.png',
+    sound: data.sound || '/superqi_transfer.wav',
     tag: data.tag || `push-${Date.now()}`,
     vibrate: [200, 100, 200],
     data: data.data || {},

@@ -289,6 +289,11 @@ export default function App() {
     customerListsRef.current = customerLists;
   }, [customerLists]);
 
+  const employeesRef = useRef<Employee[]>(employees);
+  useEffect(() => {
+    employeesRef.current = employees;
+  }, [employees]);
+
   const isFirstContractsLoadRef = useRef(true);
   const knownContractIdsRef = useRef<Set<string>>(new Set());
 
@@ -1154,42 +1159,8 @@ export default function App() {
         });
         if (isFirstPaymentsLoadRef.current) {
           isFirstPaymentsLoadRef.current = false;
-          valid.forEach((p) => knownPaymentIdsRef.current.add(p.id));
-        } else {
-          valid.forEach((p) => {
-            if (!knownPaymentIdsRef.current.has(p.id)) {
-              knownPaymentIdsRef.current.add(p.id);
-              const matchedC = (contractsRef.current || []).find((c) =>
-                p.contractId
-                  ? c.id === p.contractId
-                  : Boolean(p.customerName && c.customerName && c.customerName.trim().toLowerCase() === p.customerName.trim().toLowerCase())
-              );
-              const effectiveListId = resolveEffectiveListId(p, contractsRef.current, customerListsRef.current);
-              const effectiveListName = (p as any).listName || matchedC?.listName;
-              const rep = currentRepRef.current;
-              const hasAccess = canRepAccessList(rep, effectiveListId, effectiveListName, customerListsRef.current);
-              if (hasAccess) {
-                const amtVal = Number(p.amountPaid ?? (p as any).amount ?? 0);
-                const amtFmt = amtVal.toLocaleString('en-US');
-                const cName = p.customerName || matchedC?.customerName || 'زبون';
-                const rName = p.repName || matchedC?.repName || 'مندوب';
-                showBrowserNotification(
-                  isArRef.current ? '💰 إشعار تسديد قسط' : '💰 Installment Payment Received',
-                  isArRef.current
-                    ? `تم تسديد مبلغ (${amtFmt} د.ع) للزبون "${cName}" بواسطة (${rName})`
-                    : `Payment of (${amtFmt} IQD) received for "${cName}" by ${rName}`,
-                  {
-                    tag: `payment_${p.id}`,
-                    requiredListId: effectiveListId,
-                    requiredListName: effectiveListName,
-                    enforceListAccess: true,
-                    customerLists: customerListsRef.current,
-                  }
-                );
-              }
-            }
-          });
         }
+        valid.forEach((p) => knownPaymentIdsRef.current.add(p.id));
         setPayments(valid);
       },
       (err) => {
@@ -1318,13 +1289,19 @@ export default function App() {
           if (!knownEmpTxIdsRef.current.has(t.id)) {
             knownEmpTxIdsRef.current.add(t.id);
             const rep = currentRepRef.current;
+            const normAr = (s?: string) =>
+              String(s || '').trim().toLowerCase().replace(/[إأآ]/g, 'ا').replace(/ة/g, 'ه').replace(/ى/g, 'ي');
+            const matchedEmp = (employeesRef.current || []).find(
+              (e) => e && (e.id === t.employeeId || e.repId === t.employeeId)
+            );
+            const ownerName = t.employeeName || matchedEmp?.name || '';
             const isTargetRep = Boolean(
               rep &&
-              (canRepAccessList(rep, undefined, undefined, customerListsRef.current) ||
-                (t.employeeName && rep.name && t.employeeName.trim().toLowerCase() === rep.name.trim().toLowerCase()) ||
+              ((ownerName && rep.name && normAr(ownerName) === normAr(rep.name)) ||
                 t.employeeId === rep.id ||
                 t.employeeId === `rep-emp-${rep.id}` ||
-                t.employeeId === `rep_${rep.id}`)
+                t.employeeId === `rep_${rep.id}` ||
+                (matchedEmp?.repId && matchedEmp.repId === rep.id))
             );
             if (isTargetRep) {
               const amtFmt = Number(t.amount || 0).toLocaleString('en-US');
@@ -1332,16 +1309,16 @@ export default function App() {
                 showBrowserNotification(
                   isArRef.current ? '💸 إشعار دين / سلفة' : '💸 New Debt / Advance',
                   isArRef.current
-                    ? `تم تسجيل سلفة/دين بمبلغ (${amtFmt} د.ع) لـ "${t.employeeName || 'الموظف'}"${t.note ? ` - ${t.note}` : ''}`
-                    : `New debt of (${amtFmt} IQD) for "${t.employeeName}"`,
+                    ? `تم تسجيل سلفة/دين بمبلغ (${amtFmt} د.ع) لـ "${ownerName || 'الموظف'}"${t.note ? ` - ${t.note}` : ''}`
+                    : `New debt of (${amtFmt} IQD) for "${ownerName}"`,
                   { tag: `emp_debt_${t.id}` }
                 );
               } else {
                 showBrowserNotification(
                   isArRef.current ? '💵 إشعار راجع دين' : '💵 Debt Repayment',
                   isArRef.current
-                    ? `تم تسجيل سداد/راجع دين بمبلغ (${amtFmt} د.ع) من "${t.employeeName || 'الموظف'}"${t.note ? ` - ${t.note}` : ''}`
-                    : `Repayment of (${amtFmt} IQD) from "${t.employeeName}"`,
+                    ? `تم تسجيل سداد/راجع دين بمبلغ (${amtFmt} د.ع) من "${ownerName || 'الموظف'}"${t.note ? ` - ${t.note}` : ''}`
+                    : `Repayment of (${amtFmt} IQD) from "${ownerName}"`,
                   { tag: `emp_repay_${t.id}` }
                 );
               }
@@ -2215,20 +2192,6 @@ export default function App() {
         );
         return;
       }
-
-      showBrowserNotification(
-        isAr ? '💰 إشعار تسديد قسط' : '💰 Installment Payment Received',
-        isAr
-          ? `تم تسديد مبلغ (${amount.toLocaleString('en-US')} د.ع) للزبون "${contract.customerName}" بواسطة (${currentRep?.name || 'مندوب'})`
-          : `Payment of (${amount.toLocaleString('en-US')} IQD) recorded for "${contract.customerName}" by ${currentRep?.name || 'Rep'}`,
-        {
-          tag: `payment_${newPaymentId}`,
-          requiredListId: contract.listId,
-          requiredListName: contract.listName,
-          enforceListAccess: true,
-          customerLists,
-        }
-      );
 
       showToast(
         hasGpsLocation
@@ -3700,23 +3663,35 @@ export default function App() {
       knownEmpTxIdsRef.current.add(tempId);
       await processEmployeeDebtTransaction(optimisticTx);
 
-      const amtFmt = Number(amount || 0).toLocaleString('en-US');
-      if (type === 'loan') {
-        showBrowserNotification(
-          isAr ? '💸 إشعار دين جديد' : '💸 New Debt Recorded',
-          isAr
-            ? `تم تسجيل دين بمبلغ (${amtFmt} د.ع) على "${empName}"${note ? ` (${note})` : ''} بواسطة ${currentRep?.name || 'الإدارة'}`
-            : `New loan/debt of (${amtFmt} IQD) recorded for "${empName}"`,
-          { tag: `emp_debt_${optimisticTx.id}` }
-        );
-      } else {
-        showBrowserNotification(
-          isAr ? '💵 إشعار راجع دين' : '💵 Debt Repayment Recorded',
-          isAr
-            ? `تم تسجيل راجع دين بمبلغ (${amtFmt} د.ع) من "${empName}"${note ? ` (${note})` : ''} بواسطة ${currentRep?.name || 'الإدارة'}`
-            : `Repayment of (${amtFmt} IQD) recorded from "${empName}"`,
-          { tag: `emp_repay_${optimisticTx.id}` }
-        );
+      const normAr = (s?: string) =>
+        String(s || '').trim().toLowerCase().replace(/[إأآ]/g, 'ا').replace(/ة/g, 'ه').replace(/ى/g, 'ي');
+      const isAccountOwner = Boolean(
+        currentRep &&
+        ((empName && currentRep.name && normAr(empName) === normAr(currentRep.name)) ||
+          employee.id === currentRep.id ||
+          employee.id === `rep-emp-${currentRep.id}` ||
+          employee.id === `rep_${currentRep.id}` ||
+          (employee.repId && employee.repId === currentRep.id))
+      );
+      if (isAccountOwner) {
+        const amtFmt = Number(amount || 0).toLocaleString('en-US');
+        if (type === 'loan') {
+          showBrowserNotification(
+            isAr ? '💸 إشعار دين جديد' : '💸 New Debt Recorded',
+            isAr
+              ? `تم تسجيل دين بمبلغ (${amtFmt} د.ع) على "${empName}"${note ? ` (${note})` : ''} بواسطة ${currentRep?.name || 'الإدارة'}`
+              : `New loan/debt of (${amtFmt} IQD) recorded for "${empName}"`,
+            { tag: `emp_debt_${optimisticTx.id}` }
+          );
+        } else {
+          showBrowserNotification(
+            isAr ? '💵 إشعار راجع دين' : '💵 Debt Repayment Recorded',
+            isAr
+              ? `تم تسجيل راجع دين بمبلغ (${amtFmt} د.ع) من "${empName}"${note ? ` (${note})` : ''} بواسطة ${currentRep?.name || 'الإدارة'}`
+              : `Repayment of (${amtFmt} IQD) recorded from "${empName}"`,
+            { tag: `emp_repay_${optimisticTx.id}` }
+          );
+        }
       }
 
       showToast(

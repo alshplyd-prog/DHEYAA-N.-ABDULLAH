@@ -28,6 +28,7 @@ import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.content.SharedPreferences;
+import android.media.AudioAttributes;
 import androidx.core.app.NotificationCompat;
 import androidx.core.app.NotificationManagerCompat;
 import androidx.core.app.ActivityCompat;
@@ -52,7 +53,8 @@ public class MainActivity extends BridgeActivity {
     private static final String TAG = "AlkarrarNativeBT";
     private static final UUID SPP_UUID = UUID.fromString("00001101-0000-1000-8000-00805F9B34FB");
     private static final int PERMISSION_REQUEST_CODE = 404;
-    private static final String MAIN_NOTIF_CHANNEL_ID = "alkarrar_main_channel";
+    private static final String MAIN_NOTIF_CHANNEL_ID = "alkarrar_main_channel_v2";
+    private static final String LEGACY_MAIN_NOTIF_CHANNEL_ID = "alkarrar_main_channel";
     private static final AtomicInteger notifIdCounter = new AtomicInteger(2000);
 
     private BluetoothAdapter bluetoothAdapter;
@@ -138,12 +140,21 @@ public class MainActivity extends BridgeActivity {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 NotificationManager manager = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
                 if (manager != null) {
+                    try {
+                        manager.deleteNotificationChannel(LEGACY_MAIN_NOTIF_CHANNEL_ID);
+                    } catch (Throwable ignored) {}
+                    Uri soundUri = Uri.parse("android.resource://" + getPackageName() + "/" + R.raw.superqi_transfer);
+                    AudioAttributes audioAttributes = new AudioAttributes.Builder()
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                        .setUsage(AudioAttributes.USAGE_NOTIFICATION)
+                        .build();
                     NotificationChannel channel = new NotificationChannel(
                         MAIN_NOTIF_CHANNEL_ID,
                         "تنبيهات الكرار للتقسيط",
                         NotificationManager.IMPORTANCE_HIGH
                     );
-                    channel.setDescription("إشعارات وتنبيهات المبيعات والمواعيد والتعارضات المالية والتسديدات");
+                    channel.setDescription("إشعارات وتنبيهات المبيعات والمواعيد والتعارضات المالية والديون");
+                    channel.setSound(soundUri, audioAttributes);
                     channel.enableVibration(true);
                     channel.enableLights(true);
                     channel.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
@@ -652,6 +663,7 @@ public class MainActivity extends BridgeActivity {
                 String safeTitle = (title != null && !title.trim().isEmpty()) ? title : "الكرار للتقسيط";
                 String safeBody = body != null ? body : "";
 
+                Uri soundUri = Uri.parse("android.resource://" + getPackageName() + "/" + R.raw.superqi_transfer);
                 NotificationCompat.Builder builder = new NotificationCompat.Builder(MainActivity.this, MAIN_NOTIF_CHANNEL_ID)
                     .setContentTitle(safeTitle)
                     .setContentText(safeBody)
@@ -661,7 +673,8 @@ public class MainActivity extends BridgeActivity {
                     .setPriority(NotificationCompat.PRIORITY_HIGH)
                     .setCategory(NotificationCompat.CATEGORY_MESSAGE)
                     .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
-                    .setDefaults(Notification.DEFAULT_ALL)
+                    .setSound(soundUri)
+                    .setDefaults(Notification.DEFAULT_VIBRATE | Notification.DEFAULT_LIGHTS)
                     .setContentIntent(pendingIntent);
 
                 manager.notify(notifId, builder.build());

@@ -338,6 +338,48 @@ export function formatZeroBalanceCountdown(
 
 
 let lastNotificationSoundTime = 0;
+let cachedTransferAudio: HTMLAudioElement | null = null;
+
+function playSynthesizedTransferChimeFallback() {
+  try {
+    const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
+    if (!AudioCtx) return;
+    const audioCtx = new AudioCtx();
+    const notes = [
+      { start: 0.0, freq: 783.99, dur: 0.22, gain: 0.28 },   // G5
+      { start: 0.09, freq: 987.77, dur: 0.24, gain: 0.30 },  // B5
+      { start: 0.18, freq: 1174.66, dur: 0.28, gain: 0.32 }, // D6
+      { start: 0.27, freq: 1567.98, dur: 0.62, gain: 0.38 }, // G6
+    ];
+    const baseTime = audioCtx.currentTime;
+    for (const n of notes) {
+      const osc = audioCtx.createOscillator();
+      const osc2 = audioCtx.createOscillator();
+      const gain = audioCtx.createGain();
+      osc.type = 'sine';
+      osc2.type = 'triangle';
+      osc.frequency.setValueAtTime(n.freq, baseTime + n.start);
+      osc2.frequency.setValueAtTime(n.freq * 2, baseTime + n.start);
+      const gain2 = audioCtx.createGain();
+      gain2.gain.setValueAtTime(0.18, baseTime + n.start);
+
+      gain.gain.setValueAtTime(0.001, baseTime + n.start);
+      gain.gain.linearRampToValueAtTime(n.gain, baseTime + n.start + 0.006);
+      gain.gain.exponentialRampToValueAtTime(0.001, baseTime + n.start + n.dur);
+
+      osc.connect(gain);
+      osc2.connect(gain2);
+      gain2.connect(gain);
+      gain.connect(audioCtx.destination);
+      osc.start(baseTime + n.start);
+      osc2.start(baseTime + n.start);
+      osc.stop(baseTime + n.start + n.dur + 0.02);
+      osc2.stop(baseTime + n.start + n.dur + 0.02);
+    }
+  } catch (e) {
+    // Ignore audio errors
+  }
+}
 
 export function playNotificationSound() {
   try {
@@ -348,18 +390,27 @@ export function playNotificationSound() {
     }
     lastNotificationSoundTime = now;
 
-    const audioCtx = new (window.AudioContext || (window as any).webkitAudioContext)();
-    const osc = audioCtx.createOscillator();
-    const gain = audioCtx.createGain();
-    osc.type = 'sine';
-    osc.frequency.setValueAtTime(587.33, audioCtx.currentTime); // D5
-    osc.frequency.setValueAtTime(880, audioCtx.currentTime + 0.15); // A5
-    gain.gain.setValueAtTime(0.3, audioCtx.currentTime);
-    gain.gain.exponentialRampToValueAtTime(0.01, audioCtx.currentTime + 0.4);
-    osc.connect(gain);
-    gain.connect(audioCtx.destination);
-    osc.start();
-    osc.stop(audioCtx.currentTime + 0.4);
+    if (typeof Audio !== 'undefined') {
+      try {
+        if (!cachedTransferAudio) {
+          cachedTransferAudio = new Audio('/superqi_transfer.wav');
+          cachedTransferAudio.preload = 'auto';
+        }
+        cachedTransferAudio.currentTime = 0;
+        cachedTransferAudio.volume = 1.0;
+        const playPromise = cachedTransferAudio.play();
+        if (playPromise && typeof playPromise.catch === 'function') {
+          playPromise.catch(() => {
+            playSynthesizedTransferChimeFallback();
+          });
+        }
+        return;
+      } catch (audioErr) {
+        // Fallback to Web Audio synthesis below
+      }
+    }
+
+    playSynthesizedTransferChimeFallback();
   } catch (e) {
     // Ignore audio errors
   }

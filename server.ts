@@ -1466,11 +1466,13 @@ export async function broadcastPushNotification(options: {
   data?: any;
 }) {
   const { title, body, tag, type, listId, targetRepId, targetRepName, broadcastAll, data } = options;
+  if (type === 'payment') return;
   if (!vapidKeys.publicKey || !vapidKeys.privateKey) return;
   const subs = Array.from(pushSubsCache.values());
   if (subs.length === 0) return;
 
   const liveReps = fileDb.get<any>("reps") || [];
+  const liveEmployees = fileDb.get<any>("employees") || [];
 
   const payloadString = JSON.stringify({
     title,
@@ -1504,6 +1506,21 @@ export async function broadcastPushNotification(options: {
     return [];
   };
 
+  const normArName = (s: string | undefined | null) =>
+    String(s || '').trim().toLowerCase().replace(/[إأآ]/g, 'ا').replace(/ة/g, 'ه').replace(/ى/g, 'ي');
+
+  // Resolve linked employee record for debt/repay owner matching
+  const matchedTargetEmp = (type === 'debt' || type === 'repay')
+    ? liveEmployees.find((e: any) =>
+        e && (
+          (targetRepId && (e.id === targetRepId || e.repId === targetRepId)) ||
+          (targetRepName && e.name && normArName(e.name) === normArName(targetRepName))
+        )
+      )
+    : null;
+  const resolvedOwnerRepId = matchedTargetEmp?.repId || targetRepId || '';
+  const resolvedOwnerName = matchedTargetEmp?.name || targetRepName || '';
+
   const promises = subs.map(async (sub) => {
     if (!sub.role && !sub.repId && !sub.repName) return;
 
@@ -1519,12 +1536,11 @@ export async function broadcastPushNotification(options: {
     const isAdmin = effectiveRole === 'admin' || sub.repId === 'rep-1' || Boolean(sub.repName && sub.repName.includes('ضياء'));
     const isSupervisor = effectiveRole === 'supervisor';
     const hasAllLists = isAdmin || allowedArr.includes('all') || (isSupervisor && allowedArr.length === 0);
-    const isAdminOrUnrestrictedSupervisor = isAdmin || (isSupervisor && hasAllLists);
     const hasListAccess = Boolean(hasAllLists || (listId && allowedArr.includes(String(listId).trim())));
 
     if (!broadcastAll) {
-      // 1. Sales & Payments & Appointments: Anyone who has access to the customer list
-      if (type === 'sale' || type === 'payment' || type === 'appointment') {
+      // 1. Sales & Appointments: Anyone who has access to the customer list
+      if (type === 'sale' || type === 'appointment') {
         if (!hasListAccess) return;
       }
       // 2. Payment Conflicts: Admin/unrestricted supervisor, or assigned rep, or anyone with access to the list
@@ -1532,19 +1548,26 @@ export async function broadcastPushNotification(options: {
         const isAssigned = Boolean(targetRepName && sub.repName && normRep(targetRepName) === normRep(sub.repName));
         if (!isAssigned && !hasListAccess) return;
       }
-      // 3. Debts and Return of Debt: Admin/unrestricted supervisor or the representative who owns the debt/repayment
+      // 3. Debts and Return of Debt: STRICTLY only the representative/employee who owns the account
       else if (type === 'debt' || type === 'repay') {
-        const normTarget = (targetRepName || '').trim().toLowerCase().replace(/[إأآ]/g, 'ا').replace(/ة/g, 'ه').replace(/ى/g, 'ي');
-        const normSub = (sub.repName || '').trim().toLowerCase().replace(/[إأآ]/g, 'ا').replace(/ة/g, 'ه').replace(/ى/g, 'ي');
+        const normTarget = normArName(resolvedOwnerName);
+        const normSub = normArName(sub.repName);
+        const subId = String(sub.repId || '').trim();
+        const tId = String(resolvedOwnerRepId || '').trim();
+        const rawEmpId = String(targetRepId || '').trim();
         const isOwner = Boolean(
-          isAdminOrUnrestrictedSupervisor ||
-          (normTarget && normSub && (normTarget === normSub || normSub.includes(normTarget) || normTarget.includes(normSub))) ||
-          (targetRepId && sub.repId && (
-            targetRepId === sub.repId ||
-            targetRepId === `rep-emp-${sub.repId}` ||
-            targetRepId === `rep_${sub.repId}` ||
-            sub.repId === `rep-emp-${targetRepId}` ||
-            sub.repId === `rep_${targetRepId}`
+          (normTarget && normSub && normTarget === normSub) ||
+          (subId && tId && (
+            tId === subId ||
+            tId === `rep-emp-${subId}` ||
+            tId === `rep_${subId}` ||
+            subId === `rep-emp-${tId}` ||
+            subId === `rep_${tId}`
+          )) ||
+          (subId && rawEmpId && (
+            rawEmpId === subId ||
+            rawEmpId === `rep-emp-${subId}` ||
+            rawEmpId === `rep_${subId}`
           ))
         );
         if (!isOwner) return;
@@ -4652,23 +4675,6 @@ async function startServer() {
 
       bumpSyncVersion();
 
-      // Broadcast external push notification for new payment
-      try {
-        const payListId = await resolvePushListId(contractId, customerName, p.listId || p.list_id, p.listName || p.list_name);
-        if (!customerName && contractId && isPgConfigured()) {
-          const rows = await executePg("SELECT customer_name FROM sales WHERE id = $1 LIMIT 1", [contractId]).catch(() => []);
-          if (rows && rows.length > 0 && rows[0].customer_name) customerName = rows[0].customer_name;
-        }
-        const amtFmt = amountVal.toLocaleString('en-US');
-        broadcastPushNotification({
-          title: '💰 إشعار تسديد قسط',
-          body: `تم تسديد مبلغ (${amtFmt} د.ع) للزبون "${customerName || 'زبون'}" بواسطة (${repName || 'مندوب'})`,
-          tag: `payment_${id}`,
-          type: 'payment',
-          listId: payListId,
-        }).catch(() => {});
-      } catch (e) {}
-
       res.json({ success: true, payment: saved });
     } catch (err: any) {
       res.status(500).json({ error: err.message });
@@ -6687,9 +6693,12 @@ async function startServer() {
         [id, saved.employeeId, saved.fundId, saved.type, saved.amount, saved.notes, saved.notes, saved.repName, saved.createdAt]
       );
 
+      const empRecord = (fileDb.get<any>("employees") || []).find(
+        (e: any) => e && (e.id === saved.employeeId || e.repId === saved.employeeId)
+      );
       const isLoan = saved.type === 'loan' || (saved.type as string) === 'debt' || (saved.type as string) === 'سلفة' || (saved.type as string) === 'دين';
       const amount = Number(saved.amount) || 0;
-      const empName = et.employeeName || saved.repName || 'الموظف';
+      const empName = et.employeeName || empRecord?.name || saved.repName || 'الموظف';
       const ftId = `ft_emp_${id}`;
       const ftType = isLoan ? 'employee_loan' : 'employee_repay';
       const ftNote = isLoan
@@ -6728,7 +6737,7 @@ async function startServer() {
           : `تم تسجيل راجع دين بمبلغ (${amtFmt} د.ع) من "${empName}"${saved.notes ? ` (${saved.notes})` : ''} بواسطة ${saved.repName || 'الإدارة'}`,
         tag: `emp_${isLoan ? 'debt' : 'repay'}_${saved.id}`,
         type: isLoan ? 'debt' : 'repay',
-        targetRepId: saved.employeeId,
+        targetRepId: empRecord?.repId || saved.employeeId,
         targetRepName: empName,
       }).catch(() => {});
 
@@ -8410,19 +8419,6 @@ async function startServer() {
             await syncContractBalancesInPgAndFileDb([cId]);
           }
 
-          if (!alreadyExistedPayment) {
-            const payListId = await resolvePushListId(cId, cName, payload.listId || payload.list_id, payload.listName || payload.list_name);
-            const matchedC = cId ? (fileDb.get<any>("contracts") || []).find((x: any) => x.id === cId) : null;
-            const amtFmt = amt.toLocaleString('en-US');
-            broadcastPushNotification({
-              title: '💰 إشعار تسديد قسط',
-              body: `تم تسديد مبلغ (${amtFmt} د.ع) للزبون "${cName || matchedC?.customerName || 'زبون'}" بواسطة (${rName || 'مندوب'})`,
-              tag: `payment_${saved.id}`,
-              type: 'payment',
-              listId: payListId,
-            }).catch(() => {});
-          }
-
           return true;
         }
 
@@ -9079,7 +9075,10 @@ async function startServer() {
           const notes = payload.notes || payload.note || '';
           const txDate = payload.date || payload.createdAt?.split('T')[0] || new Date().toISOString().split('T')[0];
           const createdAt = payload.createdAt || payload.created_at || new Date().toISOString();
-          const empName = payload.employeeName || payload.employee_name || repName || 'الموظف';
+          const empRecord = (fileDb.get<any>("employees") || []).find(
+            (e: any) => e && (e.id === empId || e.repId === empId)
+          );
+          const empName = payload.employeeName || payload.employee_name || empRecord?.name || repName || 'الموظف';
           const isLoan = type === 'loan' || (type as string) === 'debt' || (type as string) === 'سلفة' || (type as string) === 'دين';
 
           const saved = fileDb.upsert("employee_transactions", {
@@ -9148,7 +9147,7 @@ async function startServer() {
                 : `تم تسجيل راجع دين بمبلغ (${amtFmt} د.ع) من "${empName}"${notes ? ` (${notes})` : ''} بواسطة ${payload.recordedBy || repName || 'الإدارة'}`,
               tag: `emp_${isLoan ? 'debt' : 'repay'}_${id}`,
               type: isLoan ? 'debt' : 'repay',
-              targetRepId: empId,
+              targetRepId: empRecord?.repId || empId,
               targetRepName: empName,
             }).catch(() => {});
           }
@@ -9843,18 +9842,6 @@ async function startServer() {
             if (act?.id) processedIds.push(act.id);
           }
         } else if (dedupedPaymentRows.length > 0) {
-          let existingPaySet = new Set<string>(
-            (fileDb.get<any>("payments") || []).map((x: any) => String(x?.id || ''))
-          );
-          if (isPgConfigured()) {
-            const pIds = dedupedPaymentRows.map((r) => r.id);
-            const exRows = await executePg(`SELECT id FROM payments WHERE id = ANY($1)`, [pIds]).catch(() => []);
-            if (Array.isArray(exRows)) {
-              existingPaySet = new Set(exRows.map((x: any) => String(x.id)));
-            }
-          }
-          const newlyInsertedPayments = dedupedPaymentRows.filter((r) => r.amount > 0 && !existingPaySet.has(r.id));
-
           try {
             await executePg(`
               INSERT INTO payments (
@@ -9913,18 +9900,6 @@ async function startServer() {
                   ).catch(() => {});
                 }
               }
-            }
-
-            for (const row of newlyInsertedPayments.slice(0, 15)) {
-              const pListId = await resolvePushListId(row.contract_id, row.customer_name);
-              const amtFmt = Number(row.amount || 0).toLocaleString('en-US');
-              broadcastPushNotification({
-                title: '💰 إشعار تسديد قسط',
-                body: `تم تسديد مبلغ (${amtFmt} د.ع) للزبون "${row.customer_name || 'زبون'}" بواسطة (${row.rep_name || 'مندوب'})`,
-                tag: `payment_${row.id}`,
-                type: 'payment',
-                listId: pListId,
-              }).catch(() => {});
             }
 
             for (const act of paymentActions) {
@@ -10668,18 +10643,6 @@ async function startServer() {
         const dedupedPaymentRows = Array.from(uniquePaymentRowsMap.values());
 
         if (dedupedPaymentRows.length > 0) {
-          let existingPaySet = new Set<string>(
-            (fileDb.get<any>("payments") || []).map((x: any) => String(x?.id || ''))
-          );
-          if (isPgConfigured()) {
-            const pIds = dedupedPaymentRows.map((r) => r.id);
-            const exRows = await executePg(`SELECT id FROM payments WHERE id = ANY($1)`, [pIds]).catch(() => []);
-            if (Array.isArray(exRows)) {
-              existingPaySet = new Set(exRows.map((x: any) => String(x.id)));
-            }
-          }
-          const newlyInsertedPayments = dedupedPaymentRows.filter((r) => r.amount > 0 && !existingPaySet.has(r.id));
-
           try {
             await executePg(`
               INSERT INTO payments (
@@ -10738,18 +10701,6 @@ async function startServer() {
                   ).catch(() => {});
                 }
               }
-            }
-
-            for (const row of newlyInsertedPayments.slice(0, 15)) {
-              const pListId = await resolvePushListId(row.contract_id, row.customer_name);
-              const amtFmt = Number(row.amount || 0).toLocaleString('en-US');
-              broadcastPushNotification({
-                title: '💰 إشعار تسديد قسط',
-                body: `تم تسديد مبلغ (${amtFmt} د.ع) للزبون "${row.customer_name || 'زبون'}" بواسطة (${row.rep_name || 'مندوب'})`,
-                tag: `payment_${row.id}`,
-                type: 'payment',
-                listId: pListId,
-              }).catch(() => {});
             }
 
             for (const act of paymentActions) {

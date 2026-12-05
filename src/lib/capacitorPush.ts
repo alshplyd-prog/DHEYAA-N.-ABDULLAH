@@ -8,7 +8,7 @@ export interface PushNotificationPayload {
   data?: any;
 }
 
-const CHANNEL_ID = 'alkarrar_main_channel';
+const CHANNEL_ID = 'alkarrar_main_channel_v2';
 let isChannelCreated = false;
 let isListenerRegistered = false;
 const notifiedTagsCache = new Map<string, number>();
@@ -31,12 +31,14 @@ export async function initCapacitorPush(
       // 1. Create Android Notification Channel with high importance for lock screen & banner alerts
       if (!isChannelCreated) {
         try {
+          await LocalNotifications.deleteChannel({ id: 'alkarrar_main_channel' }).catch(() => {});
           await LocalNotifications.createChannel({
             id: CHANNEL_ID,
             name: 'تنبيهات الكرار للتقسيط',
-            description: 'إشعارات وتنبيهات المبيعات والمواعيد والتعارضات المالية والتسديدات',
+            description: 'إشعارات وتنبيهات المبيعات والمواعيد والتعارضات المالية والديون',
             importance: 5, // High importance (heads-up banner and sound on lockscreen)
             visibility: 1, // Public visibility (shows on lockscreen)
+            sound: 'superqi_transfer.wav',
             vibration: true,
             lights: true,
             lightColor: '#0d9488',
@@ -282,12 +284,14 @@ export async function sendExternalNotification(
       try {
         if (!isChannelCreated) {
           try {
+            await LocalNotifications.deleteChannel({ id: 'alkarrar_main_channel' }).catch(() => {});
             await LocalNotifications.createChannel({
               id: CHANNEL_ID,
               name: 'تنبيهات الكرار للتقسيط',
-              description: 'إشعارات وتنبيهات المبيعات والمواعيد والتعارضات المالية والتسديدات',
+              description: 'إشعارات وتنبيهات المبيعات والمواعيد والتعارضات المالية والديون',
               importance: 5,
               visibility: 1,
+              sound: 'superqi_transfer.wav',
               vibration: true,
               lights: true,
               lightColor: '#0d9488',
@@ -304,6 +308,7 @@ export async function sendExternalNotification(
               title: title || 'الكرار للتقسيط',
               body: body || '',
               channelId: CHANNEL_ID,
+              sound: 'superqi_transfer.wav',
               smallIcon: 'ic_launcher',
               iconColor: '#0d9488',
               schedule: { at: new Date(Date.now() + 50) }, // Schedule immediately

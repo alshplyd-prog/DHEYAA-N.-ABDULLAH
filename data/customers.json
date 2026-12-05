@@ -34,6 +34,23 @@
     "location_updated_at": "2026-10-10T08:37:31.046Z"
   },
   {
+    "id": "cust-2KfYrdmF2K8gINix2KfYttmKINi52KjZitiv",
+    "name": "احمد  راضي عبيد",
+    "phone": "07838207003",
+    "address": "",
+    "listId": "list_1789987255564_y9e1d",
+    "listName": "ماهر 1",
+    "status": "active",
+    "totalPurchases": 4200000,
+    "totalPaid": 0,
+    "remainingBalance": 4200000,
+    "sales_count": 1,
+    "latitude": null,
+    "longitude": null,
+    "location_address": "",
+    "location_updated_at": null
+  },
+  {
     "id": "cust-2KfYrdmF2K8g2K3Ys9mGINi52KjZitiv",
     "name": "احمد حسن عبيد",
     "phone": "07801256895",
@@ -66,6 +83,23 @@
     "longitude": 44.9657083,
     "location_address": "",
     "location_updated_at": "2026-11-10T15:23:17.212Z"
+  },
+  {
+    "id": "cust-2KfYrdmF2K8g2YXYrdmF2K8g2LnZhNmK",
+    "name": "احمد محمد علي",
+    "phone": "07800000000",
+    "address": "",
+    "listId": "list-4",
+    "listName": "القائمة الاولى",
+    "status": "active",
+    "totalPurchases": 170000,
+    "totalPaid": 113500,
+    "remainingBalance": 56500,
+    "sales_count": 1,
+    "latitude": 31.9637218,
+    "longitude": 44.6099009,
+    "location_address": "موقع تسديد (2026-12-05)",
+    "location_updated_at": "2026-12-05T12:40:56.653Z"
   },
   {
     "id": "cust-2KfZhdmK2LEg2KfYrdmF2K8g2YrYrdmK2Yk",
@@ -399,8 +433,8 @@
     "listName": "هيثم",
     "status": "active",
     "totalPurchases": 980000,
-    "totalPaid": 240000,
-    "remainingBalance": 740000,
+    "totalPaid": 260000,
+    "remainingBalance": 720000,
     "sales_count": 1,
     "latitude": 31.9829403,
     "longitude": 44.9213836,
@@ -797,23 +831,6 @@
     "longitude": 44.9657083,
     "location_address": "",
     "location_updated_at": "2026-10-17T14:46:11.650Z"
-  },
-  {
-    "id": "cust-2YPZhdin2YQg2YXYrdmF2K8g2LnZhNmK",
-    "name": "كمال محمد علي",
-    "phone": "07800000000",
-    "address": "",
-    "listId": "list-4",
-    "listName": "القائمة الاولى",
-    "status": "active",
-    "totalPurchases": 350000,
-    "totalPaid": 24000,
-    "remainingBalance": 326000,
-    "sales_count": 1,
-    "latitude": 31.96370798630423,
-    "longitude": 44.6098373642166,
-    "location_address": "موقع تسديد (2026-12-05)",
-    "location_updated_at": "2026-12-05T07:33:10.871Z"
   },
   {
     "id": "cust-2YTZitirINi12K/Yp9mFINit2LPZitmG",

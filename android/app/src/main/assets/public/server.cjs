@@ -3417,10 +3417,12 @@ async function resolvePushListId(contractId, customerName, explicitListId, expli
 }
 async function broadcastPushNotification(options) {
   const { title, body, tag, type, listId, targetRepId, targetRepName, broadcastAll, data } = options;
+  if (type === "payment") return;
   if (!vapidKeys.publicKey || !vapidKeys.privateKey) return;
   const subs = Array.from(pushSubsCache.values());
   if (subs.length === 0) return;
   const liveReps = fileDb.get("reps") || [];
+  const liveEmployees = fileDb.get("employees") || [];
   const payloadString = JSON.stringify({
     title,
     body,
@@ -3452,6 +3454,12 @@ async function broadcastPushNotification(options) {
     }
     return [];
   };
+  const normArName = (s) => String(s || "").trim().toLowerCase().replace(/[إأآ]/g, "\u0627").replace(/ة/g, "\u0647").replace(/ى/g, "\u064A");
+  const matchedTargetEmp = type === "debt" || type === "repay" ? liveEmployees.find(
+    (e) => e && (targetRepId && (e.id === targetRepId || e.repId === targetRepId) || targetRepName && e.name && normArName(e.name) === normArName(targetRepName))
+  ) : null;
+  const resolvedOwnerRepId = matchedTargetEmp?.repId || targetRepId || "";
+  const resolvedOwnerName = matchedTargetEmp?.name || targetRepName || "";
   const promises = subs.map(async (sub) => {
     if (!sub.role && !sub.repId && !sub.repName) return;
     const normRep = (s) => String(s || "").trim().toLowerCase();
@@ -3464,19 +3472,21 @@ async function broadcastPushNotification(options) {
     const isAdmin = effectiveRole === "admin" || sub.repId === "rep-1" || Boolean(sub.repName && sub.repName.includes("\u0636\u064A\u0627\u0621"));
     const isSupervisor = effectiveRole === "supervisor";
     const hasAllLists = isAdmin || allowedArr.includes("all") || isSupervisor && allowedArr.length === 0;
-    const isAdminOrUnrestrictedSupervisor = isAdmin || isSupervisor && hasAllLists;
     const hasListAccess = Boolean(hasAllLists || listId && allowedArr.includes(String(listId).trim()));
     if (!broadcastAll) {
-      if (type === "sale" || type === "payment" || type === "appointment") {
+      if (type === "sale" || type === "appointment") {
         if (!hasListAccess) return;
       } else if (type === "conflict") {
         const isAssigned = Boolean(targetRepName && sub.repName && normRep(targetRepName) === normRep(sub.repName));
         if (!isAssigned && !hasListAccess) return;
       } else if (type === "debt" || type === "repay") {
-        const normTarget = (targetRepName || "").trim().toLowerCase().replace(/[إأآ]/g, "\u0627").replace(/ة/g, "\u0647").replace(/ى/g, "\u064A");
-        const normSub = (sub.repName || "").trim().toLowerCase().replace(/[إأآ]/g, "\u0627").replace(/ة/g, "\u0647").replace(/ى/g, "\u064A");
+        const normTarget = normArName(resolvedOwnerName);
+        const normSub = normArName(sub.repName);
+        const subId = String(sub.repId || "").trim();
+        const tId = String(resolvedOwnerRepId || "").trim();
+        const rawEmpId = String(targetRepId || "").trim();
         const isOwner = Boolean(
-          isAdminOrUnrestrictedSupervisor || normTarget && normSub && (normTarget === normSub || normSub.includes(normTarget) || normTarget.includes(normSub)) || targetRepId && sub.repId && (targetRepId === sub.repId || targetRepId === `rep-emp-${sub.repId}` || targetRepId === `rep_${sub.repId}` || sub.repId === `rep-emp-${targetRepId}` || sub.repId === `rep_${targetRepId}`)
+          normTarget && normSub && normTarget === normSub || subId && tId && (tId === subId || tId === `rep-emp-${subId}` || tId === `rep_${subId}` || subId === `rep-emp-${tId}` || subId === `rep_${tId}`) || subId && rawEmpId && (rawEmpId === subId || rawEmpId === `rep-emp-${subId}` || rawEmpId === `rep_${subId}`)
         );
         if (!isOwner) return;
       }
@@ -6317,23 +6327,6 @@ async function startServer() {
       }
       await syncContractBalancesInPgAndFileDb(contractId ? [contractId] : void 0);
       bumpSyncVersion();
-      try {
-        const payListId = await resolvePushListId(contractId, customerName, p.listId || p.list_id, p.listName || p.list_name);
-        if (!customerName && contractId && isPgConfigured()) {
-          const rows = await executePg("SELECT customer_name FROM sales WHERE id = $1 LIMIT 1", [contractId]).catch(() => []);
-          if (rows && rows.length > 0 && rows[0].customer_name) customerName = rows[0].customer_name;
-        }
-        const amtFmt = amountVal.toLocaleString("en-US");
-        broadcastPushNotification({
-          title: "\u{1F4B0} \u0625\u0634\u0639\u0627\u0631 \u062A\u0633\u062F\u064A\u062F \u0642\u0633\u0637",
-          body: `\u062A\u0645 \u062A\u0633\u062F\u064A\u062F \u0645\u0628\u0644\u063A (${amtFmt} \u062F.\u0639) \u0644\u0644\u0632\u0628\u0648\u0646 "${customerName || "\u0632\u0628\u0648\u0646"}" \u0628\u0648\u0627\u0633\u0637\u0629 (${repName || "\u0645\u0646\u062F\u0648\u0628"})`,
-          tag: `payment_${id}`,
-          type: "payment",
-          listId: payListId
-        }).catch(() => {
-        });
-      } catch (e) {
-      }
       res.json({ success: true, payment: saved });
     } catch (err) {
       res.status(500).json({ error: err.message });
@@ -8208,9 +8201,12 @@ async function startServer() {
            amount = EXCLUDED.amount, type = EXCLUDED.type, notes = EXCLUDED.notes, fund_id = EXCLUDED.fund_id`,
         [id, saved.employeeId, saved.fundId, saved.type, saved.amount, saved.notes, saved.notes, saved.repName, saved.createdAt]
       );
+      const empRecord = (fileDb.get("employees") || []).find(
+        (e) => e && (e.id === saved.employeeId || e.repId === saved.employeeId)
+      );
       const isLoan = saved.type === "loan" || saved.type === "debt" || saved.type === "\u0633\u0644\u0641\u0629" || saved.type === "\u062F\u064A\u0646";
       const amount = Number(saved.amount) || 0;
-      const empName = et.employeeName || saved.repName || "\u0627\u0644\u0645\u0648\u0638\u0641";
+      const empName = et.employeeName || empRecord?.name || saved.repName || "\u0627\u0644\u0645\u0648\u0638\u0641";
       const ftId = `ft_emp_${id}`;
       const ftType = isLoan ? "employee_loan" : "employee_repay";
       const ftNote = isLoan ? `\u062F\u064A\u0646 / \u0633\u0644\u0641\u0629 \u0644\u0644\u0645\u0648\u0638\u0641 (${empName})${saved.notes ? ` - ${saved.notes}` : ""}` : `\u0631\u0627\u062C\u0639 \u062F\u064A\u0646 / \u062A\u0633\u062F\u064A\u062F \u0645\u0646 \u0627\u0644\u0645\u0648\u0638\u0641 (${empName})${saved.notes ? ` - ${saved.notes}` : ""}`;
@@ -8242,7 +8238,7 @@ async function startServer() {
         body: isLoan ? `\u062A\u0645 \u062A\u0633\u062C\u064A\u0644 \u062F\u064A\u0646 \u0628\u0645\u0628\u0644\u063A (${amtFmt} \u062F.\u0639) \u0639\u0644\u0649 "${empName}"${saved.notes ? ` (${saved.notes})` : ""} \u0628\u0648\u0627\u0633\u0637\u0629 ${saved.repName || "\u0627\u0644\u0625\u062F\u0627\u0631\u0629"}` : `\u062A\u0645 \u062A\u0633\u062C\u064A\u0644 \u0631\u0627\u062C\u0639 \u062F\u064A\u0646 \u0628\u0645\u0628\u0644\u063A (${amtFmt} \u062F.\u0639) \u0645\u0646 "${empName}"${saved.notes ? ` (${saved.notes})` : ""} \u0628\u0648\u0627\u0633\u0637\u0629 ${saved.repName || "\u0627\u0644\u0625\u062F\u0627\u0631\u0629"}`,
         tag: `emp_${isLoan ? "debt" : "repay"}_${saved.id}`,
         type: isLoan ? "debt" : "repay",
-        targetRepId: saved.employeeId,
+        targetRepId: empRecord?.repId || saved.employeeId,
         targetRepName: empName
       }).catch(() => {
       });
@@ -9846,19 +9842,6 @@ async function startServer() {
           if (cId && !skipBalanceRecalc) {
             await syncContractBalancesInPgAndFileDb([cId]);
           }
-          if (!alreadyExistedPayment) {
-            const payListId = await resolvePushListId(cId, cName, payload.listId || payload.list_id, payload.listName || payload.list_name);
-            const matchedC = cId ? (fileDb.get("contracts") || []).find((x) => x.id === cId) : null;
-            const amtFmt = amt.toLocaleString("en-US");
-            broadcastPushNotification({
-              title: "\u{1F4B0} \u0625\u0634\u0639\u0627\u0631 \u062A\u0633\u062F\u064A\u062F \u0642\u0633\u0637",
-              body: `\u062A\u0645 \u062A\u0633\u062F\u064A\u062F \u0645\u0628\u0644\u063A (${amtFmt} \u062F.\u0639) \u0644\u0644\u0632\u0628\u0648\u0646 "${cName || matchedC?.customerName || "\u0632\u0628\u0648\u0646"}" \u0628\u0648\u0627\u0633\u0637\u0629 (${rName || "\u0645\u0646\u062F\u0648\u0628"})`,
-              tag: `payment_${saved.id}`,
-              type: "payment",
-              listId: payListId
-            }).catch(() => {
-            });
-          }
           return true;
         }
         case "UPDATE_PAYMENT": {
@@ -10488,7 +10471,10 @@ async function startServer() {
           const notes = payload.notes || payload.note || "";
           const txDate = payload.date || payload.createdAt?.split("T")[0] || (/* @__PURE__ */ new Date()).toISOString().split("T")[0];
           const createdAt = payload.createdAt || payload.created_at || (/* @__PURE__ */ new Date()).toISOString();
-          const empName = payload.employeeName || payload.employee_name || repName || "\u0627\u0644\u0645\u0648\u0638\u0641";
+          const empRecord = (fileDb.get("employees") || []).find(
+            (e) => e && (e.id === empId || e.repId === empId)
+          );
+          const empName = payload.employeeName || payload.employee_name || empRecord?.name || repName || "\u0627\u0644\u0645\u0648\u0638\u0641";
           const isLoan = type2 === "loan" || type2 === "debt" || type2 === "\u0633\u0644\u0641\u0629" || type2 === "\u062F\u064A\u0646";
           const saved = fileDb.upsert("employee_transactions", {
             ...payload,
@@ -10546,7 +10532,7 @@ async function startServer() {
               body: isLoan ? `\u062A\u0645 \u062A\u0633\u062C\u064A\u0644 \u062F\u064A\u0646 \u0628\u0645\u0628\u0644\u063A (${amtFmt} \u062F.\u0639) \u0639\u0644\u0649 "${empName}"${notes ? ` (${notes})` : ""} \u0628\u0648\u0627\u0633\u0637\u0629 ${payload.recordedBy || repName || "\u0627\u0644\u0625\u062F\u0627\u0631\u0629"}` : `\u062A\u0645 \u062A\u0633\u062C\u064A\u0644 \u0631\u0627\u062C\u0639 \u062F\u064A\u0646 \u0628\u0645\u0628\u0644\u063A (${amtFmt} \u062F.\u0639) \u0645\u0646 "${empName}"${notes ? ` (${notes})` : ""} \u0628\u0648\u0627\u0633\u0637\u0629 ${payload.recordedBy || repName || "\u0627\u0644\u0625\u062F\u0627\u0631\u0629"}`,
               tag: `emp_${isLoan ? "debt" : "repay"}_${id}`,
               type: isLoan ? "debt" : "repay",
-              targetRepId: empId,
+              targetRepId: empRecord?.repId || empId,
               targetRepName: empName
             }).catch(() => {
             });
@@ -11209,17 +11195,6 @@ async function startServer() {
             if (act?.id) processedIds.push(act.id);
           }
         } else if (dedupedPaymentRows.length > 0) {
-          let existingPaySet = new Set(
-            (fileDb.get("payments") || []).map((x) => String(x?.id || ""))
-          );
-          if (isPgConfigured()) {
-            const pIds = dedupedPaymentRows.map((r) => r.id);
-            const exRows = await executePg(`SELECT id FROM payments WHERE id = ANY($1)`, [pIds]).catch(() => []);
-            if (Array.isArray(exRows)) {
-              existingPaySet = new Set(exRows.map((x) => String(x.id)));
-            }
-          }
-          const newlyInsertedPayments = dedupedPaymentRows.filter((r) => r.amount > 0 && !existingPaySet.has(r.id));
           try {
             await executePg(`
               INSERT INTO payments (
@@ -11278,18 +11253,6 @@ async function startServer() {
                   });
                 }
               }
-            }
-            for (const row of newlyInsertedPayments.slice(0, 15)) {
-              const pListId = await resolvePushListId(row.contract_id, row.customer_name);
-              const amtFmt = Number(row.amount || 0).toLocaleString("en-US");
-              broadcastPushNotification({
-                title: "\u{1F4B0} \u0625\u0634\u0639\u0627\u0631 \u062A\u0633\u062F\u064A\u062F \u0642\u0633\u0637",
-                body: `\u062A\u0645 \u062A\u0633\u062F\u064A\u062F \u0645\u0628\u0644\u063A (${amtFmt} \u062F.\u0639) \u0644\u0644\u0632\u0628\u0648\u0646 "${row.customer_name || "\u0632\u0628\u0648\u0646"}" \u0628\u0648\u0627\u0633\u0637\u0629 (${row.rep_name || "\u0645\u0646\u062F\u0648\u0628"})`,
-                tag: `payment_${row.id}`,
-                type: "payment",
-                listId: pListId
-              }).catch(() => {
-              });
             }
             for (const act of paymentActions) {
               if (act?.id) processedIds.push(act.id);
@@ -11968,17 +11931,6 @@ async function startServer() {
         }
         const dedupedPaymentRows = Array.from(uniquePaymentRowsMap.values());
         if (dedupedPaymentRows.length > 0) {
-          let existingPaySet = new Set(
-            (fileDb.get("payments") || []).map((x) => String(x?.id || ""))
-          );
-          if (isPgConfigured()) {
-            const pIds = dedupedPaymentRows.map((r) => r.id);
-            const exRows = await executePg(`SELECT id FROM payments WHERE id = ANY($1)`, [pIds]).catch(() => []);
-            if (Array.isArray(exRows)) {
-              existingPaySet = new Set(exRows.map((x) => String(x.id)));
-            }
-          }
-          const newlyInsertedPayments = dedupedPaymentRows.filter((r) => r.amount > 0 && !existingPaySet.has(r.id));
           try {
             await executePg(`
               INSERT INTO payments (
@@ -12037,18 +11989,6 @@ async function startServer() {
                   });
                 }
               }
-            }
-            for (const row of newlyInsertedPayments.slice(0, 15)) {
-              const pListId = await resolvePushListId(row.contract_id, row.customer_name);
-              const amtFmt = Number(row.amount || 0).toLocaleString("en-US");
-              broadcastPushNotification({
-                title: "\u{1F4B0} \u0625\u0634\u0639\u0627\u0631 \u062A\u0633\u062F\u064A\u062F \u0642\u0633\u0637",
-                body: `\u062A\u0645 \u062A\u0633\u062F\u064A\u062F \u0645\u0628\u0644\u063A (${amtFmt} \u062F.\u0639) \u0644\u0644\u0632\u0628\u0648\u0646 "${row.customer_name || "\u0632\u0628\u0648\u0646"}" \u0628\u0648\u0627\u0633\u0637\u0629 (${row.rep_name || "\u0645\u0646\u062F\u0648\u0628"})`,
-                tag: `payment_${row.id}`,
-                type: "payment",
-                listId: pListId
-              }).catch(() => {
-              });
             }
             for (const act of paymentActions) {
               if (act?.id) processedIds.push(act.id);

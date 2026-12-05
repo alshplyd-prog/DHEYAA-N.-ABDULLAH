@@ -534,41 +534,10 @@ export const HeaderAndStats: React.FC<HeaderAndStatsProps> = ({
       }
     });
 
-    // 1b. Installment payments alerts: shown strictly to users with access to the customer list
-    payments.forEach((p) => {
-      const amt = Number(p.amountPaid ?? (p as any).amount ?? 0);
-      if (amt <= 0) return;
-      const matchedC = contracts.find((c) =>
-        p.contractId
-          ? c.id === p.contractId
-          : Boolean(p.customerName && c.customerName && c.customerName.trim().toLowerCase() === p.customerName.trim().toLowerCase())
-      );
-      const resolvedListId = resolveEffectiveListId(p, contracts, customerLists);
-      const resolvedListName = (p as any).listName || matchedC?.listName || (resolvedListId ? listMap.get(resolvedListId) : '');
-      if (!isRepAllowedList(resolvedListId, resolvedListName)) return;
-
-      const cName = p.customerName || matchedC?.customerName || (isAr ? 'زبون' : 'Customer');
-      const rName = p.repName || matchedC?.repName || (isAr ? 'مندوب' : 'Rep');
-      const ts = p.createdAt || p.paymentDate || new Date().toISOString();
-      items.push({
-        id: `pay-${p.id}`,
-        type: 'payment',
-        title: isAr ? 'إشعار تسديد قسط' : 'Installment Payment',
-        message: isAr
-          ? `تم تسديد مبلغ (${amt.toLocaleString('en-US')} د.ع) للزبون "${cName}"${resolvedListName ? ` في قائمة (${resolvedListName})` : ''} بواسطة (${rName})`
-          : `Payment of (${amt.toLocaleString('en-US')} IQD) received for "${cName}" by ${rName}`,
-        timestamp: ts,
-        dateObj: new Date(ts),
-        customerName: cName,
-        contractId: p.contractId || matchedC?.id,
-        repName: rName,
-        amount: amt,
-        listName: resolvedListName || undefined,
-      });
-    });
-
     // 2. Alert for employee debt (loan) or return debt (repay):
-    // ONLY show to the representative himself (or to general admin view when no rep is selected)
+    // STRICTLY only show to the account owner (employee/rep himself)
+    const normAr = (s?: string) =>
+      String(s || '').trim().toLowerCase().replace(/[إأآ]/g, 'ا').replace(/ة/g, 'ه').replace(/ى/g, 'ي');
     const empMap = new Map(employees.map((e) => [e.id, e]));
     employeeTransactions.forEach((tx) => {
       const displayTxRepName =
@@ -577,20 +546,19 @@ export const HeaderAndStats: React.FC<HeaderAndStatsProps> = ({
           : tx.repName || (isAr ? 'المسؤول' : 'Admin');
 
       const emp = empMap.get(tx.employeeId);
-      const empName = emp?.name || (isAr ? 'مندوب / موظف' : 'Employee');
+      const empName = (tx as any).employeeName || emp?.name || (isAr ? 'مندوب / موظف' : 'Employee');
 
       const isMyEmployeeRecord =
         Boolean(currentRep) &&
         (tx.employeeId === currentRep?.id ||
+          tx.employeeId === `rep-emp-${currentRep?.id}` ||
+          tx.employeeId === `rep_${currentRep?.id}` ||
           emp?.id === currentRep?.id ||
           emp?.repId === currentRep?.id ||
-          (Boolean(emp?.name) &&
-            emp?.name.trim().toLowerCase() === currentRep?.name.trim().toLowerCase()));
+          (Boolean((tx as any).employeeName || emp?.name) &&
+            normAr((tx as any).employeeName || emp?.name) === normAr(currentRep?.name)));
 
-      // "بالنسبة للديون والراجع بس للمنندوب نفسه"
-      const shouldShowDebtOrRepay = currentRep ? isMyEmployeeRecord : true;
-
-      if (shouldShowDebtOrRepay) {
+      if (isMyEmployeeRecord) {
         const isLoan = tx.type === 'loan';
         items.push({
           id: `rep-tx-${tx.id}`,

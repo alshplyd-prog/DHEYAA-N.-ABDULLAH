@@ -12,10 +12,12 @@ import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.content.pm.ServiceInfo;
+import android.media.AudioAttributes;
 import android.net.ConnectivityManager;
 import android.net.Network;
 import android.net.NetworkCapabilities;
 import android.net.NetworkRequest;
+import android.net.Uri;
 import android.os.Build;
 import android.os.Handler;
 import android.os.IBinder;
@@ -65,7 +67,8 @@ public class ForegroundSyncService extends Service {
         "http://72.62.158.128:3000/api/sync/batch"
     };
 
-    private static final String MAIN_NOTIF_CHANNEL_ID = "alkarrar_main_channel";
+    private static final String MAIN_NOTIF_CHANNEL_ID = "alkarrar_main_channel_v2";
+    private static final String LEGACY_MAIN_NOTIF_CHANNEL_ID = "alkarrar_main_channel";
     private static final java.util.concurrent.atomic.AtomicInteger bgNotifIdCounter = new java.util.concurrent.atomic.AtomicInteger(6000);
 
     private static WeakReference<WebView> activeActivityWebView = null;
@@ -105,13 +108,9 @@ public class ForegroundSyncService extends Service {
     public static void startSyncService(Context context) {
         try {
             Intent serviceIntent = new Intent(context, ForegroundSyncService.class);
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                context.startForegroundService(serviceIntent);
-            } else {
-                context.startService(serviceIntent);
-            }
+            context.startService(serviceIntent);
         } catch (Throwable e) {
-            Log.e(TAG, "Failed to start ForegroundSyncService: " + e.getMessage());
+            Log.d(TAG, "Silent startSyncService note: " + e.getMessage());
         }
     }
 
@@ -212,88 +211,28 @@ public class ForegroundSyncService extends Service {
     }
 
     private void createNotificationChannel() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            NotificationChannel channel = new NotificationChannel(
-                CHANNEL_ID,
-                "المزامنة الميدانية التلقائية",
-                NotificationManager.IMPORTANCE_LOW
-            );
-            channel.setDescription("الحفاظ على اتصال النظام ومزامنة الفواتير والحسابات تلقائياً عند عودة الإنترنت");
-            channel.setShowBadge(false);
-            channel.enableVibration(false);
-            channel.enableLights(false);
-
-            NotificationManager manager = getSystemService(NotificationManager.class);
+        try {
+            NotificationManager manager = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
             if (manager != null) {
-                manager.createNotificationChannel(channel);
+                manager.cancel(NOTIFICATION_ID);
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    manager.deleteNotificationChannel(CHANNEL_ID);
+                }
             }
-        }
+        } catch (Throwable ignored) {}
     }
 
     private void startInForeground(String statusText) {
         try {
-            Intent launchIntent = getPackageManager().getLaunchIntentForPackage(getPackageName());
-            if (launchIntent == null) {
-                launchIntent = new Intent(this, MainActivity.class);
+            NotificationManager manager = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+            if (manager != null) {
+                manager.cancel(NOTIFICATION_ID);
             }
-            launchIntent.setFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
-            PendingIntent pendingIntent = PendingIntent.getActivity(
-                this,
-                0,
-                launchIntent,
-                PendingIntent.FLAG_UPDATE_CURRENT | (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M ? PendingIntent.FLAG_IMMUTABLE : 0)
-            );
-
-            Notification notification = new NotificationCompat.Builder(this, CHANNEL_ID)
-                .setContentTitle("نظام الكرار - المزامنة الميدانية نشطة")
-                .setContentText(statusText)
-                .setSmallIcon(android.R.drawable.stat_notify_sync)
-                .setOngoing(true)
-                .setPriority(NotificationCompat.PRIORITY_LOW)
-                .setContentIntent(pendingIntent)
-                .setAutoCancel(false)
-                .build();
-
-            if (Build.VERSION.SDK_INT >= 34) { // Android 14+ (UPSIDE_DOWN_CAKE)
-                startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
-            } else {
-                startForeground(NOTIFICATION_ID, notification);
-            }
-        } catch (Throwable e) {
-            Log.e(TAG, "Error starting foreground notification: " + e.getMessage());
-        }
+        } catch (Throwable ignored) {}
     }
 
     public void updateNotification(String statusText) {
-        try {
-            NotificationManager manager = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
-            if (manager == null) return;
-
-            Intent launchIntent = getPackageManager().getLaunchIntentForPackage(getPackageName());
-            if (launchIntent == null) {
-                launchIntent = new Intent(this, MainActivity.class);
-            }
-            PendingIntent pendingIntent = PendingIntent.getActivity(
-                this,
-                0,
-                launchIntent,
-                PendingIntent.FLAG_UPDATE_CURRENT | (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M ? PendingIntent.FLAG_IMMUTABLE : 0)
-            );
-
-            Notification notification = new NotificationCompat.Builder(this, CHANNEL_ID)
-                .setContentTitle("نظام الكرار - المزامنة الميدانية نشطة")
-                .setContentText(statusText)
-                .setSmallIcon(android.R.drawable.stat_notify_sync)
-                .setOngoing(true)
-                .setPriority(NotificationCompat.PRIORITY_LOW)
-                .setContentIntent(pendingIntent)
-                .setAutoCancel(false)
-                .build();
-
-            manager.notify(NOTIFICATION_ID, notification);
-        } catch (Throwable e) {
-            Log.w(TAG, "Failed to update notification: " + e.getMessage());
-        }
+        // Persistent field-sync notification intentionally hidden per user preference
     }
 
     private class BackgroundWebBridge {
@@ -1300,13 +1239,22 @@ public class ForegroundSyncService extends Service {
             NotificationManager manager = (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
             if (manager == null) return;
 
+            Uri soundUri = Uri.parse("android.resource://" + context.getPackageName() + "/" + R.raw.superqi_transfer);
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                try {
+                    manager.deleteNotificationChannel(LEGACY_MAIN_NOTIF_CHANNEL_ID);
+                } catch (Throwable ignored) {}
+                AudioAttributes audioAttributes = new AudioAttributes.Builder()
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                    .setUsage(AudioAttributes.USAGE_NOTIFICATION)
+                    .build();
                 NotificationChannel channel = new NotificationChannel(
                     MAIN_NOTIF_CHANNEL_ID,
                     "تنبيهات الكرار للتقسيط",
                     NotificationManager.IMPORTANCE_HIGH
                 );
-                channel.setDescription("إشعارات وتنبيهات المبيعات والمواعيد والتعارضات المالية");
+                channel.setDescription("إشعارات وتنبيهات المبيعات والمواعيد والتعارضات المالية والديون");
+                channel.setSound(soundUri, audioAttributes);
                 channel.enableVibration(true);
                 channel.enableLights(true);
                 channel.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
@@ -1337,7 +1285,8 @@ public class ForegroundSyncService extends Service {
                 .setPriority(NotificationCompat.PRIORITY_HIGH)
                 .setCategory(NotificationCompat.CATEGORY_MESSAGE)
                 .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
-                .setDefaults(Notification.DEFAULT_ALL)
+                .setSound(soundUri)
+                .setDefaults(Notification.DEFAULT_VIBRATE | Notification.DEFAULT_LIGHTS)
                 .setContentIntent(pendingIntent);
 
             manager.notify(tagKey, notifId, builder.build());
@@ -1562,52 +1511,15 @@ public class ForegroundSyncService extends Service {
                 }
             }
 
-            // 2. Installment Payments -> Anyone who has access to the customer's list
+            // 2. Installment Payments notifications disabled per user preference
             if (payments != null) {
                 for (int i = 0; i < payments.length(); i++) {
                     JSONObject p = payments.optJSONObject(i);
                     if (p == null) continue;
                     String pid = p.optString("id", "");
-                    if (pid.isEmpty() || notifiedIds.contains(pid)) continue;
-                    notifiedIds.add(pid);
-                    changed = true;
-
-                    long amt = Math.round(p.optDouble("amountPaid", p.optDouble("amount_paid", p.optDouble("amount", 0))));
-                    if (amt <= 0) continue;
-
-                    String pContractId = p.optString("contractId", p.optString("contract_id", "")).trim();
-                    String pCustName = p.optString("customerName", p.optString("customer_name", "")).trim();
-                    String pListId = p.optString("listId", p.optString("list_id", "")).trim();
-                    if (pListId.isEmpty() && !pContractId.isEmpty() && contractIdToListId.containsKey(pContractId)) {
-                        pListId = contractIdToListId.get(pContractId);
-                    }
-                    if (pListId.isEmpty() && !pCustName.isEmpty()) {
-                        String normCust = normalizeListKey(pCustName);
-                        if (contractNameToListId.containsKey(normCust)) {
-                            pListId = contractNameToListId.get(normCust);
-                        }
-                    }
-                    if (pListId.isEmpty()) {
-                        String lName = normalizeListKey(p.optString("listName", p.optString("list_name", "")));
-                        if (!lName.isEmpty() && listNameToId.containsKey(lName)) {
-                            pListId = listNameToId.get(lName);
-                        }
-                    }
-
-                    boolean hasAccess = hasAllLists || (!pListId.isEmpty() && allowedLists.contains(pListId));
-                    if (hasAccess) {
-                        if (pCustName.isEmpty() && !pContractId.isEmpty() && contractIdToCustomerName.containsKey(pContractId)) {
-                            pCustName = contractIdToCustomerName.get(pContractId);
-                        }
-                        if (pCustName.isEmpty()) pCustName = "زبون";
-                        String rName = p.optString("repName", p.optString("rep_name", "مندوب")).trim();
-                        if (rName.isEmpty()) rName = "مندوب";
-                        postNativeBusinessNotification(
-                            context,
-                            "💰 إشعار تسديد قسط",
-                            "تم تسديد مبلغ (" + String.format(Locale.US, "%,d", amt) + " د.ع) للزبون \"" + pCustName + "\" بواسطة (" + rName + ")",
-                            "payment_" + pid
-                        );
+                    if (!pid.isEmpty() && !notifiedIds.contains(pid)) {
+                        notifiedIds.add(pid);
+                        changed = true;
                     }
                 }
             }
@@ -1708,8 +1620,25 @@ public class ForegroundSyncService extends Service {
                 }
             }
 
-            // 5. Employee / Rep Debts & Repayments -> Only Admin/Unrestricted Supervisor or the owning employee/rep
+            // 5. Employee / Rep Debts & Repayments -> STRICTLY only the owning account (never admin/supervisor for other accounts)
             if (empTxs != null) {
+                JSONArray employeesArr = root.optJSONArray("employees");
+                Map<String, String> empIdToName = new HashMap<>();
+                Map<String, String> empIdToRepId = new HashMap<>();
+                if (employeesArr != null) {
+                    for (int i = 0; i < employeesArr.length(); i++) {
+                        JSONObject e = employeesArr.optJSONObject(i);
+                        if (e == null) continue;
+                        String eid = e.optString("id", "").trim();
+                        String eName = e.optString("name", "").trim();
+                        String eRepId = e.optString("repId", e.optString("rep_id", "")).trim();
+                        if (!eid.isEmpty()) {
+                            if (!eName.isEmpty()) empIdToName.put(eid, eName);
+                            if (!eRepId.isEmpty()) empIdToRepId.put(eid, eRepId);
+                        }
+                    }
+                }
+                String normMyName = normalizeListKey(repName).replace('أ', 'ا').replace('إ', 'ا').replace('آ', 'ا').replace('ة', 'ه').replace('ى', 'ي');
                 for (int i = 0; i < empTxs.length(); i++) {
                     JSONObject t = empTxs.optJSONObject(i);
                     if (t == null) continue;
@@ -1718,11 +1647,21 @@ public class ForegroundSyncService extends Service {
                     notifiedIds.add(tid);
                     changed = true;
 
-                    String empName = t.optString("employeeName", t.optString("employee_name", ""));
-                    String empId = t.optString("employeeId", t.optString("employee_id", ""));
-                    boolean isTarget = isAdminOrUnrestrictedSupervisor
-                        || (!repName.isEmpty() && normalizeListKey(repName).equals(normalizeListKey(empName)))
-                        || (!repId.isEmpty() && (repId.equals(empId) || ("rep-emp-" + repId).equals(empId) || ("rep_" + repId).equals(empId)));
+                    String empId = t.optString("employeeId", t.optString("employee_id", "")).trim();
+                    String empName = t.optString("employeeName", t.optString("employee_name", "")).trim();
+                    if (empName.isEmpty() && !empId.isEmpty() && empIdToName.containsKey(empId)) {
+                        empName = empIdToName.get(empId);
+                    }
+                    String linkedRepId = !empId.isEmpty() && empIdToRepId.containsKey(empId) ? empIdToRepId.get(empId) : "";
+                    String normEmpName = normalizeListKey(empName).replace('أ', 'ا').replace('إ', 'ا').replace('آ', 'ا').replace('ة', 'ه').replace('ى', 'ي');
+
+                    boolean isTarget = (!normMyName.isEmpty() && normMyName.equals(normEmpName))
+                        || (!repId.isEmpty() && (
+                            repId.equals(empId)
+                            || ("rep-emp-" + repId).equals(empId)
+                            || ("rep_" + repId).equals(empId)
+                            || (!linkedRepId.isEmpty() && repId.equals(linkedRepId))
+                        ));
                     if (isTarget) {
                         long amt = Math.round(t.optDouble("amount", 0));
                         String type = t.optString("type", "");
@@ -1907,14 +1846,10 @@ public class ForegroundSyncService extends Service {
             scheduleRepeatingAlarmHeartbeat(30000);
         } catch (Throwable ignored) {}
 
-        // Auto restart foreground service if killed
+        // Auto restart background service silently when allowed by OS/battery settings
         try {
             Intent restartIntent = new Intent(getApplicationContext(), ForegroundSyncService.class);
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                getApplicationContext().startForegroundService(restartIntent);
-            } else {
-                getApplicationContext().startService(restartIntent);
-            }
+            getApplicationContext().startService(restartIntent);
         } catch (Throwable ignored) {}
     }
 

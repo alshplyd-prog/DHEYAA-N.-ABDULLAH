@@ -17,7 +17,7 @@
 		"LocalNotifications": {
 			"smallIcon": "ic_launcher",
 			"iconColor": "#0d9488",
-			"sound": "beep.wav"
+			"sound": "superqi_transfer.wav"
 		},
 		"CapacitorHttp": {
 			"enabled": false
