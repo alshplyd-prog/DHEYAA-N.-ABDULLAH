@@ -21,8 +21,9 @@ public class BootReceiver extends BroadcastReceiver {
             
             // Start ForegroundSyncService immediately after boot
             ForegroundSyncService.startSyncService(context);
-            // Also register periodic SyncWorker
+            // Also register one-time and periodic connected SyncWorker
             SyncWorker.enqueueWork(context);
+            SyncWorker.enqueuePeriodicWork(context);
         }
     }
 }

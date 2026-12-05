@@ -377,6 +377,110 @@ export function getCurrentLoggedRepFromStorage(): { id?: string; name?: string; 
   }
 }
 
+export function parseAllowedListIds(raw: any): string[] {
+  if (!raw) return [];
+  if (Array.isArray(raw)) {
+    return raw.map((x) => String(x || '').trim()).filter(Boolean);
+  }
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed) return [];
+    if (trimmed.startsWith('[')) {
+      try {
+        const parsed = JSON.parse(trimmed);
+        if (Array.isArray(parsed)) {
+          return parsed.map((x) => String(x || '').trim()).filter(Boolean);
+        }
+      } catch (e) {}
+    }
+    return trimmed.split(',').map((x) => x.trim()).filter(Boolean);
+  }
+  return [];
+}
+
+export function resolveEffectiveListId(
+  record: any,
+  contracts?: any[],
+  customerLists?: any[]
+): string | null {
+  if (!record) return null;
+  const directListId = record.listId || record.list_id;
+  if (directListId) return String(directListId).trim();
+
+  const directListName = (record.listName || record.list_name || '').trim().toLowerCase();
+  if (directListName && Array.isArray(customerLists)) {
+    const matchedList = customerLists.find(
+      (l) => l && l.name && String(l.name).trim().toLowerCase() === directListName
+    );
+    if (matchedList?.id) return String(matchedList.id).trim();
+  }
+
+  if (Array.isArray(contracts) && contracts.length > 0) {
+    const cId = record.contractId || record.contract_id;
+    const cName = (record.customerName || record.customer_name || '').trim().toLowerCase();
+    const matchedContract = contracts.find((c) => {
+      if (!c) return false;
+      if (cId && c.id === cId) return true;
+      if (cName && c.customerName && String(c.customerName).trim().toLowerCase() === cName) return true;
+      return false;
+    });
+    if (matchedContract) {
+      const cListId = matchedContract.listId || matchedContract.list_id;
+      if (cListId) return String(cListId).trim();
+      const cListName = (matchedContract.listName || matchedContract.list_name || '').trim().toLowerCase();
+      if (cListName && Array.isArray(customerLists)) {
+        const matchedList = customerLists.find(
+          (l) => l && l.name && String(l.name).trim().toLowerCase() === cListName
+        );
+        if (matchedList?.id) return String(matchedList.id).trim();
+      }
+    }
+  }
+
+  return null;
+}
+
+export function canRepAccessList(
+  rep: { id?: string; name?: string; role?: string; allowedListIds?: any } | null | undefined,
+  listId?: string | null,
+  listName?: string | null,
+  customerLists?: any[]
+): boolean {
+  if (!rep) return false;
+  if (rep.role === 'admin' || rep.id === 'rep-1' || (rep.name && rep.name.includes('ضياء'))) {
+    return true;
+  }
+
+  const allowed = parseAllowedListIds(rep.allowedListIds);
+  if (allowed.includes('all')) {
+    return true;
+  }
+  if (rep.role === 'supervisor' && allowed.length === 0) {
+    return true;
+  }
+  if (allowed.length === 0) {
+    return false;
+  }
+
+  if (listId && allowed.includes(String(listId).trim())) {
+    return true;
+  }
+
+  if (listName && Array.isArray(customerLists)) {
+    const normName = String(listName).trim().toLowerCase();
+    if (normName) {
+      const matchedList = customerLists.find(
+        (l) => l && l.name && String(l.name).trim().toLowerCase() === normName
+      );
+      if (matchedList?.id && allowed.includes(String(matchedList.id).trim())) {
+        return true;
+      }
+    }
+  }
+
+  return false;
+}
+
 export async function showBrowserNotification(
   title: string,
   body: string,
@@ -387,6 +491,9 @@ export async function showBrowserNotification(
     data?: any;
     vibrate?: number[];
     requiredListId?: string | null;
+    requiredListName?: string | null;
+    enforceListAccess?: boolean;
+    customerLists?: any[];
   }
 ): Promise<boolean> {
   // CRITICAL SECURITY: Block all notifications before login!
@@ -395,14 +502,20 @@ export async function showBrowserNotification(
     return false;
   }
 
-  // Permission check: if notification belongs to a specific list, verify rep access
-  if (options?.requiredListId && loggedRep.role !== 'admin') {
-    const allowed = loggedRep.allowedListIds;
-    if (allowed && !allowed.includes('all')) {
-      const allowedArr = typeof allowed === 'string' ? allowed.split(',') : (Array.isArray(allowed) ? allowed : []);
-      if (!allowedArr.includes(options.requiredListId)) {
-        return false;
-      }
+  // Permission check: if notification is list-scoped, strictly verify rep access to that list
+  if (
+    options?.enforceListAccess ||
+    options?.requiredListId !== undefined ||
+    options?.requiredListName !== undefined
+  ) {
+    const hasAccess = canRepAccessList(
+      loggedRep,
+      options?.requiredListId,
+      options?.requiredListName,
+      options?.customerLists
+    );
+    if (!hasAccess) {
+      return false;
     }
   }
 

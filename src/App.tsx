@@ -44,7 +44,7 @@ import {
   PaymentConflictRecord,
   AppointmentRecord
 } from './types';
-import { getLocalDateString, playNotificationSound, showBrowserNotification, isAppointmentDueForNotification } from './lib/dateUtils';
+import { getLocalDateString, playNotificationSound, showBrowserNotification, isAppointmentDueForNotification, resolveEffectiveListId, canRepAccessList } from './lib/dateUtils';
 import { initCapacitorPush, registerWebPushSubscription, requestExternalNotificationPermission, isExternalNotificationEnabled } from './lib/capacitorPush';
 import { INITIAL_CONTRACTS, DEFAULT_REPS, INITIAL_FUNDS, INITIAL_CUSTOMER_LISTS, INITIAL_EMPLOYEES } from './data/initialContracts';
 import { HeaderAndStats } from './components/HeaderAndStats';
@@ -153,6 +153,7 @@ import {
   deleteAllCustomersAndPayments,
   deleteAllEmployees,
   loadSnapshotFromIndexedDbIfAvailable,
+  checkNativeBackgroundPulledSnapshot,
   saveCurrentRepToIndexedDb,
   generateUniqueId,
   reorderFundsInDatabase,
@@ -266,12 +267,27 @@ export default function App() {
   const currentRepRef = useRef<SalesRepresentative | null>(currentRep);
   useEffect(() => {
     currentRepRef.current = currentRep;
+    try {
+      const bridge =
+        (window as any).AndroidInterface ||
+        (window as any).AndroidPrinter ||
+        (window as any).Android ||
+        (window as any).AndroidBridge;
+      if (bridge && typeof bridge.syncCurrentRepToNative === 'function') {
+        bridge.syncCurrentRepToNative(currentRep ? JSON.stringify(currentRep) : '');
+      }
+    } catch (e) {}
   }, [currentRep]);
 
   const contractsRef = useRef<InstallmentContract[]>(contracts);
   useEffect(() => {
     contractsRef.current = contracts;
   }, [contracts]);
+
+  const customerListsRef = useRef<CustomerList[]>(customerLists);
+  useEffect(() => {
+    customerListsRef.current = customerLists;
+  }, [customerLists]);
 
   const isFirstContractsLoadRef = useRef(true);
   const knownContractIdsRef = useRef<Set<string>>(new Set());
@@ -432,12 +448,20 @@ export default function App() {
         return [...filtered, saved];
       });
 
+      const apptListId = resolveEffectiveListId(saved || newAppt, contractsRef.current, customerListsRef.current);
+      const apptListName = saved?.listName || newAppt?.listName;
       showBrowserNotification(
         isAr ? '📅 إشعار موعد جديد' : '📅 New Appointment Scheduled',
         isAr
           ? `"${saved.customerName || newAppt.customerName}" - بتاريخ ${saved.appointmentDate || newAppt.appointmentDate}${saved.appointmentTime ? ` الساعة ${saved.appointmentTime}` : ''}${saved.note ? ` (${saved.note})` : ''}`
           : `Appointment scheduled for "${saved.customerName || newAppt.customerName}" on ${saved.appointmentDate || newAppt.appointmentDate}`,
-        { tag: `new_appt_${saved.id || Date.now()}` }
+        {
+          tag: `new_appt_${saved.id || Date.now()}`,
+          requiredListId: apptListId,
+          requiredListName: apptListName,
+          enforceListAccess: true,
+          customerLists: customerListsRef.current,
+        }
       );
 
       setToastMessage(isAr ? 'تم حفظ الموعد بنجاح' : 'Appointment saved successfully');
@@ -473,6 +497,7 @@ export default function App() {
   const knownConflictStatusRef = useRef<Set<string>>(new Set());
   const isFirstConflictsLoadRef = useRef<boolean>(true);
   const isSyncingRef = useRef<boolean>(isSyncing);
+  const isOnlinePullInFlightRef = useRef<boolean>(false);
   useEffect(() => {
     isSyncingRef.current = isSyncing;
   }, [isSyncing]);
@@ -487,10 +512,12 @@ export default function App() {
             if (isUserActivelyTypingOrInputFocused()) return;
             console.log("عادت الشبكة، جاري المزامنة...");
             try {
+              await checkNativeBackgroundPulledSnapshot(false).catch(() => false);
               await flushPendingQueue();
               if (!isUserActivelyTypingOrInputFocused()) {
                 await silentBackgroundSync();
-                await forceRefreshAllDataFromPostgres();
+                const refreshed = await forceRefreshAllDataFromPostgres();
+                if (refreshed) setSyncError(false);
               }
             } catch (e) {}
           }
@@ -524,9 +551,11 @@ export default function App() {
     const handleOnline = async () => {
       if (isUserActivelyTypingOrInputFocused()) return;
       setSyncError(false);
-      if (isSyncingRef.current) return;
+      if (isOnlinePullInFlightRef.current) return;
+      isOnlinePullInFlightRef.current = true;
       setIsSyncing(true);
       try {
+        await checkNativeBackgroundPulledSnapshot(false).catch(() => false);
         await loadSnapshotFromIndexedDbIfAvailable().catch(() => {});
         const res = await flushPendingQueue();
         if (res && typeof res.remaining === 'number') {
@@ -549,6 +578,7 @@ export default function App() {
       } catch (e) {
         console.warn('Sync on online notice:', e);
       } finally {
+        isOnlinePullInFlightRef.current = false;
         setIsSyncing(false);
         processPrintQueue();
       }
@@ -1038,13 +1068,8 @@ export default function App() {
             if (!knownContractIdsRef.current.has(c.id)) {
               knownContractIdsRef.current.add(c.id);
               const rep = currentRepRef.current;
-              const hasAccess =
-                !rep ||
-                rep.role === 'admin' ||
-                (rep.name && rep.name.includes('ضياء')) ||
-                rep.id === 'rep-1' ||
-                (rep.allowedListIds &&
-                  (rep.allowedListIds.includes('all') || (c.listId && rep.allowedListIds.includes(c.listId))));
+              const resolvedListId = resolveEffectiveListId(c, undefined, customerListsRef.current);
+              const hasAccess = canRepAccessList(rep, resolvedListId, c.listName, customerListsRef.current);
               if (hasAccess) {
                 const priceFmt = Number(c.totalPrice || 0).toLocaleString('en-US');
                 const instFmt = Number(c.dailyInstallment || 0).toLocaleString('en-US');
@@ -1053,7 +1078,13 @@ export default function App() {
                   isArRef.current
                     ? `"${c.customerName}" - القسط: ${instFmt} د.ع - بقيمة (${priceFmt} د.ع) - ${c.itemName || 'مادة'} (${c.repName || 'المندوب'})`
                     : `"${c.customerName}" - Installment: ${instFmt} IQD - Total: ${priceFmt} IQD by ${c.repName || 'Rep'}`,
-                  { tag: `sale_${c.id}` }
+                  {
+                    tag: `sale_${c.id}`,
+                    requiredListId: resolvedListId,
+                    requiredListName: c.listName,
+                    enforceListAccess: true,
+                    customerLists: customerListsRef.current,
+                  }
                 );
               }
             }
@@ -1110,18 +1141,14 @@ export default function App() {
             if (!knownPaymentIdsRef.current.has(p.id)) {
               knownPaymentIdsRef.current.add(p.id);
               const matchedC = (contractsRef.current || []).find((c) =>
-                p.contractId ? c.id === p.contractId : Boolean(p.customerName && c.customerName === p.customerName)
+                p.contractId
+                  ? c.id === p.contractId
+                  : Boolean(p.customerName && c.customerName && c.customerName.trim().toLowerCase() === p.customerName.trim().toLowerCase())
               );
-              const effectiveListId = matchedC?.listId;
+              const effectiveListId = resolveEffectiveListId(p, contractsRef.current, customerListsRef.current);
+              const effectiveListName = (p as any).listName || matchedC?.listName;
               const rep = currentRepRef.current;
-              const hasAccess =
-                !rep ||
-                rep.role === 'admin' ||
-                rep.role === 'supervisor' ||
-                (rep.name && rep.name.includes('ضياء')) ||
-                rep.id === 'rep-1' ||
-                (rep.allowedListIds &&
-                  (rep.allowedListIds.includes('all') || (effectiveListId && rep.allowedListIds.includes(effectiveListId))));
+              const hasAccess = canRepAccessList(rep, effectiveListId, effectiveListName, customerListsRef.current);
               if (hasAccess) {
                 const amtVal = Number(p.amountPaid ?? (p as any).amount ?? 0);
                 const amtFmt = amtVal.toLocaleString('en-US');
@@ -1132,7 +1159,13 @@ export default function App() {
                   isArRef.current
                     ? `تم تسديد مبلغ (${amtFmt} د.ع) للزبون "${cName}" بواسطة (${rName})`
                     : `Payment of (${amtFmt} IQD) received for "${cName}" by ${rName}`,
-                  { tag: `payment_${p.id}`, requiredListId: effectiveListId }
+                  {
+                    tag: `payment_${p.id}`,
+                    requiredListId: effectiveListId,
+                    requiredListName: effectiveListName,
+                    enforceListAccess: true,
+                    customerLists: customerListsRef.current,
+                  }
                 );
               }
             }
@@ -1319,25 +1352,27 @@ export default function App() {
             if (!knownApptIdsRef.current.has(a.id)) {
               knownApptIdsRef.current.add(a.id);
               const matchedC = (contractsRef.current || []).find((c) =>
-                a.contractId ? c.id === a.contractId : Boolean(a.customerName && c.customerName === a.customerName)
+                a.contractId
+                  ? c.id === a.contractId
+                  : Boolean(a.customerName && c.customerName && c.customerName.trim().toLowerCase() === a.customerName.trim().toLowerCase())
               );
-              const effectiveListId = a.listId || matchedC?.listId;
+              const effectiveListId = resolveEffectiveListId(a, contractsRef.current, customerListsRef.current);
+              const effectiveListName = a.listName || matchedC?.listName;
               const rep = currentRepRef.current;
-              const hasAccess =
-                !rep ||
-                rep.role === 'admin' ||
-                (rep.name && rep.name.includes('ضياء')) ||
-                rep.id === 'rep-1' ||
-                (rep.allowedListIds &&
-                  (rep.allowedListIds.includes('all') ||
-                    (effectiveListId && rep.allowedListIds.includes(effectiveListId))));
+              const hasAccess = canRepAccessList(rep, effectiveListId, effectiveListName, customerListsRef.current);
               if (hasAccess) {
                 showBrowserNotification(
                   isArRef.current ? '📅 إشعار موعد جديد' : '📅 New Appointment Scheduled',
                   isArRef.current
                     ? `"${a.customerName}" - بتاريخ ${a.appointmentDate}${a.appointmentTime ? ` الساعة ${a.appointmentTime}` : ''}${a.note ? ` (${a.note})` : ''}`
                     : `Appointment scheduled for "${a.customerName}" on ${a.appointmentDate}`,
-                  { tag: `new_appt_${a.id}` }
+                  {
+                    tag: `new_appt_${a.id}`,
+                    requiredListId: effectiveListId,
+                    requiredListName: effectiveListName,
+                    enforceListAccess: true,
+                    customerLists: customerListsRef.current,
+                  }
                 );
               }
             }
@@ -1409,31 +1444,44 @@ export default function App() {
   // 1. Alerts managers when a new pending conflict appears
   // 2. Alerts are tracked via knownConflictStatusRef to prevent repeating on startup
   useEffect(() => {
-    if (!paymentConflicts) return;
+    if (!paymentConflicts || !currentRep) return;
 
     paymentConflicts.forEach((c) => {
       const statusKey = `${c.id}_${c.status}`;
       if (knownConflictStatusRef.current.has(statusKey)) return;
 
-      // Filter notification based on who has access to the list of the contract or is the assigned rep
+      // Filter notification strictly based on who has access to the list of the contract or is the submitting/assigned rep
       const associatedContract = contracts.find((con) =>
-        c.contractId ? con.id === c.contractId : Boolean(c.customerName && con.customerName === c.customerName)
+        c.contractId
+          ? con.id === c.contractId
+          : Boolean(c.customerName && con.customerName && con.customerName.trim().toLowerCase() === c.customerName.trim().toLowerCase())
       );
-      const isSupervisorOrAdmin = !currentRep || currentRep.role === 'admin' || currentRep.role === 'supervisor';
-      const isAssociatedRep = Boolean(currentRep && (c.repName === currentRep.name || associatedContract?.repName === currentRep.name));
-      const isAllowedList = Boolean(
-        isSupervisorOrAdmin ||
-        (currentRep?.allowedListIds && currentRep.allowedListIds.includes('all')) ||
-        (associatedContract?.listId && currentRep?.allowedListIds && currentRep.allowedListIds.includes(associatedContract.listId))
+      const effectiveListId = resolveEffectiveListId(c, contracts, customerLists);
+      const effectiveListName = (c as any).listName || associatedContract?.listName;
+      const isAssociatedRep = Boolean(
+        currentRep &&
+        ((c.repName && currentRep.name && c.repName.trim().toLowerCase() === currentRep.name.trim().toLowerCase()) ||
+          (associatedContract?.repName && currentRep.name && associatedContract.repName.trim().toLowerCase() === currentRep.name.trim().toLowerCase()))
       );
+      const isAllowedList = canRepAccessList(currentRep, effectiveListId, effectiveListName, customerLists);
 
-      const hasConflictAccess = isSupervisorOrAdmin || isAssociatedRep || isAllowedList;
+      const hasConflictAccess = isAssociatedRep || isAllowedList;
 
       if (!hasConflictAccess) {
         // Still add statusKey to knownConflictStatusRef so we don't process it again if permissions change dynamically
         knownConflictStatusRef.current.add(statusKey);
         return;
       }
+
+      const notifScopeOpts = isAllowedList
+        ? {
+            tag: `conflict_${c.id}_${c.status}`,
+            requiredListId: effectiveListId,
+            requiredListName: effectiveListName,
+            enforceListAccess: true,
+            customerLists,
+          }
+        : { tag: `conflict_${c.id}_${c.status}` };
 
       // New pending conflict -> Alert all authorized users ("لكل من لدية الوصول للقائمه")
       if (c.status === 'pending_review') {
@@ -1447,7 +1495,8 @@ export default function App() {
           isAr ? 'تنبيه تعارض الدفعات' : 'Payment Conflict Alert',
           isAr
             ? `دفعة معلقة للزبون "${c.customerName}" تتجاوز المتبقي مضافة بواسطة المندوب ${c.repName}`
-            : `Pending payment for "${c.customerName}" exceeds remaining balance by ${c.repName}`
+            : `Pending payment for "${c.customerName}" exceeds remaining balance by ${c.repName}`,
+          notifScopeOpts
         );
       }
 
@@ -1475,7 +1524,8 @@ export default function App() {
             isAr ? 'تنبيه تسوية وتصفية دفعة معلقة' : 'Payment Conflict Settled',
             isAr
               ? `تمت تصفية حساب الزبون "${c.customerName}". القيمة المقبولة: (${acceptedAmount.toLocaleString('en-US')} د.ع). المبلغ الواجب إرجاعه للزبون والمقيد بحوزتك تحت بند مبلغ راجع للزبون: (${excessAmount.toLocaleString('en-US')} د.ع).`
-              : `Account settled for "${c.customerName}". Accepted: (${acceptedAmount.toLocaleString('en-US')} IQD). Refund to return to customer in your custody: (${excessAmount.toLocaleString('en-US')} IQD).`
+              : `Account settled for "${c.customerName}". Accepted: (${acceptedAmount.toLocaleString('en-US')} IQD). Refund to return to customer in your custody: (${excessAmount.toLocaleString('en-US')} IQD).`,
+            notifScopeOpts
           );
         } else {
           // General transparency notification for managers / others with access
@@ -1488,14 +1538,15 @@ export default function App() {
             isAr ? 'إشعار شفافية: تصفية حساب زبون' : 'Transparency Notice: Account Settled',
             isAr
               ? `تمت تصفية حساب الزبون "${c.customerName}" بواسطة (${c.resolvedBy || 'المدير'}). المبلغ المقبول لتصفير الحساب: (${acceptedAmount.toLocaleString('en-US')} د.ع)، والمبلغ الزائد المقيد كمبلغ راجع للزبون بحوزة المندوب (${c.repName}): (${excessAmount.toLocaleString('en-US')} د.ع).`
-              : `Account settled for "${c.customerName}" by (${c.resolvedBy || 'Manager'}). Accepted amount: (${acceptedAmount.toLocaleString('en-US')}), excess refund in custody of (${c.repName}): (${excessAmount.toLocaleString('en-US')}).`
+              : `Account settled for "${c.customerName}" by (${c.resolvedBy || 'Manager'}). Accepted amount: (${acceptedAmount.toLocaleString('en-US')}), excess refund in custody of (${c.repName}): (${excessAmount.toLocaleString('en-US')}).`,
+            notifScopeOpts
           );
         }
       }
 
       knownConflictStatusRef.current.add(statusKey);
     });
-  }, [paymentConflicts, isAr, currentRep, contracts]);
+  }, [paymentConflicts, isAr, currentRep, contracts, customerLists]);
 
   const showToast = (msg: string) => {
     setToastMessage(msg);
@@ -1653,6 +1704,24 @@ export default function App() {
     return repContracts.reduce((sum, c) => sum + (Number(c.remainingBalance) || 0), 0);
   }, [repContracts]);
 
+  const uniqueAllCustomersCount = useMemo(() => {
+    const names = new Set(
+      contractsWithLiveBalances
+        .map((c) => normalizeEntityName(c.customerName))
+        .filter(Boolean)
+    );
+    return names.size > 0 ? names.size : contractsWithLiveBalances.length;
+  }, [contractsWithLiveBalances]);
+
+  const uniqueRepCustomersCount = useMemo(() => {
+    const names = new Set(
+      repContracts
+        .map((c) => normalizeEntityName(c.customerName))
+        .filter(Boolean)
+    );
+    return names.size > 0 ? names.size : repContracts.length;
+  }, [repContracts]);
+
   // Count of customers with locations accessible to the current user
   const accessibleContractsWithLocationCount = useMemo(() => {
     const isListAllowed = (listId?: string | null): boolean => {
@@ -1735,7 +1804,7 @@ export default function App() {
 
   // Check appointments in real-time and alert ONLY AT THEIR EXACT TIME (وليس عند إضافة الموعد أو قبله)
   useEffect(() => {
-    if (!appointments || appointments.length === 0) return;
+    if (!appointments || appointments.length === 0 || !currentRep) return;
 
     const checkDueAppointments = () => {
       const now = new Date();
@@ -1750,17 +1819,11 @@ export default function App() {
             ? c.id === app.contractId
             : Boolean(app.customerName && c.customerName.trim().toLowerCase() === app.customerName.trim().toLowerCase())
         );
-        const effectiveListId = app.listId || matchedContract?.listId;
+        const effectiveListId = resolveEffectiveListId(app, contractsWithLiveBalances, customerLists);
+        const effectiveListName = app.listName || matchedContract?.listName;
 
-        if (currentRep && currentRep.role !== 'admin' && currentRep.role !== 'supervisor') {
-          if (!currentRep.allowedListIds || currentRep.allowedListIds.length === 0) {
-            return;
-          }
-          if (!currentRep.allowedListIds.includes('all')) {
-            if (!effectiveListId || !currentRep.allowedListIds.includes(effectiveListId)) {
-              return;
-            }
-          }
+        if (!canRepAccessList(currentRep, effectiveListId, effectiveListName, customerLists)) {
+          return;
         }
 
         const isDue = isAppointmentDueForNotification(app, contractsWithLiveBalances, now);
@@ -1792,7 +1855,13 @@ export default function App() {
               isAr
                 ? `حان موعد الزبون "${app.customerName}"${app.note ? ` (${app.note})` : ''}${timeLabel}`
                 : `Appointment due for "${app.customerName}"${app.note ? ` (${app.note})` : ''}${timeLabel}`,
-              { tag: alertKey }
+              {
+                tag: alertKey,
+                requiredListId: effectiveListId,
+                requiredListName: effectiveListName,
+                enforceListAccess: true,
+                customerLists,
+              }
             );
           }
         }
@@ -1804,7 +1873,7 @@ export default function App() {
     checkDueAppointments();
     const interval = setInterval(checkDueAppointments, 20000);
     return () => clearInterval(interval);
-  }, [appointments, contractsWithLiveBalances, currentRep, isAr]);
+  }, [appointments, contractsWithLiveBalances, currentRep, isAr, customerLists]);
 
   // Helper to compute live debt from all transactions (all loans minus all repayments)
   const computeDebtForPerson = (person: { id?: string; name?: string; repId?: string; debtBalance?: number; totalDebt?: number }) => {
@@ -1959,7 +2028,13 @@ export default function App() {
           isAr ? 'تنبيه: دفعة معلقة وتحت المراجعة' : 'Alert: Pending Payment Conflict',
           isAr
             ? `تم تسجيل دفعة بقيمة ${amount.toLocaleString('en-US')} د.ع للزبون "${contract.customerName}" تتجاوز المتبقي. تم إرسال إشعار للمدير للمراجعة والتصفية.`
-            : `Payment of ${amount.toLocaleString('en-US')} IQD for "${contract.customerName}" exceeds remaining balance. Manager alerted.`
+            : `Payment of ${amount.toLocaleString('en-US')} IQD for "${contract.customerName}" exceeds remaining balance. Manager alerted.`,
+          {
+            tag: `conflict_${conflictRecord.id}_${conflictRecord.status}`,
+            requiredListId: contract.listId,
+            requiredListName: contract.listName,
+            customerLists,
+          }
         );
         showToast(
           isAr
@@ -2104,7 +2179,13 @@ export default function App() {
           isAr ? 'تنبيه: دفعة محجوبة (تعارض تسديد)' : 'Alert: Intercepted Payment Conflict',
           isAr
             ? `تم حجب الدفعة بمبلغ ${amount.toLocaleString('en-US')} د.ع للزبون "${contract.customerName}" لأن الرصيد المتبقي الحقيقي على السيرفر هو (${Number(res.conflictRecord.actualRemainingBalance).toLocaleString('en-US')} د.ع). تم إرسال إشعار للمدير للمراجعة والتصفية.`
-            : `Payment of ${amount.toLocaleString('en-US')} IQD for "${contract.customerName}" intercepted on server. Manager alerted.`
+            : `Payment of ${amount.toLocaleString('en-US')} IQD for "${contract.customerName}" intercepted on server. Manager alerted.`,
+          {
+            tag: `conflict_${res.conflictRecord.id}_${res.conflictRecord.status}`,
+            requiredListId: contract.listId,
+            requiredListName: contract.listName,
+            customerLists,
+          }
         );
         showToast(
           isAr
@@ -2119,7 +2200,13 @@ export default function App() {
         isAr
           ? `تم تسديد مبلغ (${amount.toLocaleString('en-US')} د.ع) للزبون "${contract.customerName}" بواسطة (${currentRep?.name || 'مندوب'})`
           : `Payment of (${amount.toLocaleString('en-US')} IQD) recorded for "${contract.customerName}" by ${currentRep?.name || 'Rep'}`,
-        { tag: `payment_${newPaymentId}`, requiredListId: contract.listId }
+        {
+          tag: `payment_${newPaymentId}`,
+          requiredListId: contract.listId,
+          requiredListName: contract.listName,
+          enforceListAccess: true,
+          customerLists,
+        }
       );
 
       showToast(
@@ -2655,7 +2742,13 @@ export default function App() {
           isAr
             ? `"${newContract.customerName}" - القسط: ${instFmt} د.ع - بقيمة (${priceFmt} د.ع) - ${newContract.itemName || 'مادة'}${Number(newContract.advancePayment) > 0 ? ` (المقدمة: ${advanceFmt} د.ع)` : ''} (${newContract.repName || 'المندوب'})`
             : `"${newContract.customerName}" - Installment: ${instFmt} IQD - Total: ${priceFmt} IQD by ${newContract.repName || 'Rep'}`,
-          { tag: `sale_${newContract.id}` }
+          {
+            tag: `sale_${newContract.id}`,
+            requiredListId: newContract.listId,
+            requiredListName: newContract.listName,
+            enforceListAccess: true,
+            customerLists,
+          }
         );
 
         showToast(isAr ? 'تمت إضافة الزبون والعقد وتعديل الكمية بالمخزن بنجاح!' : 'New customer & sale recorded!');
@@ -4034,7 +4127,14 @@ export default function App() {
         isAr ? 'إشعار تسوية: تم تصفير الحساب وتحديد حوزة المندوب' : 'Settlement Notice',
         isAr
           ? `تمت تسوية وتصفير حساب "${targetContract.customerName}". الواصل يطابق سعر البيع (${netFinanced.toLocaleString('en-US')} د.ع). المبلغ الفائض في حوزة المندوب: ${repsSummary}.`
-          : `Customer "${targetContract.customerName}" settled. Total paid matches price. Excess in rep custody: ${repsSummary}.`
+          : `Customer "${targetContract.customerName}" settled. Total paid matches price. Excess in rep custody: ${repsSummary}.`,
+        {
+          tag: `conflict_${resolvedConflictRecord.id}_${resolvedConflictRecord.status}`,
+          requiredListId: targetContract.listId,
+          requiredListName: targetContract.listName,
+          enforceListAccess: true,
+          customerLists,
+        }
       );
     } catch (err: any) {
       console.error('Failed to settle excess payment:', err);
@@ -4248,7 +4348,7 @@ export default function App() {
                       <Users className="w-6 h-6 sm:w-7 sm:h-7 md:w-8 md:h-8" />
                     </div>
                     <span className="text-xs sm:text-sm font-extrabold bg-sky-200/80 dark:bg-sky-950 text-sky-800 dark:text-sky-200 px-2 sm:px-2.5 py-0.5 sm:py-1 rounded-full whitespace-nowrap shrink-0">
-                      {repContracts.length} {isAr ? 'زبون' : 'Clients'}
+                      {uniqueRepCustomersCount} {isAr ? 'زبون' : 'Clients'}
                     </span>
                   </div>
                   <div className="space-y-1 my-1 min-w-0">
@@ -4451,7 +4551,7 @@ export default function App() {
                       <Users className="w-5 h-5 sm:w-7 sm:h-7 md:w-8 md:h-8" />
                     </div>
                     <span className="text-[11px] xs:text-xs sm:text-sm font-extrabold bg-sky-200/80 dark:bg-sky-950 text-sky-800 dark:text-sky-200 px-2 sm:px-3 py-0.5 sm:py-1 rounded-full">
-                      {contracts.length} {isAr ? 'زبون' : 'Clients'}
+                      {uniqueAllCustomersCount} {isAr ? 'زبون' : 'Clients'}
                     </span>
                   </div>
                   <div className="space-y-1 my-1">

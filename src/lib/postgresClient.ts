@@ -1,4 +1,5 @@
 // PostgreSQL client wrapper (With bulletproof offline cache & persistence for APK)
+import { Preferences } from '@capacitor/preferences';
 import { addToPendingQueue, removeFromPendingQueue, flushPendingQueue, getPendingQueueSync, onSyncSuccess, clearPendingQueue, clearPendingActionsByFilter, scheduleIdleVerification, isUserActivelyTypingOrInputFocused, isImeComposingActive } from './offlineQueue';
 import { getFullApiUrl, fetchWithFallback } from './apiConfig';
 import {
@@ -1287,88 +1288,156 @@ export async function saveCurrentRepToIndexedDb(rep: any): Promise<void> {
   } catch (e) {}
 }
 
-export async function checkNativeBackgroundPulledSnapshot(): Promise<boolean> {
+export async function checkNativeBackgroundPulledSnapshot(force = false): Promise<boolean> {
   try {
     let raw: string | null = null;
+    let sourceTs = 0;
+
     if (typeof window !== 'undefined') {
-      const androidBridge = (window as any).AndroidInterface || (window as any).AndroidPrinter || (window as any).Android;
+      const androidBridge =
+        (window as any).AndroidInterface ||
+        (window as any).AndroidPrinter ||
+        (window as any).Android ||
+        (window as any).AndroidBridge;
+
+      if (androidBridge && typeof androidBridge.getPulledSnapshotTimestamp === 'function') {
+        try {
+          const tsVal = Number(androidBridge.getPulledSnapshotTimestamp() || 0);
+          if (!isNaN(tsVal) && tsVal > 0) sourceTs = tsVal;
+        } catch (e) {}
+      }
+
       if (androidBridge && typeof androidBridge.getPulledSnapshot === 'function') {
         try {
           const res = androidBridge.getPulledSnapshot();
           if (res && typeof res === 'string' && res.trim().startsWith('{')) {
             raw = res.trim();
-            localStorage.setItem('alkarrar_background_pulled_snapshot', raw);
           }
         } catch (e) {}
       }
     }
+
+    // Check Capacitor Preferences (populated by Capacitor BackgroundRunner / CapacitorKV) if newer or native bridge empty
+    try {
+      const [prefSnap, prefTs] = await Promise.all([
+        Preferences.get({ key: 'alkarrar_background_pulled_snapshot' }).catch(() => ({ value: null })),
+        Preferences.get({ key: 'alkarrar_background_pulled_at' }).catch(() => ({ value: null })),
+      ]);
+      const prefTsNum = Number(prefTs?.value || 0) || 0;
+      if (prefSnap?.value && prefSnap.value.trim().startsWith('{')) {
+        if (!raw || prefTsNum > sourceTs) {
+          raw = prefSnap.value.trim();
+          if (prefTsNum > sourceTs) sourceTs = prefTsNum;
+        }
+      }
+    } catch (e) {}
+
+    if (raw && typeof localStorage !== 'undefined') {
+      try {
+        localStorage.setItem('alkarrar_background_pulled_snapshot', raw);
+      } catch (e) {}
+    }
+
     if (!raw && typeof localStorage !== 'undefined') {
       raw = localStorage.getItem('alkarrar_background_pulled_snapshot');
     }
-    if (raw) {
-      const snapshot = JSON.parse(raw);
-      if (snapshot && typeof snapshot === 'object') {
-        if (Array.isArray(snapshot.deletedRecordIds)) {
-          purgeDeletedIdsFromAllCaches(snapshot.deletedRecordIds);
-          markRecordAsDeleted(snapshot.deletedRecordIds);
-        }
-        if (Array.isArray(snapshot.payments)) {
-          setLocalCache('payments', mergeRemoteWithPendingLocal('payments', snapshot.payments));
-        }
-        if (Array.isArray(snapshot.customers)) {
-          setLocalCache('customers', mergeRemoteWithPendingLocal('customers', snapshot.customers));
-        }
-        if (Array.isArray(snapshot.contracts)) {
-          const merged = mergeRemoteWithPendingLocal('contracts', snapshot.contracts);
-          const currentPayments = getLocalCache<any>('payments');
-          const recalculated = recalculateAllContractsFromPayments(merged, currentPayments, false);
-          setLocalCache('contracts', enrichContractsWithCustomerLocations(recalculated, snapshot.customers));
-        }
-        if (Array.isArray(snapshot.inventory)) setLocalCache('inventory', mergeRemoteWithPendingLocal('inventory', snapshot.inventory));
-        if (Array.isArray(snapshot.reps)) setLocalCache('reps', mergeRemoteWithPendingLocal('reps', snapshot.reps));
-        if (Array.isArray(snapshot.funds)) setLocalCache('funds', mergeRemoteWithPendingLocal('funds', snapshot.funds));
-        if (Array.isArray(snapshot.customerLists)) setLocalCache('customer_lists', mergeRemoteWithPendingLocal('customer_lists', snapshot.customerLists));
-        if (Array.isArray(snapshot.employees)) setLocalCache('employees', mergeRemoteWithPendingLocal('employees', snapshot.employees));
 
-        const incomingEmpTx = Array.isArray(snapshot.employeeTransactions)
-          ? snapshot.employeeTransactions
-          : (Array.isArray(snapshot.empTx) ? snapshot.empTx : null);
-        if (incomingEmpTx) {
-          setLocalCache('employee_transactions', mergeRemoteWithPendingLocal('employee_transactions', incomingEmpTx));
-        }
+    if (!raw || !raw.trim().startsWith('{')) {
+      return false;
+    }
 
-        const incomingFundTx = Array.isArray(snapshot.fundTransactions)
-          ? snapshot.fundTransactions
-          : (Array.isArray(snapshot.fundTx) ? snapshot.fundTx : null);
-        if (incomingFundTx) {
-          setLocalCache('fund_transactions', mergeRemoteWithPendingLocal('fund_transactions', incomingFundTx));
-        }
-        if (Array.isArray(snapshot.paymentConflicts)) {
-          const realConflicts = snapshot.paymentConflicts.filter((c: any) => c.id !== '__appointments_sync_master__' && c.status !== 'appointment_sync_record' && c.contractId !== 'appointments_container');
-          setLocalCache('payment_conflicts', mergeRemoteWithPendingLocal('payment_conflicts', realConflicts));
-        }
-        if (Array.isArray(snapshot.appointments)) setLocalCache('appointments', mergeRemoteWithPendingLocal('appointments', snapshot.appointments));
-
-        if (incomingFundTx && Array.isArray(snapshot.payments)) {
-          setFundTxAuthoritative(true);
-          if (incomingFundTx.length > 0) {
-            recalculateLocalFundBalances(true);
-          }
-        }
-        notifySubscribersRefresh();
-        return true;
+    const sig = `${sourceTs}:${raw.length}:${raw.slice(0, 64)}:${raw.slice(-64)}`;
+    if (!force && typeof localStorage !== 'undefined') {
+      const lastSig = localStorage.getItem('alkarrar_last_applied_pull_sig');
+      if (lastSig && lastSig === sig) {
+        return false;
       }
     }
+
+    const snapshot = JSON.parse(raw);
+    if (!snapshot || typeof snapshot !== 'object') {
+      return false;
+    }
+
+    if (Array.isArray(snapshot.deletedRecordIds)) {
+      purgeDeletedIdsFromAllCaches(snapshot.deletedRecordIds);
+      markRecordAsDeleted(snapshot.deletedRecordIds);
+    }
+    if (Array.isArray(snapshot.payments)) {
+      setLocalCache('payments', mergeRemoteWithPendingLocal('payments', snapshot.payments));
+    }
+    if (Array.isArray(snapshot.customers)) {
+      setLocalCache('customers', mergeRemoteWithPendingLocal('customers', snapshot.customers));
+    }
+    if (Array.isArray(snapshot.contracts)) {
+      const merged = mergeRemoteWithPendingLocal('contracts', snapshot.contracts);
+      const currentPayments = getLocalCache<any>('payments');
+      const recalculated = recalculateAllContractsFromPayments(merged, currentPayments, false);
+      setLocalCache('contracts', enrichContractsWithCustomerLocations(recalculated, snapshot.customers));
+    }
+    if (Array.isArray(snapshot.inventory)) setLocalCache('inventory', mergeRemoteWithPendingLocal('inventory', snapshot.inventory));
+    if (Array.isArray(snapshot.reps)) setLocalCache('reps', mergeRemoteWithPendingLocal('reps', snapshot.reps));
+    if (Array.isArray(snapshot.funds)) setLocalCache('funds', mergeRemoteWithPendingLocal('funds', snapshot.funds));
+    if (Array.isArray(snapshot.customerLists)) setLocalCache('customer_lists', mergeRemoteWithPendingLocal('customer_lists', snapshot.customerLists));
+    if (Array.isArray(snapshot.employees)) setLocalCache('employees', mergeRemoteWithPendingLocal('employees', snapshot.employees));
+
+    const incomingEmpTx = Array.isArray(snapshot.employeeTransactions)
+      ? snapshot.employeeTransactions
+      : (Array.isArray(snapshot.empTx) ? snapshot.empTx : null);
+    if (incomingEmpTx) {
+      setLocalCache('employee_transactions', mergeRemoteWithPendingLocal('employee_transactions', incomingEmpTx));
+    }
+
+    const incomingFundTx = Array.isArray(snapshot.fundTransactions)
+      ? snapshot.fundTransactions
+      : (Array.isArray(snapshot.fundTx) ? snapshot.fundTx : null);
+    if (incomingFundTx) {
+      setLocalCache('fund_transactions', mergeRemoteWithPendingLocal('fund_transactions', incomingFundTx));
+    }
+    if (Array.isArray(snapshot.paymentConflicts)) {
+      const realConflicts = snapshot.paymentConflicts.filter((c: any) => c.id !== '__appointments_sync_master__' && c.status !== 'appointment_sync_record' && c.contractId !== 'appointments_container');
+      setLocalCache('payment_conflicts', mergeRemoteWithPendingLocal('payment_conflicts', realConflicts));
+    }
+    if (Array.isArray(snapshot.appointments)) {
+      const mappedAppts = snapshot.appointments.map((r: any) => mapRow('appointments', r));
+      setLocalCache('appointments', mergeRemoteWithPendingLocal('appointments', mappedAppts));
+    }
+
+    if (incomingFundTx && Array.isArray(snapshot.payments)) {
+      setFundTxAuthoritative(true);
+      if (incomingFundTx.length > 0) {
+        recalculateLocalFundBalances(true);
+      }
+    }
+
+    const appliedTs = Math.max(sourceTs, Number(snapshot.timestamp || snapshot.pulledAt || 0), Date.now());
+    if (typeof localStorage !== 'undefined') {
+      try {
+        localStorage.setItem('alkarrar_last_applied_pull_sig', sig);
+        localStorage.setItem('alkarrar_last_applied_pull_ts', String(appliedTs));
+      } catch (e) {}
+    }
+
+    await mirrorLocalSnapshotToIndexedDb(true).catch(() => {});
+    emitCacheToSubscribersImmediate();
+    notifySubscribersRefresh();
+    return true;
   } catch (e) {}
   return false;
 }
 
 /**
- * Loads snapshot from IndexedDB into localStorage safely without overwriting pending local modifications
+ * Loads snapshot from IndexedDB into localStorage safely without overwriting pending local modifications or fresher background pulls
  */
 export async function loadSnapshotFromIndexedDbIfAvailable(): Promise<boolean> {
-  await checkNativeBackgroundPulledSnapshot();
-  if (typeof indexedDB === 'undefined') return false;
+  const appliedNativePull = await checkNativeBackgroundPulledSnapshot(false);
+  const lastAppliedPullTs =
+    typeof localStorage !== 'undefined'
+      ? Number(localStorage.getItem('alkarrar_last_applied_pull_ts') || '0') || 0
+      : 0;
+  const existingContractsCount = getLocalCache<any>('contracts').length;
+
+  if (typeof indexedDB === 'undefined') return appliedNativePull;
   try {
     const db = await new Promise<IDBDatabase>((resolve, reject) => {
       const req = indexedDB.open('alkarrar_sync_db', 2);
@@ -1376,7 +1445,7 @@ export async function loadSnapshotFromIndexedDbIfAvailable(): Promise<boolean> {
       req.onerror = () => reject(req.error);
     });
 
-    if (!db.objectStoreNames.contains('pending_actions')) return false;
+    if (!db.objectStoreNames.contains('pending_actions')) return appliedNativePull;
 
     const item = await new Promise<any>((resolve) => {
       const tx = db.transaction('pending_actions', 'readonly');
@@ -1387,12 +1456,26 @@ export async function loadSnapshotFromIndexedDbIfAvailable(): Promise<boolean> {
     });
 
     const snapshot = item?.payload || item?.snapshot;
+    const idbSnapshotTs = Number(item?.timestamp || snapshot?.timestamp || 0) || 0;
     const snapshotHasRealContracts =
       snapshot &&
       Array.isArray(snapshot.contracts) &&
       snapshot.contracts.length > 2;
 
+    const idbIsFresherOrLocalEmpty =
+      lastAppliedPullTs === 0 ||
+      idbSnapshotTs > lastAppliedPullTs ||
+      existingContractsCount === 0;
+
     if (snapshot && typeof snapshot === 'object' && snapshotHasRealContracts) {
+      if (!idbIsFresherOrLocalEmpty) {
+        // Native/BackgroundRunner pull is newer or already hydrated; never overwrite it with older IndexedDB
+        if (appliedNativePull) {
+          emitCacheToSubscribersImmediate();
+        }
+        return appliedNativePull;
+      }
+
       if (Array.isArray(snapshot.payments)) {
         const merged = mergeRemoteWithPendingLocal('payments', snapshot.payments);
         setLocalCache('payments', merged);
@@ -1620,8 +1703,15 @@ export async function auditAndRequeueUnsyncedContracts(): Promise<number> {
   }
 }
 
-// Auto-check on initialization
+// Auto-check on initialization & expose background pull hook for Android WebView bridges
 if (typeof window !== 'undefined') {
+  (window as any).alkarrarOnBackgroundPull = () => {
+    if (isUserActivelyTypingOrInputFocused()) {
+      return Promise.resolve(false);
+    }
+    return checkNativeBackgroundPulledSnapshot(true).catch(() => false);
+  };
+
   setTimeout(() => {
     loadSnapshotFromIndexedDbIfAvailable().catch(() => {});
   }, 100);

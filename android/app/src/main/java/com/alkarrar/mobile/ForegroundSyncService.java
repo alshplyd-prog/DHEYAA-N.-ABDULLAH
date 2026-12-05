@@ -1,5 +1,6 @@
 package com.alkarrar.mobile;
 
+import android.Manifest;
 import android.app.AlarmManager;
 import android.app.Notification;
 import android.app.NotificationChannel;
@@ -9,6 +10,7 @@ import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
 import android.content.pm.ServiceInfo;
 import android.net.ConnectivityManager;
 import android.net.Network;
@@ -21,12 +23,15 @@ import android.os.Looper;
 import android.os.PowerManager;
 import android.os.SystemClock;
 import android.util.Log;
+import android.webkit.JavascriptInterface;
 import android.webkit.ValueCallback;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import androidx.annotation.Nullable;
 import androidx.core.app.NotificationCompat;
+import androidx.core.app.NotificationManagerCompat;
+import androidx.core.content.ContextCompat;
 import java.io.BufferedReader;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
@@ -39,9 +44,12 @@ import java.lang.ref.WeakReference;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -57,8 +65,12 @@ public class ForegroundSyncService extends Service {
         "http://72.62.158.128:3000/api/sync/batch"
     };
 
+    private static final String MAIN_NOTIF_CHANNEL_ID = "alkarrar_main_channel";
+    private static final java.util.concurrent.atomic.AtomicInteger bgNotifIdCounter = new java.util.concurrent.atomic.AtomicInteger(6000);
+
     private static WeakReference<WebView> activeActivityWebView = null;
     private static ForegroundSyncService instance = null;
+    private static volatile boolean isAppUiForeground = false;
 
     private ConnectivityManager connectivityManager;
     private ConnectivityManager.NetworkCallback networkCallback;
@@ -70,9 +82,14 @@ public class ForegroundSyncService extends Service {
     private Runnable periodicRunnable;
     private ExecutorService executorService;
     private boolean isSyncing = false;
+    private volatile boolean wasNetworkValidated = false;
 
     public static ForegroundSyncService getInstance() {
         return instance;
+    }
+
+    public static void setAppUiForeground(boolean fg) {
+        isAppUiForeground = fg;
     }
 
     public static void setActiveWebView(WebView webView) {
@@ -97,19 +114,19 @@ public class ForegroundSyncService extends Service {
 
     public static void triggerSyncNow(final Context context) {
         if (instance != null) {
-            instance.triggerImmediateSync("Direct triggerSyncNow");
+            instance.triggerImmediateSync("Direct triggerSyncNow", true);
         } else if (context != null) {
-            // Also execute native storage sync directly on background thread
-            // so sync starts immediately even before service startup completes
+            final Context appCtx = context.getApplicationContext();
             new Thread(new Runnable() {
                 @Override
                 public void run() {
                     try {
-                        performNativeStorageSync(context);
+                        performNativeStorageSync(appCtx);
+                        performNativeServerPullSync(appCtx, true);
                     } catch (Throwable ignored) {}
                 }
             }).start();
-            startSyncService(context);
+            startSyncService(appCtx);
         }
     }
 
@@ -245,6 +262,49 @@ public class ForegroundSyncService extends Service {
         }
     }
 
+    private class BackgroundWebBridge {
+        private final Context ctx;
+
+        BackgroundWebBridge(Context context) {
+            this.ctx = context.getApplicationContext();
+        }
+
+        @JavascriptInterface
+        public boolean isNative() {
+            return true;
+        }
+
+        @JavascriptInterface
+        public String getPulledSnapshot() {
+            return readNativePulledSnapshot(ctx);
+        }
+
+        @JavascriptInterface
+        public long getPulledSnapshotTimestamp() {
+            return getNativePulledSnapshotTimestamp(ctx);
+        }
+
+        @JavascriptInterface
+        public void syncPendingQueueToNative(String queueJson, String serverUrl) {
+            persistPendingQueueFromWeb(ctx, queueJson, serverUrl);
+        }
+
+        @JavascriptInterface
+        public String getPendingQueueFromNative() {
+            return readNativePendingQueue(ctx);
+        }
+
+        @JavascriptInterface
+        public String consumeNativeSyncedIds() {
+            return ForegroundSyncService.consumeNativeSyncedIds(ctx);
+        }
+
+        @JavascriptInterface
+        public void syncCurrentRepToNative(String repJson) {
+            saveCurrentRepFromWeb(ctx, repJson);
+        }
+    }
+
     private void initBackgroundWebView() {
         mainHandler.post(new Runnable() {
             @Override
@@ -259,19 +319,32 @@ public class ForegroundSyncService extends Service {
                         settings.setAllowFileAccess(true);
                         settings.setAllowContentAccess(true);
                         settings.setCacheMode(WebSettings.LOAD_DEFAULT);
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                            settings.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
+                        }
+
+                        BackgroundWebBridge bgBridge = new BackgroundWebBridge(getApplicationContext());
+                        backgroundWebView.addJavascriptInterface(bgBridge, "AndroidInterface");
+                        backgroundWebView.addJavascriptInterface(bgBridge, "AndroidPrinter");
 
                         backgroundWebView.setWebViewClient(new WebViewClient() {
                             @Override
                             public void onPageFinished(WebView view, String url) {
                                 super.onPageFinished(view, url);
                                 Log.i(TAG, "Background WebView loaded successfully: " + url);
-                                triggerImmediateSync("Background WebView Page Finished");
+                                try {
+                                    view.evaluateJavascript(
+                                        "(function(){try{var r=localStorage.getItem('sami_app_logged_rep');if(r&&window.AndroidInterface&&typeof window.AndroidInterface.syncCurrentRepToNative==='function'){window.AndroidInterface.syncCurrentRepToNative(r);}}catch(e){}})();",
+                                        null
+                                    );
+                                } catch (Throwable ignored) {}
+                                triggerImmediateSync("Background WebView Page Finished", true);
                             }
                         });
 
                         // Load Capacitor local app instance
                         backgroundWebView.loadUrl("https://localhost");
-                        Log.i(TAG, "Background headless WebView initiated.");
+                        Log.i(TAG, "Background headless WebView initiated with AndroidInterface.");
                     }
                 } catch (Throwable e) {
                     Log.e(TAG, "Error initiating background WebView: " + e.getMessage());
@@ -293,19 +366,49 @@ public class ForegroundSyncService extends Service {
                 @Override
                 public void onAvailable(Network network) {
                     super.onAvailable(network);
-                    Log.i(TAG, "⚡ Network connected! Executing instant auto-sync...");
+                    wasNetworkValidated = false;
+                    Log.i(TAG, "⚡ Network connected! Executing instant auto-sync (push & pull)...");
                     mainHandler.post(new Runnable() {
                         @Override
                         public void run() {
-                            updateNotification("تم الاتصال بالإنترنت - جاري المزامنة...");
-                            triggerImmediateSync("Network OnAvailable");
+                            updateNotification("تم الاتصال بالإنترنت - جاري المزامنة وجلب البيانات...");
+                            triggerImmediateSync("Network OnAvailable", true);
                         }
                     });
+                    // Delayed retry after 3 seconds in case DNS/socket routing was still settling at onAvailable T+0ms
+                    mainHandler.postDelayed(new Runnable() {
+                        @Override
+                        public void run() {
+                            if (isInternetAvailable()) {
+                                triggerImmediateSync("Network Settled Retry", true);
+                            }
+                        }
+                    }, 3000);
+                }
+
+                @Override
+                public void onCapabilitiesChanged(Network network, NetworkCapabilities networkCapabilities) {
+                    super.onCapabilitiesChanged(network, networkCapabilities);
+                    if (networkCapabilities != null
+                            && networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                            && networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) {
+                        if (!wasNetworkValidated) {
+                            wasNetworkValidated = true;
+                            Log.i(TAG, "✅ Network validated! Running full push & pull sync...");
+                            mainHandler.post(new Runnable() {
+                                @Override
+                                public void run() {
+                                    triggerImmediateSync("Network Validated", true);
+                                }
+                            });
+                        }
+                    }
                 }
 
                 @Override
                 public void onLost(Network network) {
                     super.onLost(network);
+                    wasNetworkValidated = false;
                     Log.i(TAG, "Network disconnected. Standing by for reconnection...");
                     mainHandler.post(new Runnable() {
                         @Override
@@ -330,7 +433,7 @@ public class ForegroundSyncService extends Service {
                     acquirePartialWakeLock();
                     acquireWifiLock();
                     if (isInternetAvailable()) {
-                        triggerImmediateSync("Periodic Loop (15s)");
+                        triggerImmediateSync("Periodic Loop (15s)", false);
                     }
                     scheduleRepeatingAlarmHeartbeat(20000);
                 } catch (Throwable ignored) {}
@@ -357,16 +460,27 @@ public class ForegroundSyncService extends Service {
     }
 
     public synchronized void triggerImmediateSync(final String reason) {
+        boolean force = reason != null && (
+            reason.contains("Network") ||
+            reason.contains("Direct") ||
+            reason.contains("onStartCommand") ||
+            reason.contains("Page Finished") ||
+            reason.contains("HEARTBEAT")
+        );
+        triggerImmediateSync(reason, force);
+    }
+
+    public synchronized void triggerImmediateSync(final String reason, final boolean forceFullPull) {
         if (isSyncing) {
             Log.d(TAG, "Sync already in progress, skipping duplicate trigger (" + reason + ")");
             return;
         }
         isSyncing = true;
-        Log.i(TAG, "🚀 Starting Sync triggered by: " + reason);
+        Log.i(TAG, "🚀 Starting Sync triggered by: " + reason + " (forcePull=" + forceFullPull + ")");
 
         acquirePartialWakeLock();
 
-        // 1. Trigger in UI WebView (if active)
+        // 1. Trigger upload flush in UI WebView and Background WebView
         mainHandler.post(new Runnable() {
             @Override
             public void run() {
@@ -380,7 +494,6 @@ public class ForegroundSyncService extends Service {
                     }
                 } catch (Throwable ignored) {}
 
-                // 2. Trigger in Background Headless WebView
                 try {
                     if (backgroundWebView != null) {
                         backgroundWebView.evaluateJavascript(
@@ -402,7 +515,6 @@ public class ForegroundSyncService extends Service {
                     }
                 } catch (Throwable ignored) {}
 
-                // 3. Send Broadcast to any listeners
                 try {
                     Intent syncIntent = new Intent("com.alkarrar.mobile.INTERNET_RESTORED");
                     syncIntent.setPackage(getPackageName());
@@ -411,22 +523,27 @@ public class ForegroundSyncService extends Service {
             }
         });
 
-        // 4. Native Direct HTTP Fallback Sync & Pull in Background Thread
+        // 2. Native Direct HTTP Push & Pull in Background Thread
         executorService.execute(new Runnable() {
             @Override
             public void run() {
                 int syncedCount = 0;
+                int pullStatus = 0;
                 try {
                     syncedCount = performNativeStorageSync(ForegroundSyncService.this);
-                    performNativeServerPullSync(ForegroundSyncService.this);
+                    pullStatus = performNativeServerPullSync(ForegroundSyncService.this, forceFullPull);
                 } catch (Throwable e) {
                     Log.w(TAG, "Native storage sync/pull error: " + e.getMessage());
                 } finally {
                     final int count = syncedCount;
+                    final int pulled = pullStatus;
                     isSyncing = false;
                     mainHandler.post(new Runnable() {
                         @Override
                         public void run() {
+                            if (pulled > 0) {
+                                notifyWebViewsPulledSnapshotReady();
+                            }
                             if (count > 0) {
                                 updateNotification("تمت مزامنة وجلب البيانات بنجاح ✓");
                                 mainHandler.postDelayed(new Runnable() {
@@ -445,13 +562,47 @@ public class ForegroundSyncService extends Service {
         });
     }
 
+    private void notifyWebViewsPulledSnapshotReady() {
+        try {
+            if (activeActivityWebView != null && activeActivityWebView.get() != null) {
+                WebView uiView = activeActivityWebView.get();
+                uiView.evaluateJavascript(
+                    "if (typeof window !== 'undefined' && typeof window.alkarrarOnBackgroundPull === 'function') { window.alkarrarOnBackgroundPull(); }",
+                    null
+                );
+            }
+        } catch (Throwable ignored) {}
+
+        try {
+            if (backgroundWebView != null) {
+                backgroundWebView.evaluateJavascript(
+                    "if (typeof window !== 'undefined' && typeof window.alkarrarOnBackgroundPull === 'function') { window.alkarrarOnBackgroundPull(); }",
+                    null
+                );
+            }
+        } catch (Throwable ignored) {}
+
+        try {
+            Intent pullIntent = new Intent("com.alkarrar.mobile.BACKGROUND_PULL_COMPLETE");
+            pullIntent.setPackage(getPackageName());
+            sendBroadcast(pullIntent);
+        } catch (Throwable ignored) {}
+    }
+
     private static final String FILE_NAME_QUEUE = "alkarrar_offline_queue.json";
+    private static final String FILE_NAME_PULLED_SNAPSHOT = "alkarrar_background_pulled_snapshot.json";
     private static final String PREFS_ALKARRAR = "AlkarrarSync";
     private static final String PREFS_CAPACITOR_STORAGE = "CapacitorStorage";
     private static final String PREFS_CAPACITOR_PREFERENCES = "CapacitorPreferences";
     private static final String KEY_PENDING_QUEUE = "alkarrar_offline_pending_queue";
     private static final String KEY_SERVER_URL = "alkarrar_backend_server_url";
     private static final String KEY_NATIVE_SYNCED_IDS = "alkarrar_native_synced_ids";
+    private static final String KEY_PULLED_SNAPSHOT = "alkarrar_background_pulled_snapshot";
+    private static final String KEY_PULLED_AT = "alkarrar_background_pulled_at";
+    private static final String KEY_LAST_SYNC_VERSION = "alkarrar_last_pulled_sync_version";
+    private static final String KEY_CURRENT_REP_JSON = "alkarrar_current_rep_json";
+    private static final String KEY_NATIVE_NOTIFIED_IDS = "alkarrar_native_notified_ids";
+    private static final String KEY_NATIVE_NOTIFIED_SEEDED = "alkarrar_native_notified_seeded";
 
     public static synchronized void recordNativeSyncedIds(Context context, java.util.Collection<String> ids) {
         if (context == null || ids == null || ids.isEmpty()) return;
@@ -856,7 +1007,59 @@ public class ForegroundSyncService extends Service {
         return uploadedCount;
     }
 
+    public static synchronized void saveCurrentRepFromWeb(Context context, String repJson) {
+        if (context == null) return;
+        try {
+            SharedPreferences prefs = context.getSharedPreferences(PREFS_ALKARRAR, Context.MODE_PRIVATE);
+            if (repJson == null || repJson.trim().isEmpty()) {
+                prefs.edit().remove(KEY_CURRENT_REP_JSON).commit();
+            } else {
+                prefs.edit().putString(KEY_CURRENT_REP_JSON, repJson.trim()).commit();
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    public static synchronized String readNativePulledSnapshot(Context context) {
+        if (context == null) return "";
+        try {
+            File file = new File(context.getFilesDir(), FILE_NAME_PULLED_SNAPSHOT);
+            if (file.exists() && file.length() > 2) {
+                try (FileInputStream fis = new FileInputStream(file);
+                     ByteArrayOutputStream baos = new ByteArrayOutputStream()) {
+                    byte[] buf = new byte[4096];
+                    int len;
+                    while ((len = fis.read(buf)) != -1) {
+                        baos.write(buf, 0, len);
+                    }
+                    String content = baos.toString("UTF-8").trim();
+                    if (content.startsWith("{")) {
+                        return content;
+                    }
+                } catch (Throwable ignored) {}
+            }
+            SharedPreferences prefs = context.getSharedPreferences(PREFS_ALKARRAR, Context.MODE_PRIVATE);
+            String prefsSnapshot = prefs.getString(KEY_PULLED_SNAPSHOT, null);
+            if (prefsSnapshot != null && prefsSnapshot.trim().startsWith("{")) {
+                return prefsSnapshot.trim();
+            }
+        } catch (Throwable ignored) {}
+        return "";
+    }
+
+    public static synchronized long getNativePulledSnapshotTimestamp(Context context) {
+        if (context == null) return 0L;
+        try {
+            SharedPreferences prefs = context.getSharedPreferences(PREFS_ALKARRAR, Context.MODE_PRIVATE);
+            return prefs.getLong(KEY_PULLED_AT, 0L);
+        } catch (Throwable ignored) {}
+        return 0L;
+    }
+
     public static int performNativeServerPullSync(Context context) {
+        return performNativeServerPullSync(context, true);
+    }
+
+    public static int performNativeServerPullSync(Context context, boolean forceFullPull) {
         if (context == null) context = instance;
         if (context == null) return 0;
         try {
@@ -875,69 +1078,590 @@ public class ForegroundSyncService extends Service {
                 }
             }
 
-            java.util.List<String> targetUrls = new java.util.ArrayList<>();
+            java.util.List<String> baseUrls = new java.util.ArrayList<>();
             for (String u : CANDIDATE_SYNC_URLS) {
                 String base = u.replaceAll("/api/sync/batch.*", "");
-                String pullUrl = base + "/api/sync/all";
-                if (!targetUrls.contains(pullUrl)) {
-                    targetUrls.add(pullUrl);
+                if (!baseUrls.contains(base)) {
+                    baseUrls.add(base);
                 }
             }
             if (customServerUrl != null && (customServerUrl.startsWith("http://") || customServerUrl.startsWith("https://"))) {
-                String cleanPull = customServerUrl.replaceAll("/+$", "") + "/api/sync/all";
-                if (!targetUrls.contains(cleanPull)) {
-                    targetUrls.add(0, cleanPull);
+                String cleanBase = customServerUrl.replaceAll("/+$", "");
+                if (!baseUrls.contains(cleanBase)) {
+                    baseUrls.add(0, cleanBase);
                 }
             }
 
-            for (String targetUrl : targetUrls) {
-                try {
-                    URL url = new URL(targetUrl);
-                    HttpURLConnection conn = (HttpURLConnection) url.openConnection();
-                    conn.setRequestMethod("GET");
-                    conn.setRequestProperty("Accept", "application/json");
-                    conn.setConnectTimeout(15000);
-                    conn.setReadTimeout(25000);
-
-                    int code = conn.getResponseCode();
-                    String contentType = conn.getContentType();
-                    if (code >= 200 && code < 300 && (contentType == null || !contentType.toLowerCase().contains("text/html"))) {
-                        java.io.InputStream is = conn.getInputStream();
-                        java.io.ByteArrayOutputStream baos = new java.io.ByteArrayOutputStream();
-                        byte[] buf = new byte[2048];
-                        int l;
-                        while ((l = is.read(buf)) != -1) {
-                            baos.write(buf, 0, l);
+            // Lightweight syncVersion check on 15s periodic polling to avoid redundant heavy /api/sync/all downloads when unchanged
+            String latestVersionStr = null;
+            if (!forceFullPull) {
+                long lastPulledAt = prefs.getLong(KEY_PULLED_AT, 0L);
+                String lastVer = prefs.getString(KEY_LAST_SYNC_VERSION, "");
+                for (String base : baseUrls) {
+                    try {
+                        URL vUrl = new URL(base + "/api/sync/version");
+                        HttpURLConnection vConn = (HttpURLConnection) vUrl.openConnection();
+                        vConn.setRequestMethod("GET");
+                        vConn.setRequestProperty("Accept", "application/json");
+                        vConn.setConnectTimeout(6000);
+                        vConn.setReadTimeout(6000);
+                        int vCode = vConn.getResponseCode();
+                        if (vCode >= 200 && vCode < 300) {
+                            InputStream vis = vConn.getInputStream();
+                            ByteArrayOutputStream vBaos = new ByteArrayOutputStream();
+                            byte[] vBuf = new byte[512];
+                            int vl;
+                            while ((vl = vis.read(vBuf)) != -1) vBaos.write(vBuf, 0, vl);
+                            vis.close();
+                            vConn.disconnect();
+                            JSONObject vJson = new JSONObject(vBaos.toString("UTF-8"));
+                            if (vJson.has("syncVersion")) {
+                                latestVersionStr = String.valueOf(vJson.optLong("syncVersion", 0L));
+                                if (!lastVer.isEmpty() && latestVersionStr.equals(lastVer) && (System.currentTimeMillis() - lastPulledAt) < 90000L) {
+                                    return 2; // Already up to date
+                                }
+                            }
+                            break;
                         }
-                        is.close();
+                        vConn.disconnect();
+                    } catch (Throwable ignored) {}
+                }
+            }
+
+            // Retry up to 2 times for transient reconnection socket delays
+            for (int attempt = 0; attempt < 2; attempt++) {
+                if (attempt > 0) {
+                    try { Thread.sleep(1500); } catch (InterruptedException ignored) {}
+                }
+                for (String base : baseUrls) {
+                    String targetUrl = base + "/api/sync/all";
+                    try {
+                        URL url = new URL(targetUrl);
+                        HttpURLConnection conn = (HttpURLConnection) url.openConnection();
+                        conn.setRequestMethod("GET");
+                        conn.setRequestProperty("Accept", "application/json");
+                        conn.setConnectTimeout(15000);
+                        conn.setReadTimeout(25000);
+
+                        int code = conn.getResponseCode();
+                        String contentType = conn.getContentType();
+                        if (code >= 200 && code < 300 && (contentType == null || !contentType.toLowerCase().contains("text/html"))) {
+                            java.io.InputStream is = conn.getInputStream();
+                            java.io.ByteArrayOutputStream baos = new java.io.ByteArrayOutputStream();
+                            byte[] buf = new byte[4096];
+                            int l;
+                            while ((l = is.read(buf)) != -1) {
+                                baos.write(buf, 0, l);
+                            }
+                            is.close();
+                            conn.disconnect();
+
+                            String respText = baos.toString("UTF-8");
+                            if (respText != null && respText.trim().startsWith("{")) {
+                                JSONObject root = new JSONObject(respText);
+                                if (root.optBoolean("success", false) || root.has("contracts")) {
+                                    long pulledNow = System.currentTimeMillis();
+                                    File file = new File(context.getFilesDir(), FILE_NAME_PULLED_SNAPSHOT);
+                                    File tempFile = new File(context.getFilesDir(), FILE_NAME_PULLED_SNAPSHOT + ".tmp");
+                                    try (FileOutputStream fos = new FileOutputStream(tempFile)) {
+                                        fos.write(respText.getBytes("UTF-8"));
+                                        fos.flush();
+                                    }
+                                    if (tempFile.exists()) {
+                                        tempFile.renameTo(file);
+                                    }
+
+                                    SharedPreferences.Editor ed = prefs.edit()
+                                        .putString(KEY_PULLED_SNAPSHOT, respText)
+                                        .putLong(KEY_PULLED_AT, pulledNow);
+                                    if (latestVersionStr != null && !latestVersionStr.isEmpty()) {
+                                        ed.putString(KEY_LAST_SYNC_VERSION, latestVersionStr);
+                                    }
+                                    ed.commit();
+
+                                    // Dispatch native OS notifications for new sales/appointments/debts/conflicts when app is closed
+                                    if (!isAppUiForeground) {
+                                        dispatchNativeNotificationsFromPull(context, root, prefs);
+                                    }
+
+                                    Log.i(TAG, "Successfully pulled and cached server snapshot from " + targetUrl);
+                                    return 1;
+                                }
+                            }
+                        }
                         conn.disconnect();
-
-                        String respText = baos.toString("UTF-8");
-                        if (respText != null && respText.trim().startsWith("{")) {
-                            File file = new File(context.getFilesDir(), "alkarrar_background_pulled_snapshot.json");
-                            File tempFile = new File(context.getFilesDir(), "alkarrar_background_pulled_snapshot.json.tmp");
-                            try (FileOutputStream fos = new FileOutputStream(tempFile)) {
-                                fos.write(respText.getBytes("UTF-8"));
-                                fos.flush();
-                            }
-                            if (tempFile.exists()) {
-                                tempFile.renameTo(file);
-                            }
-
-                            prefs.edit().putString("alkarrar_background_pulled_snapshot", respText).commit();
-                            Log.i(TAG, "Successfully pulled and cached server snapshot from " + targetUrl);
-                            return 1;
-                        }
+                    } catch (Throwable e) {
+                        Log.w(TAG, "Pull sync attempt " + (attempt + 1) + " failed for " + targetUrl + ": " + e.getMessage());
                     }
-                    conn.disconnect();
-                } catch (Throwable e) {
-                    Log.w(TAG, "Pull sync attempt failed for " + targetUrl + ": " + e.getMessage());
                 }
             }
         } catch (Throwable e) {
             Log.w(TAG, "performNativeServerPullSync error: " + e.getMessage());
         }
         return 0;
+    }
+
+    private static boolean canPostNativeNotification(Context context) {
+        try {
+            if (!NotificationManagerCompat.from(context).areNotificationsEnabled()) return false;
+            if (Build.VERSION.SDK_INT >= 33) {
+                return ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED;
+            }
+            return true;
+        } catch (Throwable e) {
+            return false;
+        }
+    }
+
+    private static void postNativeBusinessNotification(Context context, String title, String body, String tagKey) {
+        try {
+            if (!canPostNativeNotification(context)) return;
+            NotificationManager manager = (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
+            if (manager == null) return;
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                NotificationChannel channel = new NotificationChannel(
+                    MAIN_NOTIF_CHANNEL_ID,
+                    "تنبيهات الكرار للتقسيط",
+                    NotificationManager.IMPORTANCE_HIGH
+                );
+                channel.setDescription("إشعارات وتنبيهات المبيعات والمواعيد والتعارضات المالية");
+                channel.enableVibration(true);
+                channel.enableLights(true);
+                channel.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
+                manager.createNotificationChannel(channel);
+            }
+
+            Intent intent = context.getPackageManager().getLaunchIntentForPackage(context.getPackageName());
+            if (intent == null) {
+                intent = new Intent(context, MainActivity.class);
+            }
+            intent.setFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+            int notifId = (tagKey != null && !tagKey.isEmpty())
+                ? ((tagKey.hashCode() & 0x7fffffff) % 1000000 + 10000)
+                : bgNotifIdCounter.incrementAndGet();
+            PendingIntent pendingIntent = PendingIntent.getActivity(
+                context,
+                notifId,
+                intent,
+                PendingIntent.FLAG_UPDATE_CURRENT | (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M ? PendingIntent.FLAG_IMMUTABLE : 0)
+            );
+
+            NotificationCompat.Builder builder = new NotificationCompat.Builder(context, MAIN_NOTIF_CHANNEL_ID)
+                .setContentTitle(title)
+                .setContentText(body)
+                .setStyle(new NotificationCompat.BigTextStyle().bigText(body))
+                .setSmallIcon(R.mipmap.ic_launcher)
+                .setAutoCancel(true)
+                .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+                .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+                .setDefaults(Notification.DEFAULT_ALL)
+                .setContentIntent(pendingIntent);
+
+            manager.notify(tagKey, notifId, builder.build());
+        } catch (Throwable e) {
+            Log.w(TAG, "postNativeBusinessNotification error: " + e.getMessage());
+        }
+    }
+
+    private static String normalizeListKey(String s) {
+        return s == null ? "" : s.trim().toLowerCase(Locale.ROOT);
+    }
+
+    private static synchronized void dispatchNativeNotificationsFromPull(Context context, JSONObject root, SharedPreferences prefs) {
+        try {
+            boolean seeded = prefs.getBoolean(KEY_NATIVE_NOTIFIED_SEEDED, false);
+            String rawIds = prefs.getString(KEY_NATIVE_NOTIFIED_IDS, "[]");
+            JSONArray idArr = new JSONArray(rawIds != null ? rawIds : "[]");
+            java.util.LinkedHashSet<String> notifiedIds = new java.util.LinkedHashSet<>();
+            for (int i = 0; i < idArr.length(); i++) {
+                String v = idArr.optString(i, "");
+                if (!v.isEmpty()) notifiedIds.add(v);
+            }
+
+            JSONArray contracts = root.optJSONArray("contracts");
+            JSONArray payments = root.optJSONArray("payments");
+            JSONArray appointments = root.optJSONArray("appointments");
+            JSONArray conflicts = root.optJSONArray("paymentConflicts");
+            JSONArray empTxs = root.optJSONArray("employeeTransactions");
+            JSONArray customerLists = root.optJSONArray("customerLists");
+            JSONArray serverReps = root.optJSONArray("reps");
+
+            if (!seeded) {
+                if (contracts != null) {
+                    for (int i = 0; i < contracts.length(); i++) {
+                        JSONObject c = contracts.optJSONObject(i);
+                        if (c != null && !c.optString("id", "").isEmpty()) notifiedIds.add(c.optString("id"));
+                    }
+                }
+                if (payments != null) {
+                    for (int i = 0; i < payments.length(); i++) {
+                        JSONObject p = payments.optJSONObject(i);
+                        if (p != null && !p.optString("id", "").isEmpty()) notifiedIds.add(p.optString("id"));
+                    }
+                }
+                if (appointments != null) {
+                    for (int i = 0; i < appointments.length(); i++) {
+                        JSONObject a = appointments.optJSONObject(i);
+                        if (a != null && !a.optString("id", "").isEmpty()) notifiedIds.add(a.optString("id"));
+                    }
+                }
+                if (conflicts != null) {
+                    for (int i = 0; i < conflicts.length(); i++) {
+                        JSONObject c = conflicts.optJSONObject(i);
+                        if (c != null && !c.optString("id", "").isEmpty()) {
+                            notifiedIds.add(c.optString("id") + "_" + c.optString("status", ""));
+                        }
+                    }
+                }
+                if (empTxs != null) {
+                    for (int i = 0; i < empTxs.length(); i++) {
+                        JSONObject t = empTxs.optJSONObject(i);
+                        if (t != null && !t.optString("id", "").isEmpty()) notifiedIds.add(t.optString("id"));
+                    }
+                }
+                JSONArray seedOut = new JSONArray();
+                for (String id : notifiedIds) seedOut.put(id);
+                prefs.edit()
+                    .putBoolean(KEY_NATIVE_NOTIFIED_SEEDED, true)
+                    .putString(KEY_NATIVE_NOTIFIED_IDS, seedOut.toString())
+                    .commit();
+                return;
+            }
+
+            // Read logged-in representative permissions if saved; if not logged in, block notifications
+            JSONObject currentRep = null;
+            try {
+                String repJson = prefs.getString(KEY_CURRENT_REP_JSON, null);
+                if (repJson != null && repJson.trim().startsWith("{")) {
+                    currentRep = new JSONObject(repJson.trim());
+                }
+            } catch (Throwable ignored) {}
+
+            if (currentRep == null) {
+                return;
+            }
+
+            String repId = currentRep.optString("id", "");
+            String repName = currentRep.optString("name", "");
+            String role = currentRep.optString("role", "");
+            JSONArray allowedArr = currentRep.optJSONArray("allowedListIds");
+
+            // Refresh latest rep role & allowedListIds from pulled server reps if present
+            if (serverReps != null) {
+                for (int i = 0; i < serverReps.length(); i++) {
+                    JSONObject sr = serverReps.optJSONObject(i);
+                    if (sr == null) continue;
+                    String srId = sr.optString("id", "");
+                    String srName = sr.optString("name", "");
+                    if ((!repId.isEmpty() && repId.equals(srId))
+                        || (!repName.isEmpty() && normalizeListKey(repName).equals(normalizeListKey(srName)))) {
+                        String srRole = sr.optString("role", role);
+                        if (!srRole.isEmpty()) role = srRole;
+                        JSONArray srAllowed = sr.optJSONArray("allowedListIds");
+                        if (srAllowed == null) srAllowed = sr.optJSONArray("allowed_list_ids");
+                        if (srAllowed != null) allowedArr = srAllowed;
+                        break;
+                    }
+                }
+            }
+
+            boolean isAdmin = "admin".equals(role) || "rep-1".equals(repId) || repName.contains("ضياء");
+            boolean isSupervisor = "supervisor".equals(role);
+            Set<String> allowedLists = new HashSet<>();
+            boolean hasAllLists = isAdmin;
+
+            if (!hasAllLists && allowedArr != null) {
+                for (int j = 0; j < allowedArr.length(); j++) {
+                    String lid = allowedArr.optString(j, "").trim();
+                    if ("all".equals(lid)) {
+                        hasAllLists = true;
+                        break;
+                    }
+                    if (!lid.isEmpty()) allowedLists.add(lid);
+                }
+            }
+            if (!hasAllLists && isSupervisor && allowedLists.isEmpty()) {
+                hasAllLists = true;
+            }
+
+            boolean isAdminOrUnrestrictedSupervisor = isAdmin || (isSupervisor && hasAllLists);
+
+            // Build lookup maps to resolve listId from contractId / customerName / listName
+            Map<String, String> listNameToId = new HashMap<>();
+            if (customerLists != null) {
+                for (int i = 0; i < customerLists.length(); i++) {
+                    JSONObject l = customerLists.optJSONObject(i);
+                    if (l == null) continue;
+                    String lid = l.optString("id", "").trim();
+                    String lname = normalizeListKey(l.optString("name", ""));
+                    if (!lid.isEmpty() && !lname.isEmpty()) {
+                        listNameToId.put(lname, lid);
+                    }
+                }
+            }
+
+            Map<String, String> contractIdToListId = new HashMap<>();
+            Map<String, String> contractNameToListId = new HashMap<>();
+            Map<String, String> contractIdToCustomerName = new HashMap<>();
+            if (contracts != null) {
+                for (int i = 0; i < contracts.length(); i++) {
+                    JSONObject c = contracts.optJSONObject(i);
+                    if (c == null) continue;
+                    String cid = c.optString("id", "").trim();
+                    String cName = c.optString("customerName", c.optString("customer_name", "")).trim();
+                    String lid = c.optString("listId", c.optString("list_id", "")).trim();
+                    if (lid.isEmpty()) {
+                        String lName = normalizeListKey(c.optString("listName", c.optString("list_name", "")));
+                        if (!lName.isEmpty() && listNameToId.containsKey(lName)) {
+                            lid = listNameToId.get(lName);
+                        }
+                    }
+                    if (!cid.isEmpty() && !cName.isEmpty()) {
+                        contractIdToCustomerName.put(cid, cName);
+                    }
+                    if (!lid.isEmpty()) {
+                        if (!cid.isEmpty()) contractIdToListId.put(cid, lid);
+                        String normCName = normalizeListKey(cName);
+                        if (!normCName.isEmpty()) contractNameToListId.put(normCName, lid);
+                    }
+                }
+            }
+
+            boolean changed = false;
+
+            // 1. New Sales / Contracts -> Anyone who has access to the list
+            if (contracts != null) {
+                for (int i = 0; i < contracts.length(); i++) {
+                    JSONObject c = contracts.optJSONObject(i);
+                    if (c == null) continue;
+                    String cid = c.optString("id", "");
+                    if (cid.isEmpty() || notifiedIds.contains(cid)) continue;
+                    notifiedIds.add(cid);
+                    changed = true;
+
+                    String cListId = c.optString("listId", c.optString("list_id", "")).trim();
+                    if (cListId.isEmpty()) {
+                        String lName = normalizeListKey(c.optString("listName", c.optString("list_name", "")));
+                        if (!lName.isEmpty() && listNameToId.containsKey(lName)) {
+                            cListId = listNameToId.get(lName);
+                        }
+                    }
+                    boolean hasAccess = hasAllLists || (!cListId.isEmpty() && allowedLists.contains(cListId));
+                    if (hasAccess) {
+                        String cName = c.optString("customerName", c.optString("customer_name", "زبون"));
+                        String itemName = c.optString("itemName", c.optString("item_name", "مادة"));
+                        String rName = c.optString("repName", c.optString("rep_name", "المندوب"));
+                        long price = Math.round(c.optDouble("totalPrice", c.optDouble("total_price", 0)));
+                        long inst = Math.round(c.optDouble("dailyInstallment", c.optDouble("daily_installment", 0)));
+                        postNativeBusinessNotification(
+                            context,
+                            "🛍️ إشعار مبيع جديد",
+                            "\"" + cName + "\" - القسط: " + String.format(Locale.US, "%,d", inst) + " د.ع - بقيمة (" + String.format(Locale.US, "%,d", price) + " د.ع) - " + itemName + " (" + rName + ")",
+                            "sale_" + cid
+                        );
+                    }
+                }
+            }
+
+            // 2. Installment Payments -> Anyone who has access to the customer's list
+            if (payments != null) {
+                for (int i = 0; i < payments.length(); i++) {
+                    JSONObject p = payments.optJSONObject(i);
+                    if (p == null) continue;
+                    String pid = p.optString("id", "");
+                    if (pid.isEmpty() || notifiedIds.contains(pid)) continue;
+                    notifiedIds.add(pid);
+                    changed = true;
+
+                    long amt = Math.round(p.optDouble("amountPaid", p.optDouble("amount_paid", p.optDouble("amount", 0))));
+                    if (amt <= 0) continue;
+
+                    String pContractId = p.optString("contractId", p.optString("contract_id", "")).trim();
+                    String pCustName = p.optString("customerName", p.optString("customer_name", "")).trim();
+                    String pListId = p.optString("listId", p.optString("list_id", "")).trim();
+                    if (pListId.isEmpty() && !pContractId.isEmpty() && contractIdToListId.containsKey(pContractId)) {
+                        pListId = contractIdToListId.get(pContractId);
+                    }
+                    if (pListId.isEmpty() && !pCustName.isEmpty()) {
+                        String normCust = normalizeListKey(pCustName);
+                        if (contractNameToListId.containsKey(normCust)) {
+                            pListId = contractNameToListId.get(normCust);
+                        }
+                    }
+                    if (pListId.isEmpty()) {
+                        String lName = normalizeListKey(p.optString("listName", p.optString("list_name", "")));
+                        if (!lName.isEmpty() && listNameToId.containsKey(lName)) {
+                            pListId = listNameToId.get(lName);
+                        }
+                    }
+
+                    boolean hasAccess = hasAllLists || (!pListId.isEmpty() && allowedLists.contains(pListId));
+                    if (hasAccess) {
+                        if (pCustName.isEmpty() && !pContractId.isEmpty() && contractIdToCustomerName.containsKey(pContractId)) {
+                            pCustName = contractIdToCustomerName.get(pContractId);
+                        }
+                        if (pCustName.isEmpty()) pCustName = "زبون";
+                        String rName = p.optString("repName", p.optString("rep_name", "مندوب")).trim();
+                        if (rName.isEmpty()) rName = "مندوب";
+                        postNativeBusinessNotification(
+                            context,
+                            "💰 إشعار تسديد قسط",
+                            "تم تسديد مبلغ (" + String.format(Locale.US, "%,d", amt) + " د.ع) للزبون \"" + pCustName + "\" بواسطة (" + rName + ")",
+                            "payment_" + pid
+                        );
+                    }
+                }
+            }
+
+            // 3. New Appointments -> Anyone who has access to the customer's list
+            if (appointments != null) {
+                for (int i = 0; i < appointments.length(); i++) {
+                    JSONObject a = appointments.optJSONObject(i);
+                    if (a == null) continue;
+                    String aid = a.optString("id", "");
+                    if (aid.isEmpty() || notifiedIds.contains(aid)) continue;
+                    notifiedIds.add(aid);
+                    changed = true;
+
+                    String aContractId = a.optString("contractId", a.optString("contract_id", "")).trim();
+                    String cName = a.optString("customerName", a.optString("customer_name", "زبون")).trim();
+                    String aListId = a.optString("listId", a.optString("list_id", "")).trim();
+                    if (aListId.isEmpty()) {
+                        String lName = normalizeListKey(a.optString("listName", a.optString("list_name", "")));
+                        if (!lName.isEmpty() && listNameToId.containsKey(lName)) {
+                            aListId = listNameToId.get(lName);
+                        }
+                    }
+                    if (aListId.isEmpty() && !aContractId.isEmpty() && contractIdToListId.containsKey(aContractId)) {
+                        aListId = contractIdToListId.get(aContractId);
+                    }
+                    if (aListId.isEmpty() && !cName.isEmpty()) {
+                        String normCust = normalizeListKey(cName);
+                        if (contractNameToListId.containsKey(normCust)) {
+                            aListId = contractNameToListId.get(normCust);
+                        }
+                    }
+
+                    boolean hasAccess = hasAllLists || (!aListId.isEmpty() && allowedLists.contains(aListId));
+                    if (hasAccess) {
+                        String dateStr = a.optString("appointmentDate", a.optString("appointment_date", ""));
+                        String timeStr = a.optString("appointmentTime", a.optString("appointment_time", ""));
+                        String noteStr = a.optString("note", "");
+                        String body = "\"" + cName + "\" - بتاريخ " + dateStr
+                            + (!timeStr.isEmpty() ? (" الساعة " + timeStr) : "")
+                            + (!noteStr.isEmpty() ? (" (" + noteStr + ")") : "");
+                        postNativeBusinessNotification(context, "📅 إشعار موعد جديد", body, "appt_" + aid);
+                    }
+                }
+            }
+
+            // 4. Payment Conflicts (pending_review & resolved) -> Anyone who has access to the list or assigned rep
+            if (conflicts != null) {
+                for (int i = 0; i < conflicts.length(); i++) {
+                    JSONObject c = conflicts.optJSONObject(i);
+                    if (c == null) continue;
+                    String cid = c.optString("id", "");
+                    String status = c.optString("status", "");
+                    if (cid.isEmpty() || (!"pending_review".equals(status) && !"resolved".equals(status))) continue;
+                    String key = cid + "_" + status;
+                    if (notifiedIds.contains(key)) continue;
+                    notifiedIds.add(key);
+                    changed = true;
+
+                    String cRep = c.optString("repName", c.optString("rep_name", "")).trim();
+                    String cContractId = c.optString("contractId", c.optString("contract_id", "")).trim();
+                    String cName = c.optString("customerName", c.optString("customer_name", "زبون")).trim();
+                    String cListId = c.optString("listId", c.optString("list_id", "")).trim();
+                    if (cListId.isEmpty() && !cContractId.isEmpty() && contractIdToListId.containsKey(cContractId)) {
+                        cListId = contractIdToListId.get(cContractId);
+                    }
+                    if (cListId.isEmpty() && !cName.isEmpty()) {
+                        String normCust = normalizeListKey(cName);
+                        if (contractNameToListId.containsKey(normCust)) {
+                            cListId = contractNameToListId.get(normCust);
+                        }
+                    }
+
+                    boolean isMyConflict = !repName.isEmpty() && normalizeListKey(repName).equals(normalizeListKey(cRep));
+                    boolean hasAccess = hasAllLists || isMyConflict || (!cListId.isEmpty() && allowedLists.contains(cListId));
+                    if (hasAccess) {
+                        if ("pending_review".equals(status)) {
+                            postNativeBusinessNotification(
+                                context,
+                                "تنبيه تعارض الدفعات",
+                                "دفعة معلقة للزبون \"" + cName + "\" تتجاوز المتبقي مضافة بواسطة " + (cRep.isEmpty() ? "المندوب" : cRep),
+                                "conflict_" + cid + "_" + status
+                            );
+                        } else {
+                            long accepted = Math.round(c.optDouble("acceptedAmount", c.optDouble("accepted_amount", c.optDouble("actualRemainingBalance", c.optDouble("actual_remaining_balance", 0)))));
+                            long attempted = Math.round(c.optDouble("attemptedAmount", c.optDouble("attempted_amount", 0)));
+                            long excess = (c.has("excessAmount") || c.has("excess_amount"))
+                                ? Math.round(c.optDouble("excessAmount", c.optDouble("excess_amount", 0)))
+                                : Math.max(0L, attempted - accepted);
+                            postNativeBusinessNotification(
+                                context,
+                                "🔔 إشعار تسوية وتصفية دفعة",
+                                "تمت تسوية حساب \"" + cName + "\" (المقبول: " + String.format(Locale.US, "%,d", accepted) + " د.ع | الفائض بحوزة " + (cRep.isEmpty() ? "المندوب" : cRep) + ": " + String.format(Locale.US, "%,d", excess) + " د.ع)",
+                                "conflict_" + cid + "_" + status
+                            );
+                        }
+                    }
+                }
+            }
+
+            // 5. Employee / Rep Debts & Repayments -> Only Admin/Unrestricted Supervisor or the owning employee/rep
+            if (empTxs != null) {
+                for (int i = 0; i < empTxs.length(); i++) {
+                    JSONObject t = empTxs.optJSONObject(i);
+                    if (t == null) continue;
+                    String tid = t.optString("id", "");
+                    if (tid.isEmpty() || notifiedIds.contains(tid)) continue;
+                    notifiedIds.add(tid);
+                    changed = true;
+
+                    String empName = t.optString("employeeName", t.optString("employee_name", ""));
+                    String empId = t.optString("employeeId", t.optString("employee_id", ""));
+                    boolean isTarget = isAdminOrUnrestrictedSupervisor
+                        || (!repName.isEmpty() && normalizeListKey(repName).equals(normalizeListKey(empName)))
+                        || (!repId.isEmpty() && (repId.equals(empId) || ("rep-emp-" + repId).equals(empId) || ("rep_" + repId).equals(empId)));
+                    if (isTarget) {
+                        long amt = Math.round(t.optDouble("amount", 0));
+                        String type = t.optString("type", "");
+                        String note = t.optString("notes", t.optString("note", ""));
+                        String fmtAmt = String.format(Locale.US, "%,d", amt);
+                        if ("loan".equals(type)) {
+                            postNativeBusinessNotification(
+                                context,
+                                "💸 إشعار دين / سلفة",
+                                "تم تسجيل سلفة/دين بمبلغ (" + fmtAmt + " د.ع)" + (!empName.isEmpty() ? (" لـ \"" + empName + "\"") : "") + (!note.isEmpty() ? (" - " + note) : ""),
+                                "emp_debt_" + tid
+                            );
+                        } else {
+                            postNativeBusinessNotification(
+                                context,
+                                "💵 إشعار راجع دين",
+                                "تم تسجيل سداد/راجع دين بمبلغ (" + fmtAmt + " د.ع)" + (!empName.isEmpty() ? (" من \"" + empName + "\"") : "") + (!note.isEmpty() ? (" - " + note) : ""),
+                                "emp_repay_" + tid
+                            );
+                        }
+                    }
+                }
+            }
+
+            if (changed) {
+                JSONArray out = new JSONArray();
+                int skip = Math.max(0, notifiedIds.size() - 5000);
+                int idx = 0;
+                for (String id : notifiedIds) {
+                    if (idx++ >= skip) out.put(id);
+                }
+                prefs.edit().putString(KEY_NATIVE_NOTIFIED_IDS, out.toString()).commit();
+            }
+        } catch (Throwable e) {
+            Log.w(TAG, "dispatchNativeNotificationsFromPull error: " + e.getMessage());
+        }
     }
 
     private void acquirePartialWakeLock() {

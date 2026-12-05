@@ -696,6 +696,7 @@ async function checkAndDispatchBackgroundNotifications(serverData, localSnapshot
   if (isFirstRun) {
     const allExistingIds = [];
     if (Array.isArray(serverData.contracts)) serverData.contracts.forEach((c) => c && c.id && allExistingIds.push(c.id));
+    if (Array.isArray(serverData.payments)) serverData.payments.forEach((p) => p && p.id && allExistingIds.push(p.id));
     if (Array.isArray(serverData.appointments)) serverData.appointments.forEach((a) => a && a.id && allExistingIds.push(a.id));
     if (Array.isArray(serverData.employeeTransactions)) serverData.employeeTransactions.forEach((t) => t && t.id && allExistingIds.push(t.id));
     if (Array.isArray(serverData.paymentConflicts)) serverData.paymentConflicts.forEach((c) => c && c.id && allExistingIds.push(`${c.id}_${c.status}`));
@@ -715,6 +716,102 @@ async function checkAndDispatchBackgroundNotifications(serverData, localSnapshot
     return;
   }
 
+  // Block external notifications when no rep is logged in
+  if (!currentRep || !currentRep.id) {
+    return;
+  }
+
+  // Refresh latest role & allowedListIds from serverData.reps if available
+  const normSwStr = (v) => String(v || '').trim().toLowerCase();
+  if (Array.isArray(serverData.reps)) {
+    const freshRep = serverData.reps.find(
+      (r) => r && (r.id === currentRep.id || (currentRep.name && r.name && normSwStr(r.name) === normSwStr(currentRep.name)))
+    );
+    if (freshRep) {
+      currentRep = {
+        ...currentRep,
+        role: freshRep.role || currentRep.role,
+        allowedListIds: freshRep.allowedListIds ?? freshRep.allowed_list_ids ?? currentRep.allowedListIds,
+      };
+    }
+  }
+
+  const parseSwAllowed = (raw) => {
+    if (!raw) return [];
+    if (Array.isArray(raw)) return raw.map((x) => String(x || '').trim()).filter(Boolean);
+    if (typeof raw === 'string') {
+      const tr = raw.trim();
+      if (!tr) return [];
+      if (tr.startsWith('[')) {
+        try {
+          const parsed = JSON.parse(tr);
+          if (Array.isArray(parsed)) return parsed.map((x) => String(x || '').trim()).filter(Boolean);
+        } catch (e) {}
+      }
+      return tr.split(',').map((x) => x.trim()).filter(Boolean);
+    }
+    return [];
+  };
+
+  const isAdmin = currentRep.role === 'admin' || currentRep.id === 'rep-1' || Boolean(currentRep.name && currentRep.name.includes('ضياء'));
+  const isSupervisor = currentRep.role === 'supervisor';
+  const allowedListIds = parseSwAllowed(currentRep.allowedListIds);
+  const hasAllLists = isAdmin || allowedListIds.includes('all') || (isSupervisor && allowedListIds.length === 0);
+  const isAdminOrUnrestrictedSupervisor = isAdmin || (isSupervisor && hasAllLists);
+
+  // Build list & contract lookup maps
+  const listNameToId = new Map();
+  if (Array.isArray(serverData.customerLists)) {
+    for (const l of serverData.customerLists) {
+      if (l && l.id && l.name) listNameToId.set(normSwStr(l.name), String(l.id).trim());
+    }
+  }
+
+  const contractIdToListId = new Map();
+  const contractNameToListId = new Map();
+  const contractIdToCustomerName = new Map();
+  if (Array.isArray(serverData.contracts)) {
+    for (const c of serverData.contracts) {
+      if (!c) continue;
+      const cid = String(c.id || '').trim();
+      const cName = String(c.customerName || c.customer_name || '').trim();
+      let lid = String(c.listId || c.list_id || '').trim();
+      if (!lid) {
+        const lName = normSwStr(c.listName || c.list_name);
+        if (lName && listNameToId.has(lName)) lid = listNameToId.get(lName);
+      }
+      if (cid && cName) contractIdToCustomerName.set(cid, cName);
+      if (lid) {
+        if (cid) contractIdToListId.set(cid, lid);
+        if (cName) contractNameToListId.set(normSwStr(cName), lid);
+      }
+    }
+  }
+
+  const resolveSwListId = (rec) => {
+    if (!rec) return null;
+    const directId = String(rec.listId || rec.list_id || '').trim();
+    if (directId) return directId;
+    const directName = normSwStr(rec.listName || rec.list_name);
+    if (directName && listNameToId.has(directName)) return listNameToId.get(directName);
+    const cId = String(rec.contractId || rec.contract_id || '').trim();
+    if (cId && contractIdToListId.has(cId)) return contractIdToListId.get(cId);
+    const cName = normSwStr(rec.customerName || rec.customer_name);
+    if (cName && contractNameToListId.has(cName)) return contractNameToListId.get(cName);
+    return null;
+  };
+
+  const swCanAccessList = (listId, listName) => {
+    if (hasAllLists) return true;
+    if (allowedListIds.length === 0) return false;
+    if (listId && allowedListIds.includes(String(listId).trim())) return true;
+    if (listName) {
+      const resolvedFromName = listNameToId.get(normSwStr(listName));
+      if (resolvedFromName && allowedListIds.includes(resolvedFromName)) return true;
+    }
+    return false;
+  };
+
   const newNotifiedIds = [];
 
   // A. Sales (Contracts) -> Anyone who has access to the customer list
@@ -723,19 +820,12 @@ async function checkAndDispatchBackgroundNotifications(serverData, localSnapshot
       if (!c || !c.id || notifiedIds.has(c.id)) continue;
       newNotifiedIds.push(c.id);
 
-      const hasAccess =
-        !currentRep ||
-        currentRep.role === 'admin' ||
-        (currentRep.name && currentRep.name.includes('ضياء')) ||
-        currentRep.id === 'rep-1' ||
-        (currentRep.allowedListIds &&
-          (currentRep.allowedListIds.includes('all') || (c.listId && currentRep.allowedListIds.includes(c.listId))));
-
-      if (hasAccess) {
-        const priceFmt = Number(c.totalPrice || 0).toLocaleString('en-US');
+      const effectiveListId = resolveSwListId(c);
+      if (swCanAccessList(effectiveListId, c.listName || c.list_name)) {
+        const priceFmt = Number(c.totalPrice || c.total_price || 0).toLocaleString('en-US');
         const instFmt = Number(c.dailyInstallment || c.daily_installment || 0).toLocaleString('en-US');
         self.registration.showNotification('🛍️ إشعار مبيع جديد', {
-          body: `"${c.customerName}" - القسط: ${instFmt} د.ع - بقيمة (${priceFmt} د.ع) - ${c.itemName || 'مادة'} (${c.repName || 'المندوب'})`,
+          body: `"${c.customerName || c.customer_name || 'زبون'}" - القسط: ${instFmt} د.ع - بقيمة (${priceFmt} د.ع) - ${c.itemName || c.item_name || 'مادة'} (${c.repName || c.rep_name || 'المندوب'})`,
           icon: '/pwa-192x192.png',
           badge: '/favicon.png',
           tag: `sale_${c.id}`,
@@ -746,25 +836,46 @@ async function checkAndDispatchBackgroundNotifications(serverData, localSnapshot
     }
   }
 
-  // B. Appointments -> Anyone who has access to the customer list
+  // B. Installments / Payments -> Anyone who has access to the customer list
+  if (Array.isArray(serverData.payments)) {
+    for (const p of serverData.payments) {
+      if (!p || !p.id || notifiedIds.has(p.id)) continue;
+      newNotifiedIds.push(p.id);
+
+      const amt = Number(p.amountPaid ?? p.amount_paid ?? p.amount ?? 0);
+      if (amt <= 0) continue;
+
+      const effectiveListId = resolveSwListId(p);
+      if (swCanAccessList(effectiveListId, p.listName || p.list_name)) {
+        const pContractId = String(p.contractId || p.contract_id || '').trim();
+        const cName = p.customerName || p.customer_name || (pContractId && contractIdToCustomerName.get(pContractId)) || 'زبون';
+        const rName = p.repName || p.rep_name || 'مندوب';
+        self.registration.showNotification('💰 إشعار تسديد قسط', {
+          body: `تم تسديد مبلغ (${amt.toLocaleString('en-US')} د.ع) للزبون "${cName}" بواسطة (${rName})`,
+          icon: '/pwa-192x192.png',
+          badge: '/favicon.png',
+          tag: `payment_${p.id}`,
+          vibrate: [200, 100, 200],
+          renotify: true,
+        }).catch(() => {});
+      }
+    }
+  }
+
+  // C. Appointments -> Anyone who has access to the customer list
   if (Array.isArray(serverData.appointments)) {
     for (const a of serverData.appointments) {
       if (!a || !a.id || notifiedIds.has(a.id)) continue;
       newNotifiedIds.push(a.id);
 
-      const matchedC = (serverData.contracts || []).find((c) => c.id === a.contractId || (a.customerName && c.customerName === a.customerName));
-      const effectiveListId = a.listId || matchedC?.listId;
-      const hasAccess =
-        !currentRep ||
-        currentRep.role === 'admin' ||
-        (currentRep.name && currentRep.name.includes('ضياء')) ||
-        currentRep.id === 'rep-1' ||
-        (currentRep.allowedListIds &&
-          (currentRep.allowedListIds.includes('all') || (effectiveListId && currentRep.allowedListIds.includes(effectiveListId))));
-
-      if (hasAccess) {
+      const effectiveListId = resolveSwListId(a);
+      if (swCanAccessList(effectiveListId, a.listName || a.list_name)) {
+        const cName = a.customerName || a.customer_name || 'زبون';
+        const apptDate = a.appointmentDate || a.appointment_date || '';
+        const apptTime = a.appointmentTime || a.appointment_time || '';
+        const apptNote = a.note || a.notes || '';
         self.registration.showNotification('📅 إشعار موعد جديد', {
-          body: `"${a.customerName}" - بتاريخ ${a.appointmentDate}${a.appointmentTime ? ` الساعة ${a.appointmentTime}` : ''}${a.note ? ` (${a.note})` : ''}`,
+          body: `"${cName}" - بتاريخ ${apptDate}${apptTime ? ` الساعة ${apptTime}` : ''}${apptNote ? ` (${apptNote})` : ''}`,
           icon: '/pwa-192x192.png',
           badge: '/favicon.png',
           tag: `new_appt_${a.id}`,
@@ -775,57 +886,72 @@ async function checkAndDispatchBackgroundNotifications(serverData, localSnapshot
     }
   }
 
-  // C. Payment Conflicts -> Anyone who has access to the list or assigned rep
+  // D. Payment Conflicts (pending_review & resolved) -> Anyone who has access to the list or assigned rep
   if (Array.isArray(serverData.paymentConflicts)) {
     for (const c of serverData.paymentConflicts) {
-      if (!c || !c.id || c.status !== 'pending_review') continue;
+      if (!c || !c.id || (c.status !== 'pending_review' && c.status !== 'resolved')) continue;
       const conflictKey = `${c.id}_${c.status}`;
       if (notifiedIds.has(conflictKey)) continue;
       newNotifiedIds.push(conflictKey);
 
-      const matchedC = (serverData.contracts || []).find((con) => con.id === c.contractId || con.customerName === c.customerName);
-      const isSupervisorOrAdmin = !currentRep || currentRep.role === 'admin' || currentRep.role === 'supervisor';
-      const isAssociatedRep = Boolean(currentRep && (c.repName === currentRep.name || matchedC?.repName === currentRep.name));
-      const isAllowedList = Boolean(
-        isSupervisorOrAdmin ||
-        (currentRep?.allowedListIds && currentRep.allowedListIds.includes('all')) ||
-        (matchedC?.listId && currentRep?.allowedListIds && currentRep.allowedListIds.includes(matchedC.listId))
+      const effectiveListId = resolveSwListId(c);
+      const isAssociatedRep = Boolean(
+        currentRep.name &&
+        c.repName &&
+        normSwStr(c.repName) === normSwStr(currentRep.name)
       );
-
-      if (isSupervisorOrAdmin || isAssociatedRep || isAllowedList) {
-        self.registration.showNotification('تنبيه تعارض الدفعات', {
-          body: `دفعة معلقة للزبون "${c.customerName}" تتجاوز المتبقي مضافة بواسطة المندوب ${c.repName || 'المندوب'}`,
-          icon: '/pwa-192x192.png',
-          badge: '/favicon.png',
-          tag: `conflict_${c.id}`,
-          vibrate: [200, 100, 200],
-          renotify: true,
-        }).catch(() => {});
+      if (isAssociatedRep || swCanAccessList(effectiveListId, c.listName || c.list_name)) {
+        const cName = c.customerName || c.customer_name || 'زبون';
+        const cRep = c.repName || c.rep_name || 'المندوب';
+        if (c.status === 'pending_review') {
+          self.registration.showNotification('تنبيه تعارض الدفعات', {
+            body: `دفعة معلقة للزبون "${cName}" تتجاوز المتبقي مضافة بواسطة المندوب ${cRep}`,
+            icon: '/pwa-192x192.png',
+            badge: '/favicon.png',
+            tag: `conflict_${c.id}_${c.status}`,
+            vibrate: [200, 100, 200],
+            renotify: true,
+          }).catch(() => {});
+        } else {
+          const accepted = Number(c.acceptedAmount ?? c.accepted_amount ?? c.actualRemainingBalance ?? c.actual_remaining_balance ?? 0);
+          const attempted = Number(c.attemptedAmount ?? c.attempted_amount ?? 0);
+          const excess = c.excessAmount !== undefined || c.excess_amount !== undefined
+            ? Number(c.excessAmount ?? c.excess_amount ?? 0)
+            : Math.max(0, attempted - accepted);
+          self.registration.showNotification('🔔 إشعار تسوية وتصفية دفعة', {
+            body: `تمت تسوية حساب "${cName}" (المقبول: ${accepted.toLocaleString('en-US')} د.ع | الفائض بحوزة ${cRep}: ${excess.toLocaleString('en-US')} د.ع)`,
+            icon: '/pwa-192x192.png',
+            badge: '/favicon.png',
+            tag: `conflict_${c.id}_${c.status}`,
+            vibrate: [200, 100, 200],
+            renotify: true,
+          }).catch(() => {});
+        }
       }
     }
   }
 
-  // D. Debts / Advances / Repayments -> ONLY for the representative who owns the debt/repayment
+  // E. Debts / Advances / Repayments -> Admin/Unrestricted Supervisor or the representative who owns the debt/repayment
   if (Array.isArray(serverData.employeeTransactions)) {
     for (const t of serverData.employeeTransactions) {
       if (!t || !t.id || notifiedIds.has(t.id)) continue;
       newNotifiedIds.push(t.id);
 
+      const empName = t.employeeName || t.employee_name || '';
+      const empId = t.employeeId || t.employee_id || '';
       const isTargetRep = Boolean(
-        !currentRep ||
-        currentRep.role === 'admin' ||
-        currentRep.role === 'supervisor' ||
-        (t.employeeName && currentRep.name && t.employeeName.trim().toLowerCase() === currentRep.name.trim().toLowerCase()) ||
-        t.employeeId === currentRep.id ||
-        t.employeeId === `rep-emp-${currentRep.id}` ||
-        t.employeeId === `rep_${currentRep.id}`
+        isAdminOrUnrestrictedSupervisor ||
+        (empName && currentRep.name && normSwStr(empName) === normSwStr(currentRep.name)) ||
+        empId === currentRep.id ||
+        empId === `rep-emp-${currentRep.id}` ||
+        empId === `rep_${currentRep.id}`
       );
 
       if (isTargetRep) {
         const amtFmt = Number(t.amount || 0).toLocaleString('en-US');
         if (t.type === 'loan') {
           self.registration.showNotification('💸 إشعار دين / سلفة', {
-            body: `تم تسجيل سلفة/دين بمبلغ (${amtFmt} د.ع) لـ "${t.employeeName || 'الموظف'}"${t.note ? ` - ${t.note}` : ''}`,
+            body: `تم تسجيل سلفة/دين بمبلغ (${amtFmt} د.ع) لـ "${empName || 'الموظف'}"${t.note ? ` - ${t.note}` : ''}`,
             icon: '/pwa-192x192.png',
             badge: '/favicon.png',
             tag: `emp_debt_${t.id}`,
@@ -834,7 +960,7 @@ async function checkAndDispatchBackgroundNotifications(serverData, localSnapshot
           }).catch(() => {});
         } else {
           self.registration.showNotification('💵 إشعار راجع دين', {
-            body: `تم تسجيل سداد/راجع دين بمبلغ (${amtFmt} د.ع) من "${t.employeeName || 'الموظف'}"${t.note ? ` - ${t.note}` : ''}`,
+            body: `تم تسجيل سداد/راجع دين بمبلغ (${amtFmt} د.ع) من "${empName || 'الموظف'}"${t.note ? ` - ${t.note}` : ''}`,
             icon: '/pwa-192x192.png',
             badge: '/favicon.png',
             tag: `emp_repay_${t.id}`,
@@ -845,8 +971,6 @@ async function checkAndDispatchBackgroundNotifications(serverData, localSnapshot
       }
     }
   }
-
-  // E. Installments / Payments: Strictly cancelled / no notification per user request.
 
   // 4. Save updated notified IDs back to IndexedDB
   if (newNotifiedIds.length > 0) {

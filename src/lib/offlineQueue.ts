@@ -10,6 +10,7 @@ import {
   verifyAndReconcileUntilMatched,
   mirrorLocalSnapshotToIndexedDb,
   loadSnapshotFromIndexedDbIfAvailable,
+  checkNativeBackgroundPulledSnapshot,
 } from './postgresClient';
 
 export type ActionStatus = 'pending' | 'syncing' | 'synced';
@@ -1691,6 +1692,7 @@ export function triggerImmediateSync(callback?: () => Promise<void>) {
     try {
       const res = await flushPendingQueue();
       if (!isUserActivelyTypingOrInputFocused()) {
+        await checkNativeBackgroundPulledSnapshot(false).catch(() => false);
         reconcileAllLocalWithDatabase().catch(() => {});
         if (callback) {
           await callback().catch(() => {});
@@ -1710,7 +1712,12 @@ export function triggerImmediateSync(callback?: () => Promise<void>) {
 if (typeof window !== 'undefined') {
   (window as any).alkarrarFlushQueue = () => {
     sendBeaconOnExit();
-    return flushPendingQueue();
+    const res = flushPendingQueue();
+    if (!isUserActivelyTypingOrInputFocused()) {
+      checkNativeBackgroundPulledSnapshot(false).catch(() => false);
+      reconcileAllLocalWithDatabase({ force: false }).catch(() => {});
+    }
+    return res;
   };
   (window as any).alkarrarSendBeacon = sendBeaconOnExit;
   (window as any).alkarrarOnSyncSuccess = () => {
@@ -2135,7 +2142,7 @@ export function initBackgroundSync(syncCallback?: () => Promise<void>) {
 
     // 3. Setup Periodic Background Task & Dedicated Web Worker Heartbeat
     const SYNC_INTERVAL_MS = 10 * 1000;
-    setInterval(() => {
+    setInterval(async () => {
       if (isUserActivelyTypingOrInputFocused()) return;
       const queue = getPendingQueueSync();
       const hasUnsynced = queue.some((i) => i.status !== 'synced');
@@ -2143,6 +2150,31 @@ export function initBackgroundSync(syncCallback?: () => Promise<void>) {
         console.log('[10-Second Background Task] Detected pending offline actions. Running silent sync to Postgres...');
         flushPendingQueue().catch(() => {});
       }
+      // Check if native background sync or BackgroundRunner pulled a newer snapshot while app was paused/closed
+      try {
+        const lastAppliedTs = Number(localStorage.getItem('alkarrar_last_applied_pull_ts') || '0') || 0;
+        const bridge =
+          (window as any).AndroidInterface ||
+          (window as any).AndroidPrinter ||
+          (window as any).Android ||
+          (window as any).AndroidBridge;
+        let hasNewNativePull = false;
+        if (bridge && typeof bridge.getPulledSnapshotTimestamp === 'function') {
+          const nativeTs = Number(bridge.getPulledSnapshotTimestamp() || 0) || 0;
+          if (nativeTs > lastAppliedTs) {
+            hasNewNativePull = true;
+          }
+        }
+        if (!hasNewNativePull) {
+          const { value: prefTs } = await Preferences.get({ key: 'alkarrar_background_pulled_at' }).catch(() => ({ value: null }));
+          if (prefTs && Number(prefTs) > lastAppliedTs) {
+            hasNewNativePull = true;
+          }
+        }
+        if (hasNewNativePull && !isUserActivelyTypingOrInputFocused()) {
+          await checkNativeBackgroundPulledSnapshot(true).catch(() => false);
+        }
+      } catch (e) {}
       // Also trigger BackgroundRunner event if available
       try {
         if (BackgroundRunner && typeof BackgroundRunner.dispatchEvent === 'function' && !isUserActivelyTypingOrInputFocused()) {

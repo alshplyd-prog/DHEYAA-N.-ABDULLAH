@@ -286,8 +286,8 @@ export const ServerQueriesModal: React.FC<ServerQueriesModalProps> = ({
 - التطبيق (محلياً): ${localFundsBalance.toLocaleString('en-US')} د.ع (${localFundsCount} صندوق)
 
 2. الزبائن:
-- السيرفر (Hostinger): ${data.customers.total} زبون (الواصل: ${data.customers.totalPaid.toLocaleString('en-US')} | الباقي: ${data.customers.totalRemaining.toLocaleString('en-US')})
-- التطبيق (محلياً): ${uniqueLocalCustomersCount} زبون (الواصل: ${localPaidAmount.toLocaleString('en-US')} | الباقي: ${localRemainingAmount.toLocaleString('en-US')})
+- السيرفر (Hostinger): ${data.customers.total} زبون${data.contracts.total > data.customers.total ? ` (من أصل ${data.contracts.total} عقد)` : ''} (الواصل: ${data.customers.totalPaid.toLocaleString('en-US')} | الباقي: ${data.customers.totalRemaining.toLocaleString('en-US')})
+- التطبيق (محلياً): ${uniqueLocalCustomersCount} زبون${localContractsCount > uniqueLocalCustomersCount ? ` (من أصل ${localContractsCount} عقد)` : ''} (الواصل: ${localPaidAmount.toLocaleString('en-US')} | الباقي: ${localRemainingAmount.toLocaleString('en-US')})
 
 3. التسديدات والمقبوضات:
 - السيرفر (Hostinger): ${data.payments.totalAmount.toLocaleString('en-US')} د.ع (${data.payments.totalCount} عملية)
@@ -426,7 +426,9 @@ export const ServerQueriesModal: React.FC<ServerQueriesModalProps> = ({
                     {data.customers.total.toLocaleString('en-US')} زبون
                   </div>
                   <div className="text-[10px] font-bold text-sky-600 dark:text-sky-400 mt-0.5 truncate">
-                    واصل: {data.customers.totalPaid.toLocaleString('en-US')}
+                    {data.contracts.total > data.customers.total
+                      ? `من ${data.contracts.total.toLocaleString('en-US')} عقد • واصل: ${data.customers.totalPaid.toLocaleString('en-US')}`
+                      : `واصل: ${data.customers.totalPaid.toLocaleString('en-US')}`}
                   </div>
                 </div>
 
@@ -585,6 +587,11 @@ export const ServerQueriesModal: React.FC<ServerQueriesModalProps> = ({
                         <td className="p-3 bg-emerald-50/30 dark:bg-emerald-950/10 border-x border-emerald-100 dark:border-emerald-900/40 font-black text-slate-900 dark:text-slate-100">
                           <div>
                             عدد الزبائن: <span className="text-slate-900 dark:text-slate-100">{data.customers.total.toLocaleString('en-US')} زبون</span>
+                            {data.contracts.total > data.customers.total && (
+                              <span className="text-[11px] font-bold text-slate-500 dark:text-slate-400 mr-1.5">
+                                (من أصل {data.contracts.total.toLocaleString('en-US')} عقد)
+                              </span>
+                            )}
                           </div>
                           <div className="text-[11px] font-bold text-emerald-700 dark:text-emerald-400 mt-0.5">
                             الواصل: {data.customers.totalPaid.toLocaleString('en-US')} د.ع | الباقي: {data.customers.totalRemaining.toLocaleString('en-US')} د.ع
@@ -593,6 +600,11 @@ export const ServerQueriesModal: React.FC<ServerQueriesModalProps> = ({
                         <td className="p-3 bg-indigo-50/30 dark:bg-indigo-950/10 border-l border-indigo-100 dark:border-indigo-900/40 font-black text-slate-900 dark:text-slate-100">
                           <div>
                             عدد الزبائن: <span className="text-slate-900 dark:text-slate-100">{displayLocalCustomersCount.toLocaleString('en-US')} زبون</span>
+                            {localContractsCount > displayLocalCustomersCount && (
+                              <span className="text-[11px] font-bold text-slate-500 dark:text-slate-400 mr-1.5">
+                                (من أصل {localContractsCount.toLocaleString('en-US')} عقد)
+                              </span>
+                            )}
                           </div>
                           <div className="text-[11px] font-bold text-indigo-700 dark:text-indigo-400 mt-0.5">
                             الواصل: {localPaidAmount.toLocaleString('en-US')} د.ع | الباقي: {localRemainingAmount.toLocaleString('en-US')} د.ع

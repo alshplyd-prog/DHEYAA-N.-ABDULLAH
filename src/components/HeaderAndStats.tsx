@@ -46,7 +46,7 @@ import { Language, InstallmentContract, PaymentRecord, ActiveTab, SalesRepresent
 import { DEFAULT_REPS } from '../data/initialContracts';
 import { reconcileAllLocalWithDatabase } from '../lib/postgresClient';
 import { requestAllBackgroundAndSyncPermissions } from '../lib/offlineQueue';
-import { isAppointmentDueForNotification, requestExternalNotificationPermission, showBrowserNotification } from '../lib/dateUtils';
+import { isAppointmentDueForNotification, requestExternalNotificationPermission, showBrowserNotification, canRepAccessList, resolveEffectiveListId } from '../lib/dateUtils';
 
 interface AppNotificationItem {
   id: string;
@@ -499,19 +499,16 @@ export const HeaderAndStats: React.FC<HeaderAndStatsProps> = ({
       return false;
     };
 
-    // Strict list permission checker: non-admin reps can ONLY see items belonging to lists they have access to
-    const isRepAllowedList = (listId?: string | null): boolean => {
-      if (isSupervisorOrAdmin) return true;
+    // Strict list permission checker: anyone who can access a list sees every notification related to it
+    const isRepAllowedList = (listId?: string | null, listName?: string | null): boolean => {
       if (!currentRep) return true;
-      if (currentRep.allowedListIds && currentRep.allowedListIds.includes('all')) return true;
-      if (!listId) return false;
-      if (!currentRep.allowedListIds || currentRep.allowedListIds.length === 0) return false;
-      return currentRep.allowedListIds.includes(listId);
+      return canRepAccessList(currentRep, listId, listName, customerLists);
     };
 
     // 1. New sales alerts: shown strictly to users with access to the customer list
     contracts.forEach((c) => {
-      const hasAccess = isRepAllowedList(c.listId);
+      const resolvedListId = resolveEffectiveListId(c, undefined, customerLists);
+      const hasAccess = isRepAllowedList(resolvedListId, c.listName);
 
       const displayRepName =
         c.repName === 'سيد نزار' || c.customerName?.includes('محمد خالد')
@@ -519,7 +516,7 @@ export const HeaderAndStats: React.FC<HeaderAndStatsProps> = ({
           : c.repName || (isAr ? 'المسؤول' : 'Admin');
 
       if (hasAccess) {
-        const listName = c.listName || (c.listId ? listMap.get(c.listId) : '') || (isAr ? 'عامة' : 'General');
+        const listName = c.listName || (resolvedListId ? listMap.get(resolvedListId) : '') || (isAr ? 'عامة' : 'General');
         items.push({
           id: `sale-${c.id}`,
           type: 'sale',
@@ -535,6 +532,39 @@ export const HeaderAndStats: React.FC<HeaderAndStatsProps> = ({
           listName,
         });
       }
+    });
+
+    // 1b. Installment payments alerts: shown strictly to users with access to the customer list
+    payments.forEach((p) => {
+      const amt = Number(p.amountPaid ?? (p as any).amount ?? 0);
+      if (amt <= 0) return;
+      const matchedC = contracts.find((c) =>
+        p.contractId
+          ? c.id === p.contractId
+          : Boolean(p.customerName && c.customerName && c.customerName.trim().toLowerCase() === p.customerName.trim().toLowerCase())
+      );
+      const resolvedListId = resolveEffectiveListId(p, contracts, customerLists);
+      const resolvedListName = (p as any).listName || matchedC?.listName || (resolvedListId ? listMap.get(resolvedListId) : '');
+      if (!isRepAllowedList(resolvedListId, resolvedListName)) return;
+
+      const cName = p.customerName || matchedC?.customerName || (isAr ? 'زبون' : 'Customer');
+      const rName = p.repName || matchedC?.repName || (isAr ? 'مندوب' : 'Rep');
+      const ts = p.createdAt || p.paymentDate || new Date().toISOString();
+      items.push({
+        id: `pay-${p.id}`,
+        type: 'payment',
+        title: isAr ? 'إشعار تسديد قسط' : 'Installment Payment',
+        message: isAr
+          ? `تم تسديد مبلغ (${amt.toLocaleString('en-US')} د.ع) للزبون "${cName}"${resolvedListName ? ` في قائمة (${resolvedListName})` : ''} بواسطة (${rName})`
+          : `Payment of (${amt.toLocaleString('en-US')} IQD) received for "${cName}" by ${rName}`,
+        timestamp: ts,
+        dateObj: new Date(ts),
+        customerName: cName,
+        contractId: p.contractId || matchedC?.id,
+        repName: rName,
+        amount: amt,
+        listName: resolvedListName || undefined,
+      });
     });
 
     // 2. Alert for employee debt (loan) or return debt (repay):
@@ -585,11 +615,15 @@ export const HeaderAndStats: React.FC<HeaderAndStatsProps> = ({
 
     // 3. Payment Conflicts Alerts: shown to everyone opening the list ("والباقي لكل واحد فاتح القائمه")
     paymentConflicts.forEach((conflict) => {
-      const targetContract = contracts.find(
-        (con) => con.id === conflict.contractId || con.customerName === conflict.customerName
+      const targetContract = contracts.find((con) =>
+        conflict.contractId
+          ? con.id === conflict.contractId
+          : Boolean(conflict.customerName && con.customerName && con.customerName.trim().toLowerCase() === conflict.customerName.trim().toLowerCase())
       );
+      const conflictListId = resolveEffectiveListId(conflict, contracts, customerLists);
+      const conflictListName = (conflict as any).listName || targetContract?.listName;
       const isMyConflict = Boolean(currentRep && conflict.repName === currentRep.name);
-      const hasConflictAccess = isSupervisorOrAdmin || isMyConflict || isRepAllowedList(targetContract?.listId);
+      const hasConflictAccess = isMyConflict || isRepAllowedList(conflictListId, conflictListName);
 
       if (!hasConflictAccess) return;
 
@@ -654,7 +688,8 @@ export const HeaderAndStats: React.FC<HeaderAndStatsProps> = ({
         const repNameOfPayment = lastPayment.repName || c.repName || (isAr ? 'المندوب' : 'Rep');
 
         const isMyContract = Boolean(currentRep && (c.repName === currentRep.name || lastPayment.repName === currentRep.name));
-        const hasAccess = isSupervisorOrAdmin || isMyContract || isRepAllowedList(c.listId);
+        const cListId = resolveEffectiveListId(c, undefined, customerLists);
+        const hasAccess = isMyContract || isRepAllowedList(cListId, c.listName);
 
         if (hasAccess) {
           items.push({
@@ -687,8 +722,9 @@ export const HeaderAndStats: React.FC<HeaderAndStatsProps> = ({
       appointments.forEach((app) => {
         // Check if representative has access to this appointment's contract/list
         const matchedApptContract = contracts.find((c) => c.id === app.contractId || (app.customerName && c.customerName.trim().toLowerCase() === app.customerName.trim().toLowerCase()));
-        const apptListId = matchedApptContract?.listId || app.listId;
-        const hasListAccess = isRepAllowedList(apptListId);
+        const apptListId = resolveEffectiveListId(app, contracts, customerLists);
+        const apptListName = app.listName || matchedApptContract?.listName;
+        const hasListAccess = isRepAllowedList(apptListId, apptListName);
 
         if (hasListAccess && isAppointmentDueForNotification(app, contracts, now)) {
           const timeLabel = app.appointmentTime || app.dueTime ? ` [الساعة ${app.appointmentTime || app.dueTime}]` : '';
@@ -1053,7 +1089,7 @@ export const HeaderAndStats: React.FC<HeaderAndStatsProps> = ({
                                 if (notif.type === 'conflict_pending' && onOpenOfflineConflictsModal) {
                                   onOpenOfflineConflictsModal();
                                   setIsNotificationsOpen(false);
-                                } else if (notif.type === 'excess_payment' && onOpenPaymentsHistoryWithFilter && (notif.contractId || notif.customerName)) {
+                                } else if ((notif.type === 'excess_payment' || notif.type === 'payment') && onOpenPaymentsHistoryWithFilter && (notif.contractId || notif.customerName)) {
                                   onOpenPaymentsHistoryWithFilter(notif.contractId || notif.customerName!);
                                   setIsNotificationsOpen(false);
                                 } else if (notif.type === 'appointment_due' && onOpenAppointmentsBox) {
@@ -1072,6 +1108,8 @@ export const HeaderAndStats: React.FC<HeaderAndStatsProps> = ({
                                 className={`p-2 rounded-xl flex-shrink-0 mt-0.5 ${
                                   notif.type === 'sale'
                                     ? 'bg-emerald-100 dark:bg-emerald-950 text-emerald-700 dark:text-emerald-300'
+                                    : notif.type === 'payment'
+                                    ? 'bg-teal-100 dark:bg-teal-950 text-teal-700 dark:text-teal-300'
                                     : notif.type === 'rep_debt'
                                     ? 'bg-amber-100 dark:bg-amber-950 text-amber-700 dark:text-amber-300'
                                     : notif.type === 'appointment_due'
@@ -1084,6 +1122,7 @@ export const HeaderAndStats: React.FC<HeaderAndStatsProps> = ({
                                 }`}
                               >
                                 {notif.type === 'sale' && <Receipt className="w-4 h-4" />}
+                                {notif.type === 'payment' && <CheckCircle2 className="w-4 h-4" />}
                                 {notif.type === 'rep_debt' && <AlertCircle className="w-4 h-4" />}
                                 {notif.type === 'appointment_due' && <CalendarClock className="w-4 h-4 text-amber-600" />}
                                 {notif.type === 'rep_repay' && <CheckCircle2 className="w-4 h-4" />}

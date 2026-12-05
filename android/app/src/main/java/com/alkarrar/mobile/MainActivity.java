@@ -68,16 +68,23 @@ public class MainActivity extends BridgeActivity {
             Log.w(TAG, "BluetoothAdapter init error: " + e.getMessage());
         }
 
-        // Register receiver for sync events
+        // Register receiver for sync & background pull events
         try {
             syncReceiver = new BroadcastReceiver() {
                 @Override
                 public void onReceive(Context context, Intent intent) {
-                    Log.i(TAG, "Sync broadcast received in MainActivity");
-                    triggerWebSync();
+                    String action = intent != null ? intent.getAction() : "";
+                    Log.i(TAG, "Sync broadcast received in MainActivity: " + action);
+                    if ("com.alkarrar.mobile.BACKGROUND_PULL_COMPLETE".equals(action)) {
+                        triggerWebPullRefresh();
+                    } else {
+                        triggerWebPullRefresh();
+                        triggerWebSync();
+                    }
                 }
             };
             IntentFilter filter = new IntentFilter("com.alkarrar.mobile.INTERNET_RESTORED");
+            filter.addAction("com.alkarrar.mobile.BACKGROUND_PULL_COMPLETE");
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 registerReceiver(syncReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
             } else {
@@ -89,10 +96,12 @@ public class MainActivity extends BridgeActivity {
 
         // Register Native Bluetooth & Printer Javascript Interface safely
         setupWebViewInterface();
+        ForegroundSyncService.setAppUiForeground(true);
 
-        // Enqueue background sync worker for silent periodic execution (push & pull) without persistent status bar notification
+        // Enqueue background sync worker (both immediate/connected and periodic 15m)
         try {
             SyncWorker.enqueueWork(this);
+            SyncWorker.enqueuePeriodicWork(this);
         } catch (Throwable e) {
             Log.w(TAG, "SyncWorker init error: " + e.getMessage());
         }
@@ -129,7 +138,9 @@ public class MainActivity extends BridgeActivity {
     @Override
     public void onResume() {
         super.onResume();
+        ForegroundSyncService.setAppUiForeground(true);
         setupWebViewInterface();
+        triggerWebPullRefresh();
         triggerWebSync();
         try {
             ForegroundSyncService.startSyncService(this);
@@ -138,30 +149,36 @@ public class MainActivity extends BridgeActivity {
 
     @Override
     public void onPause() {
+        ForegroundSyncService.setAppUiForeground(false);
         super.onPause();
         triggerWebSync();
         try {
             ForegroundSyncService.triggerSyncNow(this);
             SyncWorker.enqueueImmediateWork(this);
+            SyncWorker.enqueuePeriodicWork(this);
         } catch (Throwable ignored) {}
     }
 
     @Override
     public void onStop() {
+        ForegroundSyncService.setAppUiForeground(false);
         super.onStop();
         triggerWebSync();
         try {
             ForegroundSyncService.triggerSyncNow(this);
             SyncWorker.enqueueImmediateWork(this);
+            SyncWorker.enqueuePeriodicWork(this);
         } catch (Throwable ignored) {}
     }
 
     @Override
     public void onDestroy() {
+        ForegroundSyncService.setAppUiForeground(false);
         triggerWebSync();
         try {
             ForegroundSyncService.triggerSyncNow(this);
             SyncWorker.enqueueImmediateWork(this);
+            SyncWorker.enqueuePeriodicWork(this);
         } catch (Throwable ignored) {}
         try {
             if (syncReceiver != null) {
@@ -169,6 +186,27 @@ public class MainActivity extends BridgeActivity {
             }
         } catch (Throwable ignored) {}
         super.onDestroy();
+    }
+
+    private void triggerWebPullRefresh() {
+        try {
+            if (getBridge() != null && getBridge().getWebView() != null) {
+                runOnUiThread(new Runnable() {
+                    @Override
+                    public void run() {
+                        try {
+                            WebView webView = getBridge().getWebView();
+                            if (webView != null) {
+                                webView.evaluateJavascript(
+                                    "if (typeof window !== 'undefined' && typeof window.alkarrarOnBackgroundPull === 'function') {" +
+                                    "  try { window.alkarrarOnBackgroundPull(); } catch (e) {}" +
+                                    "}", null);
+                            }
+                        } catch (Throwable ignored) {}
+                    }
+                });
+            }
+        } catch (Throwable ignored) {}
     }
 
     private void triggerWebSync() {
@@ -547,6 +585,24 @@ public class MainActivity extends BridgeActivity {
                 Log.w(TAG, "getPulledSnapshot error: " + e.getMessage());
             }
             return "";
+        }
+
+        @JavascriptInterface
+        public long getPulledSnapshotTimestamp() {
+            try {
+                return ForegroundSyncService.getNativePulledSnapshotTimestamp(MainActivity.this);
+            } catch (Throwable e) {
+                return 0L;
+            }
+        }
+
+        @JavascriptInterface
+        public void syncCurrentRepToNative(String repJson) {
+            try {
+                ForegroundSyncService.saveCurrentRepFromWeb(MainActivity.this, repJson);
+            } catch (Throwable e) {
+                Log.w(TAG, "syncCurrentRepToNative error: " + e.getMessage());
+            }
         }
 
         @JavascriptInterface

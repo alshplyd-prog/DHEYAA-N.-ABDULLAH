@@ -1401,6 +1401,59 @@ async function removePushSubscription(endpoint: string) {
   }
 }
 
+async function resolvePushListId(
+  contractId?: string | null,
+  customerName?: string | null,
+  explicitListId?: string | null,
+  explicitListName?: string | null
+): Promise<string | null> {
+  if (explicitListId && String(explicitListId).trim()) {
+    return String(explicitListId).trim();
+  }
+  const lists = fileDb.get<any>("customer_lists") || [];
+  if (explicitListName && String(explicitListName).trim()) {
+    const normLName = String(explicitListName).trim().toLowerCase();
+    const matchedL = lists.find((l: any) => l?.name && String(l.name).trim().toLowerCase() === normLName);
+    if (matchedL?.id) return String(matchedL.id).trim();
+  }
+  const allContracts = fileDb.get<any>("contracts") || [];
+  const normCust = (customerName || '').trim().toLowerCase();
+  const matchedC = allContracts.find((c: any) =>
+    (contractId && c?.id === contractId) ||
+    (normCust && c?.customerName && String(c.customerName).trim().toLowerCase() === normCust)
+  );
+  if (matchedC) {
+    const cListId = matchedC.listId || matchedC.list_id;
+    if (cListId) return String(cListId).trim();
+    const cListName = (matchedC.listName || matchedC.list_name || '').trim().toLowerCase();
+    if (cListName) {
+      const matchedL = lists.find((l: any) => l?.name && String(l.name).trim().toLowerCase() === cListName);
+      if (matchedL?.id) return String(matchedL.id).trim();
+    }
+  }
+  if (isPgConfigured()) {
+    try {
+      if (contractId) {
+        const rows = await executePg("SELECT list_id, list_name FROM sales WHERE id = $1 LIMIT 1", [contractId]).catch(() => []);
+        if (rows && rows.length > 0) {
+          if (rows[0].list_id) return String(rows[0].list_id).trim();
+          if (rows[0].list_name) {
+            const matchedL = lists.find((l: any) => l?.name && String(l.name).trim().toLowerCase() === String(rows[0].list_name).trim().toLowerCase());
+            if (matchedL?.id) return String(matchedL.id).trim();
+          }
+        }
+      }
+      if (normCust) {
+        const rows = await executePg("SELECT list_id FROM sales WHERE TRIM(LOWER(customer_name)) = $1 AND list_id IS NOT NULL LIMIT 1", [normCust]).catch(() => []);
+        if (rows && rows.length > 0 && rows[0].list_id) {
+          return String(rows[0].list_id).trim();
+        }
+      }
+    } catch (e) {}
+  }
+  return null;
+}
+
 export async function broadcastPushNotification(options: {
   title: string;
   body: string;
@@ -1409,12 +1462,15 @@ export async function broadcastPushNotification(options: {
   listId?: string | null;
   targetRepId?: string | null;
   targetRepName?: string | null;
+  broadcastAll?: boolean;
   data?: any;
 }) {
-  const { title, body, tag, type, listId, targetRepId, targetRepName, data } = options;
+  const { title, body, tag, type, listId, targetRepId, targetRepName, broadcastAll, data } = options;
   if (!vapidKeys.publicKey || !vapidKeys.privateKey) return;
   const subs = Array.from(pushSubsCache.values());
   if (subs.length === 0) return;
+
+  const liveReps = fileDb.get<any>("reps") || [];
 
   const payloadString = JSON.stringify({
     title,
@@ -1426,45 +1482,52 @@ export async function broadcastPushNotification(options: {
   });
 
   const promises = subs.map(async (sub) => {
-    // 1. Sales & Payments & Appointments: Anyone who has access to the customer list
-    if (type === 'sale' || type === 'payment' || type === 'appointment') {
-      const hasAccess =
-        !sub.role ||
-        sub.role === 'admin' ||
-        sub.role === 'supervisor' ||
-        (sub.repName && sub.repName.includes('ضياء')) ||
-        sub.repId === 'rep-1' ||
-        (sub.allowedListIds &&
-          (sub.allowedListIds.includes('all') || (listId && sub.allowedListIds.includes(listId))));
-      if (!hasAccess) return;
-    }
-    // 3. Payment Conflicts: Admin/supervisor, or assigned rep, or list access
-    else if (type === 'conflict') {
-      const isSupervisorOrAdmin = !sub.role || sub.role === 'admin' || sub.role === 'supervisor';
-      const isAssigned = Boolean(targetRepName && sub.repName && targetRepName.trim().toLowerCase() === sub.repName.trim().toLowerCase());
-      const hasList = Boolean(
-        sub.allowedListIds &&
-        (sub.allowedListIds.includes('all') || (listId && sub.allowedListIds.includes(listId)))
-      );
-      if (!isSupervisorOrAdmin && !isAssigned && !hasList) return;
-    }
-    // 4. Debts and Return of Debt: For Admin/Supervisor or the representative who owns the debt/repayment
-    else if (type === 'debt' || type === 'repay') {
-      const isSupervisorOrAdmin = !sub.role || sub.role === 'admin' || sub.role === 'supervisor';
-      const normTarget = (targetRepName || '').trim().toLowerCase().replace(/[إأآ]/g, 'ا').replace(/ة/g, 'ه').replace(/ى/g, 'ي');
-      const normSub = (sub.repName || '').trim().toLowerCase().replace(/[إأآ]/g, 'ا').replace(/ة/g, 'ه').replace(/ى/g, 'ي');
-      const isOwner = Boolean(
-        isSupervisorOrAdmin ||
-        (normTarget && normSub && (normTarget === normSub || normSub.includes(normTarget) || normTarget.includes(normSub))) ||
-        (targetRepId && sub.repId && (
-          targetRepId === sub.repId ||
-          targetRepId === `rep-emp-${sub.repId}` ||
-          targetRepId === `rep_${sub.repId}` ||
-          sub.repId === `rep-emp-${targetRepId}` ||
-          sub.repId === `rep_${targetRepId}`
-        ))
-      );
-      if (!isOwner) return;
+    if (!sub.role && !sub.repId && !sub.repName) return;
+
+    // Resolve live role & allowedListIds from reps store if available
+    const normRep = (s: string | undefined | null) => String(s || '').trim().toLowerCase();
+    const matchedLiveRep = liveReps.find(
+      (r: any) => r && ((sub.repId && r.id === sub.repId) || (sub.repName && r.name && normRep(r.name) === normRep(sub.repName)))
+    );
+    const effectiveRole = matchedLiveRep?.role || sub.role;
+    const rawAllowed = matchedLiveRep?.allowedListIds ?? matchedLiveRep?.allowed_list_ids ?? sub.allowedListIds;
+    const allowedArr: string[] = Array.isArray(rawAllowed)
+      ? rawAllowed.map((x: any) => String(x || '').trim()).filter(Boolean)
+      : (typeof rawAllowed === 'string' ? rawAllowed.split(',').map((x: string) => x.trim()).filter(Boolean) : []);
+
+    const isAdmin = effectiveRole === 'admin' || sub.repId === 'rep-1' || Boolean(sub.repName && sub.repName.includes('ضياء'));
+    const isSupervisor = effectiveRole === 'supervisor';
+    const hasAllLists = isAdmin || allowedArr.includes('all') || (isSupervisor && allowedArr.length === 0);
+    const isAdminOrUnrestrictedSupervisor = isAdmin || (isSupervisor && hasAllLists);
+    const hasListAccess = Boolean(hasAllLists || (listId && allowedArr.includes(String(listId).trim())));
+
+    if (!broadcastAll) {
+      // 1. Sales & Payments & Appointments: Anyone who has access to the customer list
+      if (type === 'sale' || type === 'payment' || type === 'appointment') {
+        if (!hasListAccess) return;
+      }
+      // 2. Payment Conflicts: Admin/unrestricted supervisor, or assigned rep, or anyone with access to the list
+      else if (type === 'conflict') {
+        const isAssigned = Boolean(targetRepName && sub.repName && normRep(targetRepName) === normRep(sub.repName));
+        if (!isAssigned && !hasListAccess) return;
+      }
+      // 3. Debts and Return of Debt: Admin/unrestricted supervisor or the representative who owns the debt/repayment
+      else if (type === 'debt' || type === 'repay') {
+        const normTarget = (targetRepName || '').trim().toLowerCase().replace(/[إأآ]/g, 'ا').replace(/ة/g, 'ه').replace(/ى/g, 'ي');
+        const normSub = (sub.repName || '').trim().toLowerCase().replace(/[إأآ]/g, 'ا').replace(/ة/g, 'ه').replace(/ى/g, 'ي');
+        const isOwner = Boolean(
+          isAdminOrUnrestrictedSupervisor ||
+          (normTarget && normSub && (normTarget === normSub || normSub.includes(normTarget) || normTarget.includes(normSub))) ||
+          (targetRepId && sub.repId && (
+            targetRepId === sub.repId ||
+            targetRepId === `rep-emp-${sub.repId}` ||
+            targetRepId === `rep_${sub.repId}` ||
+            sub.repId === `rep-emp-${targetRepId}` ||
+            sub.repId === `rep_${targetRepId}`
+          ))
+        );
+        if (!isOwner) return;
+      }
     }
 
     try {
@@ -2451,6 +2514,7 @@ async function startServer() {
         body: 'تم استلام الإشعار الخارجي بنجاح حتى عندما يكون التطبيق مغلقاً تماماً!',
         tag: `test_${Date.now()}`,
         type: 'sale',
+        broadcastAll: true,
       });
       res.json({
         success: true,
@@ -3679,12 +3743,13 @@ async function startServer() {
       bumpSyncVersion();
       const priceFmt = Number(updatedSaved.totalPrice || 0).toLocaleString('en-US');
       const instFmt = Number(updatedSaved.dailyInstallment || 0).toLocaleString('en-US');
+      const saleListId = await resolvePushListId(updatedSaved.id, updatedSaved.customerName, updatedSaved.listId, updatedSaved.listName);
       broadcastPushNotification({
         title: '🛍️ إشعار مبيع جديد',
         body: `"${updatedSaved.customerName}" - القسط: ${instFmt} د.ع - بقيمة (${priceFmt} د.ع) - ${updatedSaved.itemName || 'مادة'} (${updatedSaved.repName || 'المندوب'})`,
         tag: `sale_${updatedSaved.id}`,
         type: 'sale',
-        listId: updatedSaved.listId,
+        listId: saleListId,
       }).catch(() => {});
       res.json({ success: true, contract: updatedSaved });
     } catch (err: any) {
@@ -4568,17 +4633,10 @@ async function startServer() {
 
       // Broadcast external push notification for new payment
       try {
-        let payListId: string | null = null;
-        if (contractId) {
-          const localC = (fileDb.get<any>("contracts") || []).find((c: any) => c.id === contractId);
-          payListId = localC?.listId || localC?.list_id || null;
-          if (!payListId && isPgConfigured()) {
-            const rows = await executePg("SELECT list_id, customer_name FROM sales WHERE id = $1 LIMIT 1", [contractId]).catch(() => []);
-            if (rows && rows.length > 0) {
-              payListId = rows[0].list_id || null;
-              if (!customerName && rows[0].customer_name) customerName = rows[0].customer_name;
-            }
-          }
+        const payListId = await resolvePushListId(contractId, customerName, p.listId || p.list_id, p.listName || p.list_name);
+        if (!customerName && contractId && isPgConfigured()) {
+          const rows = await executePg("SELECT customer_name FROM sales WHERE id = $1 LIMIT 1", [contractId]).catch(() => []);
+          if (rows && rows.length > 0 && rows[0].customer_name) customerName = rows[0].customer_name;
         }
         const amtFmt = amountVal.toLocaleString('en-US');
         broadcastPushNotification({
@@ -6837,14 +6895,8 @@ async function startServer() {
       });
 
       bumpSyncVersion();
+      const conflictListId = await resolvePushListId(saved.contractId, saved.customerName, (saved as any).listId, (saved as any).listName);
       if (saved.status === 'resolved') {
-        let listId = null;
-        if (saved.contractId && isPgConfigured()) {
-          try {
-            const rows = await executePg("SELECT list_id FROM sales WHERE id = $1", [saved.contractId]);
-            if (rows.length > 0) listId = rows[0].list_id;
-          } catch (e) {}
-        }
         const excessFmt = Number(saved.excessAmount || 0).toLocaleString('en-US');
         const acceptedFmt = Number(saved.acceptedAmount || 0).toLocaleString('en-US');
         broadcastPushNotification({
@@ -6852,7 +6904,7 @@ async function startServer() {
           body: `تمت تسوية وتصفير حساب الزبون "${saved.customerName}". الواصل يطابق سعر البيع (${acceptedFmt} د.ع). المبلغ الفائض في حوزة المندوب "${saved.repName || 'المندوب'}": ${excessFmt} د.ع`,
           tag: `settle_${saved.id}`,
           type: 'conflict',
-          listId,
+          listId: conflictListId,
           targetRepName: saved.repName,
         }).catch(() => {});
       } else {
@@ -6861,6 +6913,7 @@ async function startServer() {
           body: `دفعة معلقة للزبون "${saved.customerName}" تتجاوز المتبقي مضافة بواسطة المندوب ${saved.repName || 'المندوب'}`,
           tag: `conflict_${saved.id}`,
           type: 'conflict',
+          listId: conflictListId,
           targetRepName: saved.repName,
         }).catch(() => {});
       }
@@ -6901,13 +6954,7 @@ async function startServer() {
       if (updates.status === 'resolved') {
         const existing = (fileDb.get("payment_conflicts") || []).find((c: any) => c.id === id);
         if (existing) {
-          let listId = null;
-          if (existing.contractId && isPgConfigured()) {
-            try {
-              const rows = await executePg("SELECT list_id FROM sales WHERE id = $1", [existing.contractId]);
-              if (rows.length > 0) listId = rows[0].list_id;
-            } catch (e) {}
-          }
+          const listId = await resolvePushListId(existing.contractId, existing.customerName, existing.listId, existing.listName);
           const excessFmt = Number(existing.excessAmount || updates.excessAmount || 0).toLocaleString('en-US');
           const acceptedFmt = Number(existing.acceptedAmount || updates.acceptedAmount || 0).toLocaleString('en-US');
           broadcastPushNotification({
@@ -7049,12 +7096,13 @@ async function startServer() {
       }
 
       bumpSyncVersion();
+      const apptListId = await resolvePushListId(saved.contractId, saved.customerName, saved.listId, saved.listName);
       broadcastPushNotification({
         title: '📅 إشعار موعد جديد',
         body: `"${saved.customerName}" - بتاريخ ${saved.appointmentDate}${saved.appointmentTime ? ` الساعة ${saved.appointmentTime}` : ''}${saved.note ? ` (${saved.note})` : ''}`,
         tag: `new_appt_${saved.id}`,
         type: 'appointment',
-        listId: saved.listId,
+        listId: apptListId,
       }).catch(() => {});
       res.json({ success: true, appointment: saved });
     } catch (err: any) {
@@ -7925,6 +7973,7 @@ async function startServer() {
             await resequenceRecordNumbersInPgAndFileDb();
           }
           if (!alreadyExistedContract) {
+            const saleListId = await resolvePushListId(payload.id, cName, lId, lName);
             const priceFmt = tPrice.toLocaleString('en-US');
             const instFmt = dInst.toLocaleString('en-US');
             broadcastPushNotification({
@@ -7932,7 +7981,7 @@ async function startServer() {
               body: `"${cName}" - القسط: ${instFmt} د.ع - بقيمة (${priceFmt} د.ع) - ${iName || 'مادة'} (${rName || 'المندوب'})`,
               tag: `sale_${payload.id}`,
               type: 'sale',
-              listId: lId,
+              listId: saleListId,
             }).catch(() => {});
           }
           return true;
@@ -8341,8 +8390,8 @@ async function startServer() {
           }
 
           if (!alreadyExistedPayment) {
+            const payListId = await resolvePushListId(cId, cName, payload.listId || payload.list_id, payload.listName || payload.list_name);
             const matchedC = cId ? (fileDb.get<any>("contracts") || []).find((x: any) => x.id === cId) : null;
-            const payListId = matchedC?.listId || matchedC?.list_id || null;
             const amtFmt = amt.toLocaleString('en-US');
             broadcastPushNotification({
               title: '💰 إشعار تسديد قسط',
@@ -9158,11 +9207,18 @@ async function startServer() {
             ]
           ).catch((err) => console.warn("Error inserting payment_conflict in sync:", err));
           if (!alreadyExistedConflict) {
+            const conflictListId = await resolvePushListId(
+              payload.contractId || payload.contract_id,
+              payload.customerName || payload.customer_name,
+              payload.listId || payload.list_id,
+              payload.listName || payload.list_name
+            );
             broadcastPushNotification({
               title: 'تنبيه تعارض الدفعات',
               body: `دفعة معلقة للزبون "${payload.customerName || payload.customer_name || ''}" تتجاوز المتبقي مضافة بواسطة المندوب ${payload.repName || payload.rep_name || 'المندوب'}`,
               tag: `conflict_${payload.id}`,
               type: 'conflict',
+              listId: conflictListId,
               targetRepName: payload.repName || payload.rep_name,
             }).catch(() => {});
           }
@@ -9193,6 +9249,12 @@ async function startServer() {
           ).catch(() => {});
           const existingConflict = (fileDb.get<any>("payment_conflicts") || []).find((c: any) => c.id === id);
           if (existingConflict && status === 'resolved') {
+            const conflictListId = await resolvePushListId(
+              existingConflict.contractId,
+              existingConflict.customerName,
+              existingConflict.listId,
+              existingConflict.listName
+            );
             const excessFmt = excessAmount.toLocaleString('en-US');
             const acceptedFmt = acceptedAmount.toLocaleString('en-US');
             broadcastPushNotification({
@@ -9200,6 +9262,7 @@ async function startServer() {
               body: `تمت تسوية وتصفير حساب الزبون "${existingConflict.customerName}". الواصل يطابق سعر البيع (${acceptedFmt} د.ع). المبلغ الفائض في حوزة المندوب "${existingConflict.repName || 'المندوب'}": ${excessFmt} د.ع`,
               tag: `settle_${id}`,
               type: 'conflict',
+              listId: conflictListId,
               targetRepName: existingConflict.repName,
             }).catch(() => {});
           }
@@ -9295,12 +9358,18 @@ async function startServer() {
             const apptDate = payload.appointmentDate || payload.appointment_date || '';
             const apptTime = payload.appointmentTime || payload.appointment_time || '';
             const apptNote = payload.note || payload.notes || '';
+            const apptListId = await resolvePushListId(
+              payload.contractId || payload.contract_id,
+              apptCustomer,
+              payload.listId || payload.list_id,
+              payload.listName || payload.list_name
+            );
             broadcastPushNotification({
               title: '📅 إشعار موعد جديد',
               body: `"${apptCustomer}" - بتاريخ ${apptDate}${apptTime ? ` الساعة ${apptTime}` : ''}${apptNote ? ` (${apptNote})` : ''}`,
               tag: `new_appt_${id}`,
               type: 'appointment',
-              listId: payload.listId || payload.list_id || null,
+              listId: apptListId,
             }).catch(() => {});
           }
           return true;
