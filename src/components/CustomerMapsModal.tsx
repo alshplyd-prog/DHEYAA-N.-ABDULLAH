@@ -37,6 +37,7 @@ import { captureDeviceLocation } from '../lib/geolocationHelper';
 import { OfflineTileLayer, precacheMapTilesForLocations } from '../lib/offlineTileLayer';
 import { fetchStreetDrivingRoute } from '../lib/routingHelper';
 import { registerBackHandler } from '../lib/backButtonManager';
+import { canRepAccessList } from '../lib/dateUtils';
 import {
   RepLiveLocation,
   fetchRepLiveLocations,
@@ -341,14 +342,8 @@ export const CustomerMapsModal: React.FC<CustomerMapsModalProps> = ({
   }, [isOpen, isRepsPanelOpen, isSidebarOpen, selectedRepLoc, selectedCustomer, onClose]);
 
   // Check if rep is allowed to see a given list - strict access control
-  const isListAllowed = (listId?: string | null): boolean => {
-    if (isAdmin) return true;
-    if (!currentRep) return true;
-    if (currentRep.role === 'admin' || currentRep.role === 'supervisor') return true;
-    if (currentRep.allowedListIds && currentRep.allowedListIds.includes('all')) return true;
-    if (!listId) return true;
-    if (!currentRep.allowedListIds || currentRep.allowedListIds.length === 0) return true;
-    return currentRep.allowedListIds.includes(listId);
+  const isListAllowed = (listId?: string | null, listName?: string | null): boolean => {
+    return canRepAccessList(currentRep, listId, listName, customerLists);
   };
 
   // Filter customer lists allowed for this user
@@ -358,8 +353,8 @@ export const CustomerMapsModal: React.FC<CustomerMapsModalProps> = ({
 
   // Accessible contracts based on allowed lists
   const accessibleContracts = useMemo(() => {
-    return contracts.filter((c) => isListAllowed(c.listId));
-  }, [contracts, currentRep, isAdmin]);
+    return contracts.filter((c) => isListAllowed(c.listId, c.listName));
+  }, [contracts, currentRep, isAdmin, customerLists]);
 
   // Filtered contracts according to modal search & filters
   const filteredContracts = useMemo(() => {

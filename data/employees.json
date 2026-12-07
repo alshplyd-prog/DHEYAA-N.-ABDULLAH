@@ -13,6 +13,19 @@
     "createdAt": "2026-10-19T21:20:54.676Z"
   },
   {
+    "id": "emp_1796673546079_lixns",
+    "name": "ماهر",
+    "phone": "",
+    "jobTitle": "مندوب / محصل",
+    "position": "مندوب / محصل",
+    "salary": 0,
+    "debtBalance": 0,
+    "totalDebt": 0,
+    "isRep": true,
+    "repId": "rep_1790075504995_4y79u",
+    "createdAt": "2026-12-07T19:59:06.079Z"
+  },
+  {
     "id": "emp_1796482674353_8wzd0",
     "name": "يوسف",
     "phone": "",
