@@ -60,11 +60,13 @@ export const PaymentsHistoryModal: React.FC<PaymentsHistoryModalProps> = ({
           setStartDate('');
           setEndDate('');
           setFilterListId('all');
-        } else if (isJustOpened) {
+          setFilterQuery('');
+        } else {
           const today = getLocalDateString();
           setStartDate(today);
           setEndDate(today);
           setFilterListId('all');
+          setFilterQuery('');
         }
       }
     }
@@ -353,7 +355,7 @@ export const PaymentsHistoryModal: React.FC<PaymentsHistoryModalProps> = ({
                   )}
                 </span>
               )}
-              {isExcess && onSettleExcessPayment && activeContract && (
+              {isExcess && onSettleExcessPayment && activeContract && (!currentRep || currentRep.role === 'admin') && (
                 <button
                   type="button"
                   onClick={() => onSettleExcessPayment(activeContract.id, activeContract.customerName)}

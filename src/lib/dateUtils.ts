@@ -309,6 +309,7 @@ export function getZeroBalanceExpiryMs(contract: {
  */
 export function formatZeroBalanceCountdown(
   contract: {
+    id?: string;
     remainingBalance?: number;
     status?: string;
     startDate?: string;

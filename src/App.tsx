@@ -44,7 +44,7 @@ import {
   PaymentConflictRecord,
   AppointmentRecord
 } from './types';
-import { getLocalDateString, playNotificationSound, showBrowserNotification, isAppointmentDueForNotification, resolveEffectiveListId, canRepAccessList } from './lib/dateUtils';
+import { getLocalDateString, playNotificationSound, showBrowserNotification, isAppointmentDueForNotification, resolveEffectiveListId, canRepAccessList, isZeroBalanceExpired24h } from './lib/dateUtils';
 import { initCapacitorPush, registerWebPushSubscription, requestExternalNotificationPermission, isExternalNotificationEnabled } from './lib/capacitorPush';
 import { INITIAL_CONTRACTS, DEFAULT_REPS, INITIAL_FUNDS, INITIAL_CUSTOMER_LISTS, INITIAL_EMPLOYEES } from './data/initialContracts';
 import { HeaderAndStats } from './components/HeaderAndStats';
@@ -264,6 +264,15 @@ export default function App() {
   });
 
   const loginTimestampRef = useRef<number>(Date.now());
+  const [zeroBalanceTick, setZeroBalanceTick] = useState<number>(0);
+
+  useEffect(() => {
+    if (!isPinUnlocked) return;
+    const interval = setInterval(() => {
+      setZeroBalanceTick((t) => t + 1);
+    }, 60000);
+    return () => clearInterval(interval);
+  }, [isPinUnlocked]);
 
   const currentRepRef = useRef<SalesRepresentative | null>(currentRep);
   useEffect(() => {
@@ -1686,6 +1695,39 @@ export default function App() {
       const excessAmount = Math.max(0, paymentsSum - net);
       const remainingBalance = Math.max(0, net - paymentsSum);
       const status: 'active' | 'completed' = (remainingBalance === 0 && (net === 0 || paymentsSum > 0)) ? 'completed' : 'active';
+      let completedAt: string | undefined = undefined;
+      if (status === 'completed') {
+        const existingCompletedAt = c.completedAt || (c as any).completed_at;
+        if (existingCompletedAt) {
+          completedAt = existingCompletedAt;
+        } else if (cPayments.length > 0) {
+          const sortedByLatest = [...cPayments].sort(
+            (a: any, b: any) =>
+              new Date(b.createdAt || b.created_at || b.paymentDate || b.payment_date || 0).getTime() -
+              new Date(a.createdAt || a.created_at || a.paymentDate || a.payment_date || 0).getTime()
+          );
+          const latestP: any = sortedByLatest[0];
+          const pCreated = latestP?.createdAt || latestP?.created_at;
+          const pDateStr = String(latestP?.paymentDate || latestP?.payment_date || '').split('T')[0];
+          if (pCreated && !isNaN(new Date(pCreated).getTime())) {
+            completedAt = new Date(pCreated).toISOString();
+          } else if (pDateStr && pDateStr < todayStr) {
+            completedAt = new Date(`${pDateStr}T23:59:59`).toISOString();
+          } else {
+            completedAt = new Date().toISOString();
+          }
+        } else {
+          const cCreated = c.createdAt || (c as any).created_at;
+          const cStart = String(c.startDate || (c as any).start_date || '').split('T')[0];
+          if (cCreated && !isNaN(new Date(cCreated).getTime())) {
+            completedAt = new Date(cCreated).toISOString();
+          } else if (cStart && cStart < todayStr) {
+            completedAt = new Date(`${cStart}T23:59:59`).toISOString();
+          } else {
+            completedAt = new Date().toISOString();
+          }
+        }
+      }
 
       // Fallback coordinate resolution from customers state (respecting locationClearedAt)
       let lat = c.latitude != null && !isNaN(Number(c.latitude)) && Number(c.latitude) !== 0 ? Number(c.latitude) : undefined;
@@ -1730,35 +1772,35 @@ export default function App() {
         rawTotalPaid: paymentsSum,
         remainingBalance,
         status,
+        completedAt,
       } as InstallmentContract;
     });
     return assignListOrderedRecordNumbers(liveContracts, customerLists);
-  }, [contracts, payments, customers, customerLists]);
+  }, [contracts, payments, customers, customerLists, todayStr]);
 
   const liveSelectedContract = useMemo(() => {
     if (!selectedContract) return null;
     return contractsWithLiveBalances.find((c) => c.id === selectedContract.id) || selectedContract;
   }, [selectedContract, contractsWithLiveBalances]);
 
-  // Rep's assigned contracts and collections
+  // Rep's assigned contracts and collections (hides 24h-expired zero-balance customers for supervisor & rep)
   const repContracts = useMemo(() => {
-    if (!currentRep || currentRep.role === 'admin' || currentRep.role === 'supervisor') {
-      return contractsWithLiveBalances;
+    void zeroBalanceTick;
+    let baseList = contractsWithLiveBalances;
+    if (currentRep && currentRep.role !== 'admin') {
+      if (currentRep.allowedListIds && !currentRep.allowedListIds.includes('all') && currentRep.allowedListIds.length > 0) {
+        baseList = contractsWithLiveBalances.filter((c) => {
+          const matchesListId = c.listId && currentRep.allowedListIds!.includes(c.listId);
+          const matchesListName = customerLists.some(
+            (l) => currentRep.allowedListIds!.includes(l.id) && c.listName && c.listName.trim() === l.name.trim()
+          );
+          return matchesListId || matchesListName;
+        });
+      }
+      baseList = baseList.filter((c) => !isZeroBalanceExpired24h(c));
     }
-    if (currentRep.allowedListIds && currentRep.allowedListIds.includes('all')) {
-      return contractsWithLiveBalances;
-    }
-    if (currentRep.allowedListIds && currentRep.allowedListIds.length > 0) {
-      return contractsWithLiveBalances.filter((c) => {
-        const matchesListId = c.listId && currentRep.allowedListIds!.includes(c.listId);
-        const matchesListName = customerLists.some(
-          (l) => currentRep.allowedListIds!.includes(l.id) && c.listName && c.listName.trim() === l.name.trim()
-        );
-        return matchesListId || matchesListName;
-      });
-    }
-    return contractsWithLiveBalances;
-  }, [contractsWithLiveBalances, currentRep, customerLists]);
+    return baseList;
+  }, [contractsWithLiveBalances, currentRep, customerLists, zeroBalanceTick]);
 
   const repRemainingCustomerDebt = useMemo(() => {
     return repContracts.reduce((sum, c) => sum + (Number(c.remainingBalance) || 0), 0);
@@ -3161,6 +3203,7 @@ export default function App() {
 
   // Filter, Search Priority & Nearest-Customer Location Sorting Logic
   const filteredContractEntries = useMemo(() => {
+    void zeroBalanceTick;
     const trimmedQ = (deferredSearchQuery || '').trim();
     const hasSearch = trimmedQ.length > 0;
 
@@ -3177,6 +3220,11 @@ export default function App() {
         if (!c.listId || !currentRep.allowedListIds.includes(c.listId)) {
           continue;
         }
+      }
+
+      // Hide 24h-expired zero-balance customers from Customer Box for supervisor & rep (admin keeps seeing them)
+      if (currentRep && currentRep.role !== 'admin' && isZeroBalanceExpired24h(c)) {
+        continue;
       }
 
       if (selectedListId !== 'all') {
@@ -3258,7 +3306,7 @@ export default function App() {
     });
 
     return entries;
-  }, [contractsWithLiveBalances, deferredSearchQuery, activeFilter, selectedListId, customerLists, payments, todayStr, currentRep, userLocation]);
+  }, [contractsWithLiveBalances, deferredSearchQuery, activeFilter, selectedListId, customerLists, payments, todayStr, currentRep, userLocation, zeroBalanceTick]);
 
   const filteredContracts = useMemo(
     () => filteredContractEntries.map((entry) => entry.contract),
@@ -3897,8 +3945,8 @@ export default function App() {
   };
 
   const handleResolveConflict = async (conflict: PaymentConflictRecord) => {
-    if (currentRep && currentRep.role !== 'admin' && currentRep.role !== 'supervisor') {
-      showToast(isAr ? 'عفواً، صلاحية التصفية والتعديل للمدير حصراً' : 'Only admin/supervisor can settle conflicts');
+    if (currentRep && currentRep.role !== 'admin') {
+      showToast(isAr ? 'عفواً، صلاحية التصفية والتعديل للمدير حصراً' : 'Only admin can settle conflicts');
       return;
     }
 
@@ -4003,6 +4051,8 @@ export default function App() {
       // 2. Mark conflict as resolved
       const resolvedConflict: PaymentConflictRecord = {
         ...conflict,
+        listId: contract.listId || conflict.listId,
+        listName: contract.listName || conflict.listName,
         status: 'resolved',
         acceptedAmount,
         excessAmount,
@@ -4011,6 +4061,7 @@ export default function App() {
         resolutionNote: `تمت التسوية: قبول ${acceptedAmount.toLocaleString('en-US')} د.ع وقيد ${excessAmount.toLocaleString('en-US')} د.ع راجع للزبون`,
       };
 
+      knownConflictStatusRef.current.add(`${resolvedConflict.id}_${resolvedConflict.status}`);
       setPaymentConflicts((prev) =>
         prev.map((c) => (c.id === conflict.id ? resolvedConflict : c))
       );
@@ -4023,6 +4074,19 @@ export default function App() {
           ? `تمت تسوية حساب الزبون "${contract.customerName}" بنجاح! تم اعتماد (${acceptedAmount.toLocaleString('en-US')} د.ع) وتصفير الحساب، وقيد (${excessAmount.toLocaleString('en-US')} د.ع) راجع للزبون بحوزة ${conflict.repName}`
           : `Settled successfully: Accepted ${acceptedAmount} IQD, refund ${excessAmount} IQD`
       );
+      showBrowserNotification(
+        isAr ? 'إشعار تسوية: تم تصفير الحساب وتحديد حوزة المندوب' : 'Settlement Notice',
+        isAr
+          ? `تمت تسوية وتصفير حساب "${contract.customerName}". المقبول: (${acceptedAmount.toLocaleString('en-US')} د.ع)، والمبلغ الراجع للزبون بحوزة "${conflict.repName}": (${excessAmount.toLocaleString('en-US')} د.ع).`
+          : `Account settled for "${contract.customerName}". Accepted: ${acceptedAmount} IQD, refund with ${conflict.repName}: ${excessAmount} IQD.`,
+        {
+          tag: `conflict_${resolvedConflict.id}_${resolvedConflict.status}`,
+          requiredListId: contract.listId,
+          requiredListName: contract.listName,
+          enforceListAccess: true,
+          customerLists,
+        }
+      );
     } catch (err: any) {
       console.error('Error resolving payment conflict:', err);
       showToast(isAr ? `حدث خطأ أثناء التصفية: ${err?.message || err}` : `Error settling conflict: ${err?.message || err}`);
@@ -4030,8 +4094,8 @@ export default function App() {
   };
 
   const handleSettleExcessPayment = async (contractId: string, customerName?: string) => {
-    if (currentRep && currentRep.role !== 'admin' && currentRep.role !== 'supervisor') {
-      showToast(isAr ? 'عفواً، صلاحية التسوية والتعديل للمدير حصراً' : 'Only admin/supervisor can settle payments');
+    if (currentRep && currentRep.role !== 'admin') {
+      showToast(isAr ? 'عفواً، صلاحية التسوية والتعديل للمدير حصراً' : 'Only admin can settle payments');
       return;
     }
 
@@ -4154,27 +4218,32 @@ export default function App() {
       const totalExcess = Object.values(repExcessMap).reduce((s, v) => s + v, 0);
       const primaryRepName = Object.keys(repExcessMap)[0] || targetContract.repName || currentRep?.name || (isAr ? 'المندوب' : 'Rep');
 
-      // 3. Create or update conflict record to resolved for transparency logs
+      // 3. Create resolved conflict record for transparency logs and push notification to all authorized list members
+      const settleSummaryNote = `تمت تسوية حساب الزبون وتصفير الحساب ليطابق سعر البيع (${netFinanced.toLocaleString('en-US')} د.ع). المبلغ الفائض في حوزة المندوب: ${repsSummary}`;
       const resolvedConflictRecord: PaymentConflictRecord = {
         id: `conflict_settle_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
         contractId: targetContract.id,
         customerName: targetContract.customerName,
+        listId: targetContract.listId,
+        listName: targetContract.listName,
         attemptedAmount: totalPaymentsSum,
         actualRemainingBalance: 0,
         excessAmount: totalExcess,
         repName: primaryRepName,
-        note: `تمت تسوية حساب الزبون وتصفير الحساب ليطابق سعر البيع (${netFinanced.toLocaleString('en-US')} د.ع). المبلغ الفائض في حوزة المندوب: ${repsSummary}`,
+        note: settleSummaryNote,
         paymentDate: todayStr,
         createdAt: new Date().toISOString(),
         status: 'resolved',
         resolvedBy: currentRep?.name || 'المدير',
         resolvedAt: new Date().toISOString(),
+        resolutionNote: settleSummaryNote,
         acceptedAmount: netFinanced,
       };
 
+      knownConflictStatusRef.current.add(`${resolvedConflictRecord.id}_${resolvedConflictRecord.status}`);
       setPaymentConflicts((prev) => [resolvedConflictRecord, ...prev.filter((c) => c.contractId !== targetContract.id)]);
       try {
-        await resolvePaymentConflictInFirestore(resolvedConflictRecord);
+        await recordPaymentConflictInFirestore(resolvedConflictRecord);
       } catch (e) {
         console.warn('Error saving resolved conflict:', e);
       }
@@ -4348,6 +4417,10 @@ export default function App() {
         onOpenOfflineConflictsModal={() => setIsOfflineConflictsOpen(true)}
         paymentConflicts={paymentConflicts}
         onRejectConflict={async (conflict) => {
+          if (currentRep && currentRep.role !== 'admin') {
+            showToast(isAr ? 'عفواً، صلاحية الحذف والتسوية للمدير حصراً' : 'Only admin can delete conflicts');
+            return;
+          }
           try {
             setPaymentConflicts((prev) => prev.filter((c) => c.id !== conflict.id));
             await rejectPaymentConflictInFirestore(
@@ -5388,6 +5461,10 @@ export default function App() {
           currentRep={currentRep}
           onResolveConflict={handleResolveConflict}
           onRejectConflict={async (conflict) => {
+            if (currentRep && currentRep.role !== 'admin') {
+              showToast(isAr ? 'عفواً، صلاحية الحذف والتسوية للمدير حصراً' : 'Only admin can reject conflicts');
+              return;
+            }
             try {
               setPaymentConflicts((prev) => prev.filter((c) => c.id !== conflict.id));
               await rejectPaymentConflictInFirestore(

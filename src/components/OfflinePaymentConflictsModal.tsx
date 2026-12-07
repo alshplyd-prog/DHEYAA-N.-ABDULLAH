@@ -669,8 +669,8 @@ export const OfflinePaymentConflictsModal: React.FC<OfflinePaymentConflictsModal
                           <Lock className="w-4 h-4 text-amber-600 shrink-0" />
                           <span className="font-bold">
                             {isAr
-                              ? 'صلاحية التعديل التلقائي والتصفية متاحة للمدير حصراً (أنت مسجل حالياً كمندوب).'
-                              : 'Auto-adjustment and settlement permission is reserved exclusively for the Manager.'}
+                              ? 'للاطلاع فقط - صلاحية التعديل والتصفية والتسوية متاحة للمدير حصراً.'
+                              : 'Read-only - Adjustment and settlement permission is reserved exclusively for the Manager.'}
                           </span>
                         </div>
                       )}

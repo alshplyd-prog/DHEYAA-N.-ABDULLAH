@@ -3188,11 +3188,17 @@ function mapConflictRow(r) {
     attemptedAmount: Number(r.attempted_amount ?? r.attemptedAmount) || 0,
     actualRemainingBalance: Number(r.actual_remaining_balance ?? r.actualRemainingBalance) || 0,
     excessAmount: Number(r.excess_amount ?? r.excessAmount) || 0,
+    acceptedAmount: r.accepted_amount !== void 0 && r.accepted_amount !== null ? Number(r.accepted_amount) : r.acceptedAmount !== void 0 && r.acceptedAmount !== null ? Number(r.acceptedAmount) : void 0,
     repName: r.rep_name ?? r.repName ?? "",
     note: r.note ?? "",
     paymentDate: r.payment_date ?? r.paymentDate ?? "",
     createdAt: r.created_at ?? r.createdAt ?? (/* @__PURE__ */ new Date()).toISOString(),
-    status: r.status ?? "pending_review"
+    status: r.status ?? "pending_review",
+    resolvedBy: r.resolved_by ?? r.resolvedBy ?? void 0,
+    resolvedAt: r.resolved_at ?? r.resolvedAt ?? void 0,
+    resolutionNote: r.resolution_note ?? r.resolutionNote ?? void 0,
+    listId: r.list_id ?? r.listId ?? void 0,
+    listName: r.list_name ?? r.listName ?? void 0
   };
 }
 var vapidKeys = {
@@ -8383,6 +8389,8 @@ async function startServer() {
         id,
         contractId: pc.contractId || "",
         customerName: pc.customerName || "",
+        listId: pc.listId || pc.list_id || void 0,
+        listName: pc.listName || pc.list_name || void 0,
         attemptedAmount: Number(pc.attemptedAmount) || 0,
         actualRemainingBalance: Number(pc.actualRemainingBalance) || 0,
         excessAmount: Number(pc.excessAmount) || 0,
@@ -8444,45 +8452,61 @@ async function startServer() {
     try {
       const { id } = req.params;
       const updates = req.body || {};
-      fileDb.update("payment_conflicts", id, updates);
+      const existingBefore = (fileDb.get("payment_conflicts") || []).find((c) => c.id === id);
+      const mergedConflict = fileDb.upsert("payment_conflicts", {
+        ...existingBefore || {},
+        ...updates,
+        id
+      });
       await executePg(
-        `UPDATE payment_conflicts SET
-           status = COALESCE($1, status),
-           resolved_by = COALESCE($2, resolved_by),
-           resolved_at = COALESCE($3, resolved_at),
-           resolution_note = COALESCE($4, resolution_note),
-           accepted_amount = COALESCE($5, accepted_amount),
-           excess_amount = COALESCE($6, excess_amount)
-         WHERE id = $7`,
+        `INSERT INTO payment_conflicts (id, contract_id, customer_name, attempted_amount, actual_remaining_balance, excess_amount, accepted_amount, rep_name, note, payment_date, created_at, status, resolved_by, resolved_at, resolution_note)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
+         ON CONFLICT (id) DO UPDATE SET
+           status = COALESCE(EXCLUDED.status, payment_conflicts.status),
+           resolved_by = COALESCE(EXCLUDED.resolved_by, payment_conflicts.resolved_by),
+           resolved_at = COALESCE(EXCLUDED.resolved_at, payment_conflicts.resolved_at),
+           resolution_note = COALESCE(EXCLUDED.resolution_note, payment_conflicts.resolution_note),
+           accepted_amount = COALESCE(EXCLUDED.accepted_amount, payment_conflicts.accepted_amount),
+           excess_amount = COALESCE(EXCLUDED.excess_amount, payment_conflicts.excess_amount)`,
         [
-          updates.status || null,
-          updates.resolvedBy ?? updates.resolved_by ?? null,
-          updates.resolvedAt ?? updates.resolved_at ?? null,
-          updates.resolutionNote ?? updates.resolution_note ?? null,
-          updates.acceptedAmount !== void 0 ? Number(updates.acceptedAmount) : null,
-          updates.excessAmount !== void 0 ? Number(updates.excessAmount) : null,
-          id
+          id,
+          mergedConflict.contractId || mergedConflict.contract_id || "",
+          mergedConflict.customerName || mergedConflict.customer_name || "",
+          Number(mergedConflict.attemptedAmount ?? mergedConflict.attempted_amount) || 0,
+          Number(mergedConflict.actualRemainingBalance ?? mergedConflict.actual_remaining_balance) || 0,
+          Number(mergedConflict.excessAmount ?? mergedConflict.excess_amount) || 0,
+          Number(mergedConflict.acceptedAmount ?? mergedConflict.accepted_amount) || 0,
+          mergedConflict.repName || mergedConflict.rep_name || "",
+          mergedConflict.note || "",
+          mergedConflict.paymentDate || mergedConflict.payment_date || "",
+          mergedConflict.createdAt || mergedConflict.created_at || (/* @__PURE__ */ new Date()).toISOString(),
+          updates.status || mergedConflict.status || "pending_review",
+          updates.resolvedBy ?? updates.resolved_by ?? mergedConflict.resolvedBy ?? null,
+          updates.resolvedAt ?? updates.resolved_at ?? mergedConflict.resolvedAt ?? null,
+          updates.resolutionNote ?? updates.resolution_note ?? mergedConflict.resolutionNote ?? null
         ]
       ).catch((err) => {
         console.warn("Postgres update payment_conflict warning:", err?.message || err);
       });
       bumpSyncVersion();
-      if (updates.status === "resolved") {
-        const existing = (fileDb.get("payment_conflicts") || []).find((c) => c.id === id);
-        if (existing) {
-          const listId = await resolvePushListId(existing.contractId, existing.customerName, existing.listId, existing.listName);
-          const excessFmt = Number(existing.excessAmount || updates.excessAmount || 0).toLocaleString("en-US");
-          const acceptedFmt = Number(existing.acceptedAmount || updates.acceptedAmount || 0).toLocaleString("en-US");
-          broadcastPushNotification({
-            title: "\u{1F514} \u0625\u0634\u0639\u0627\u0631 \u062A\u0633\u0648\u064A\u0629 \u062A\u0635\u0641\u064A\u0631 \u0627\u0644\u062D\u0633\u0627\u0628",
-            body: `\u062A\u0645\u062A \u062A\u0633\u0648\u064A\u0629 \u0648\u062A\u0635\u0641\u064A\u0631 \u062D\u0633\u0627\u0628 \u0627\u0644\u0632\u0628\u0648\u0646 "${existing.customerName}". \u0627\u0644\u0648\u0627\u0635\u0644 \u064A\u0637\u0627\u0628\u0642 \u0633\u0639\u0631 \u0627\u0644\u0628\u064A\u0639 (${acceptedFmt} \u062F.\u0639). \u0627\u0644\u0645\u0628\u0644\u063A \u0627\u0644\u0641\u0627\u0626\u0636 \u0641\u064A \u062D\u0648\u0632\u0629 \u0627\u0644\u0645\u0646\u062F\u0648\u0628 "${existing.repName || "\u0627\u0644\u0645\u0646\u062F\u0648\u0628"}": ${excessFmt} \u062F.\u0639`,
-            tag: `settle_${existing.id}`,
-            type: "conflict",
-            listId,
-            targetRepName: existing.repName
-          }).catch(() => {
-          });
-        }
+      if ((updates.status || mergedConflict.status) === "resolved") {
+        const listId = await resolvePushListId(
+          mergedConflict.contractId,
+          mergedConflict.customerName,
+          updates.listId || mergedConflict.listId,
+          updates.listName || mergedConflict.listName
+        );
+        const excessFmt = Number(mergedConflict.excessAmount ?? updates.excessAmount ?? 0).toLocaleString("en-US");
+        const acceptedFmt = Number(mergedConflict.acceptedAmount ?? updates.acceptedAmount ?? 0).toLocaleString("en-US");
+        broadcastPushNotification({
+          title: "\u{1F514} \u0625\u0634\u0639\u0627\u0631 \u062A\u0633\u0648\u064A\u0629 \u062A\u0635\u0641\u064A\u0631 \u0627\u0644\u062D\u0633\u0627\u0628",
+          body: `\u062A\u0645\u062A \u062A\u0633\u0648\u064A\u0629 \u0648\u062A\u0635\u0641\u064A\u0631 \u062D\u0633\u0627\u0628 \u0627\u0644\u0632\u0628\u0648\u0646 "${mergedConflict.customerName || ""}". \u0627\u0644\u0648\u0627\u0635\u0644 \u064A\u0637\u0627\u0628\u0642 \u0633\u0639\u0631 \u0627\u0644\u0628\u064A\u0639 (${acceptedFmt} \u062F.\u0639). \u0627\u0644\u0645\u0628\u0644\u063A \u0627\u0644\u0641\u0627\u0626\u0636 \u0641\u064A \u062D\u0648\u0632\u0629 \u0627\u0644\u0645\u0646\u062F\u0648\u0628 "${mergedConflict.repName || "\u0627\u0644\u0645\u0646\u062F\u0648\u0628"}": ${excessFmt} \u062F.\u0639`,
+          tag: `settle_${mergedConflict.id}`,
+          type: "conflict",
+          listId,
+          targetRepName: mergedConflict.repName
+        }).catch(() => {
+        });
       }
       res.json({ success: true });
     } catch (err) {
@@ -10616,15 +10640,29 @@ async function startServer() {
               payload.listId || payload.list_id,
               payload.listName || payload.list_name
             );
-            broadcastPushNotification({
-              title: "\u062A\u0646\u0628\u064A\u0647 \u062A\u0639\u0627\u0631\u0636 \u0627\u0644\u062F\u0641\u0639\u0627\u062A",
-              body: `\u062F\u0641\u0639\u0629 \u0645\u0639\u0644\u0642\u0629 \u0644\u0644\u0632\u0628\u0648\u0646 "${payload.customerName || payload.customer_name || ""}" \u062A\u062A\u062C\u0627\u0648\u0632 \u0627\u0644\u0645\u062A\u0628\u0642\u064A \u0645\u0636\u0627\u0641\u0629 \u0628\u0648\u0627\u0633\u0637\u0629 \u0627\u0644\u0645\u0646\u062F\u0648\u0628 ${payload.repName || payload.rep_name || "\u0627\u0644\u0645\u0646\u062F\u0648\u0628"}`,
-              tag: `conflict_${payload.id}`,
-              type: "conflict",
-              listId: conflictListId,
-              targetRepName: payload.repName || payload.rep_name
-            }).catch(() => {
-            });
+            if ((payload.status || "pending_review") === "resolved") {
+              const excessFmt = Number(payload.excessAmount ?? payload.excess_amount ?? 0).toLocaleString("en-US");
+              const acceptedFmt = Number(payload.acceptedAmount ?? payload.accepted_amount ?? 0).toLocaleString("en-US");
+              broadcastPushNotification({
+                title: "\u{1F514} \u0625\u0634\u0639\u0627\u0631 \u062A\u0633\u0648\u064A\u0629 \u062A\u0635\u0641\u064A\u0631 \u0627\u0644\u062D\u0633\u0627\u0628",
+                body: `\u062A\u0645\u062A \u062A\u0633\u0648\u064A\u0629 \u0648\u062A\u0635\u0641\u064A\u0631 \u062D\u0633\u0627\u0628 \u0627\u0644\u0632\u0628\u0648\u0646 "${payload.customerName || payload.customer_name || ""}". \u0627\u0644\u0648\u0627\u0635\u0644 \u064A\u0637\u0627\u0628\u0642 \u0633\u0639\u0631 \u0627\u0644\u0628\u064A\u0639 (${acceptedFmt} \u062F.\u0639). \u0627\u0644\u0645\u0628\u0644\u063A \u0627\u0644\u0641\u0627\u0626\u0636 \u0641\u064A \u062D\u0648\u0632\u0629 \u0627\u0644\u0645\u0646\u062F\u0648\u0628 "${payload.repName || payload.rep_name || "\u0627\u0644\u0645\u0646\u062F\u0648\u0628"}": ${excessFmt} \u062F.\u0639`,
+                tag: `settle_${payload.id}`,
+                type: "conflict",
+                listId: conflictListId,
+                targetRepName: payload.repName || payload.rep_name
+              }).catch(() => {
+              });
+            } else {
+              broadcastPushNotification({
+                title: "\u062A\u0646\u0628\u064A\u0647 \u062A\u0639\u0627\u0631\u0636 \u0627\u0644\u062F\u0641\u0639\u0627\u062A",
+                body: `\u062F\u0641\u0639\u0629 \u0645\u0639\u0644\u0642\u0629 \u0644\u0644\u0632\u0628\u0648\u0646 "${payload.customerName || payload.customer_name || ""}" \u062A\u062A\u062C\u0627\u0648\u0632 \u0627\u0644\u0645\u062A\u0628\u0642\u064A \u0645\u0636\u0627\u0641\u0629 \u0628\u0648\u0627\u0633\u0637\u0629 \u0627\u0644\u0645\u0646\u062F\u0648\u0628 ${payload.repName || payload.rep_name || "\u0627\u0644\u0645\u0646\u062F\u0648\u0628"}`,
+                tag: `conflict_${payload.id}`,
+                type: "conflict",
+                listId: conflictListId,
+                targetRepName: payload.repName || payload.rep_name
+              }).catch(() => {
+              });
+            }
           }
           return true;
         }
@@ -10637,36 +10675,63 @@ async function startServer() {
           const resolutionNote = payload?.resolutionNote || payload?.resolution_note || "";
           const acceptedAmount = Number(payload?.acceptedAmount || payload?.accepted_amount) || 0;
           const excessAmount = Number(payload?.excessAmount || payload?.excess_amount) || 0;
-          fileDb.update("payment_conflicts", id, { ...payload, status, resolvedBy, resolvedAt, resolutionNote, acceptedAmount, excessAmount });
+          const existingBefore = (fileDb.get("payment_conflicts") || []).find((c) => c.id === id);
+          const mergedConflict = fileDb.upsert("payment_conflicts", {
+            ...existingBefore || {},
+            ...typeof payload === "object" && payload ? payload : {},
+            id,
+            status,
+            resolvedBy,
+            resolvedAt,
+            resolutionNote,
+            acceptedAmount,
+            excessAmount
+          });
           await executePg(
-            `UPDATE payment_conflicts SET
-               status = $1,
-               resolved_by = $2,
-               resolved_at = $3,
-               resolution_note = $4,
-               accepted_amount = $5,
-               excess_amount = $6
-             WHERE id = $7`,
-            [status, resolvedBy, resolvedAt, resolutionNote, acceptedAmount, excessAmount, id]
+            `INSERT INTO payment_conflicts (id, contract_id, customer_name, attempted_amount, actual_remaining_balance, excess_amount, accepted_amount, rep_name, note, payment_date, created_at, status, resolved_by, resolved_at, resolution_note)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
+             ON CONFLICT (id) DO UPDATE SET
+               status = EXCLUDED.status,
+               resolved_by = EXCLUDED.resolved_by,
+               resolved_at = EXCLUDED.resolved_at,
+               resolution_note = EXCLUDED.resolution_note,
+               accepted_amount = EXCLUDED.accepted_amount,
+               excess_amount = EXCLUDED.excess_amount`,
+            [
+              id,
+              mergedConflict.contractId || mergedConflict.contract_id || "",
+              mergedConflict.customerName || mergedConflict.customer_name || "",
+              Number(mergedConflict.attemptedAmount ?? mergedConflict.attempted_amount) || 0,
+              Number(mergedConflict.actualRemainingBalance ?? mergedConflict.actual_remaining_balance) || 0,
+              excessAmount,
+              acceptedAmount,
+              mergedConflict.repName || mergedConflict.rep_name || "",
+              mergedConflict.note || "",
+              mergedConflict.paymentDate || mergedConflict.payment_date || "",
+              mergedConflict.createdAt || mergedConflict.created_at || (/* @__PURE__ */ new Date()).toISOString(),
+              status,
+              resolvedBy,
+              resolvedAt,
+              resolutionNote
+            ]
           ).catch(() => {
           });
-          const existingConflict = (fileDb.get("payment_conflicts") || []).find((c) => c.id === id);
-          if (existingConflict && status === "resolved") {
+          if (status === "resolved") {
             const conflictListId = await resolvePushListId(
-              existingConflict.contractId,
-              existingConflict.customerName,
-              existingConflict.listId,
-              existingConflict.listName
+              mergedConflict.contractId,
+              mergedConflict.customerName,
+              mergedConflict.listId,
+              mergedConflict.listName
             );
             const excessFmt = excessAmount.toLocaleString("en-US");
             const acceptedFmt = acceptedAmount.toLocaleString("en-US");
             broadcastPushNotification({
               title: "\u{1F514} \u0625\u0634\u0639\u0627\u0631 \u062A\u0633\u0648\u064A\u0629 \u062A\u0635\u0641\u064A\u0631 \u0627\u0644\u062D\u0633\u0627\u0628",
-              body: `\u062A\u0645\u062A \u062A\u0633\u0648\u064A\u0629 \u0648\u062A\u0635\u0641\u064A\u0631 \u062D\u0633\u0627\u0628 \u0627\u0644\u0632\u0628\u0648\u0646 "${existingConflict.customerName}". \u0627\u0644\u0648\u0627\u0635\u0644 \u064A\u0637\u0627\u0628\u0642 \u0633\u0639\u0631 \u0627\u0644\u0628\u064A\u0639 (${acceptedFmt} \u062F.\u0639). \u0627\u0644\u0645\u0628\u0644\u063A \u0627\u0644\u0641\u0627\u0626\u0636 \u0641\u064A \u062D\u0648\u0632\u0629 \u0627\u0644\u0645\u0646\u062F\u0648\u0628 "${existingConflict.repName || "\u0627\u0644\u0645\u0646\u062F\u0648\u0628"}": ${excessFmt} \u062F.\u0639`,
+              body: `\u062A\u0645\u062A \u062A\u0633\u0648\u064A\u0629 \u0648\u062A\u0635\u0641\u064A\u0631 \u062D\u0633\u0627\u0628 \u0627\u0644\u0632\u0628\u0648\u0646 "${mergedConflict.customerName || ""}". \u0627\u0644\u0648\u0627\u0635\u0644 \u064A\u0637\u0627\u0628\u0642 \u0633\u0639\u0631 \u0627\u0644\u0628\u064A\u0639 (${acceptedFmt} \u062F.\u0639). \u0627\u0644\u0645\u0628\u0644\u063A \u0627\u0644\u0641\u0627\u0626\u0636 \u0641\u064A \u062D\u0648\u0632\u0629 \u0627\u0644\u0645\u0646\u062F\u0648\u0628 "${mergedConflict.repName || "\u0627\u0644\u0645\u0646\u062F\u0648\u0628"}": ${excessFmt} \u062F.\u0639`,
               tag: `settle_${id}`,
               type: "conflict",
               listId: conflictListId,
-              targetRepName: existingConflict.repName
+              targetRepName: mergedConflict.repName
             }).catch(() => {
             });
           }
@@ -10949,7 +11014,11 @@ async function startServer() {
             WHERE NOT EXISTS (SELECT 1 FROM deleted_records dr WHERE dr.record_id = id AND (dr.table_name = 'employee_transactions'))
             ORDER BY created_at DESC
           `).catch(() => []),
-          executePg(`SELECT * FROM payment_conflicts WHERE status = 'pending_review' ORDER BY created_at DESC`).catch(() => []),
+          executePg(`
+            SELECT * FROM payment_conflicts
+            WHERE NOT EXISTS (SELECT 1 FROM deleted_records dr WHERE dr.record_id = payment_conflicts.id AND (dr.table_name = 'payment_conflicts' OR dr.table_name = 'unknown'))
+            ORDER BY created_at DESC LIMIT 200
+          `).catch(() => []),
           executePg(`
             SELECT * FROM appointments 
             WHERE NOT EXISTS (SELECT 1 FROM deleted_records dr WHERE dr.record_id = appointments.id AND (dr.table_name = 'appointments' OR dr.table_name = 'unknown'))
@@ -11012,19 +11081,7 @@ async function startServer() {
           repName: r.rep_name || "",
           createdAt: r.created_at || (/* @__PURE__ */ new Date()).toISOString()
         }));
-        const paymentConflicts2 = (conflictsRows || []).map((r) => ({
-          id: r.id,
-          contractId: r.contract_id,
-          customerName: r.customer_name || "",
-          attemptedAmount: Number(r.attempted_amount) || 0,
-          actualRemainingBalance: Number(r.actual_remaining_balance) || 0,
-          excessAmount: Number(r.excess_amount) || 0,
-          repName: r.rep_name || "",
-          note: r.note || "",
-          paymentDate: r.payment_date || "",
-          createdAt: r.created_at || (/* @__PURE__ */ new Date()).toISOString(),
-          status: r.status || "pending_review"
-        }));
+        const paymentConflicts2 = (conflictsRows || []).map(mapConflictRow);
         const protectedEmpIds = /* @__PURE__ */ new Set([
           "rep-1",
           "rep-2",

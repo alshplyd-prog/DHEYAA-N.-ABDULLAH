@@ -468,7 +468,7 @@ _الكرار للموبايل والتقسيط_`.trim();
                     : `Excess amount held by rep: ${formatMoney(excessAmount)}`}
                 </span>
               </div>
-              {onSettleExcess && (
+              {onSettleExcess && (!currentRep || currentRep.role === 'admin') && (
                 <button
                   type="button"
                   onClick={() => onSettleExcess(contract.id, contract.customerName)}

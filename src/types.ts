@@ -209,6 +209,8 @@ export interface PaymentConflictRecord {
   resolvedAt?: string;
   resolutionNote?: string;
   acceptedAmount?: number;
+  listId?: string;
+  listName?: string;
 }
 
 export type AppointmentType = 'recurring_day' | 'recurring_month' | 'specific_date' | 'date' | 'weekly' | 'monthly';

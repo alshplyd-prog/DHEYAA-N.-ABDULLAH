@@ -15,6 +15,7 @@ import {
 import { AppointmentRecord } from '../types';
 import { normalizeEntityName } from './nameHelpers';
 import { assignListOrderedRecordNumbers } from './recordNumbers';
+import { getLocalDateString } from './dateUtils';
 
 export function generateUniqueId(prefix = 'pay') {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
@@ -851,7 +852,41 @@ export function recalculateAllContractsFromPayments(
         lastPaymentDate = sorted[0]?.paymentDate || sorted[0]?.payment_date || lastPaymentDate;
       }
 
-      const completedAt = status === 'completed' ? (c.completedAt || c.completed_at || new Date().toISOString()) : null;
+      let completedAt: string | null = null;
+      if (status === 'completed') {
+        const existingCompletedAt = c.completedAt || c.completed_at;
+        if (existingCompletedAt) {
+          completedAt = existingCompletedAt;
+        } else if (uniquePayments.length > 0) {
+          const sortedByLatest = [...uniquePayments].sort(
+            (a, b) =>
+              new Date(b.createdAt || b.created_at || b.paymentDate || b.payment_date || 0).getTime() -
+              new Date(a.createdAt || a.created_at || a.paymentDate || a.payment_date || 0).getTime()
+          );
+          const latestP = sortedByLatest[0];
+          const pCreated = latestP?.createdAt || latestP?.created_at;
+          const pDateStr = String(latestP?.paymentDate || latestP?.payment_date || '').split('T')[0];
+          const todayLocal = getLocalDateString();
+          if (pCreated && !isNaN(new Date(pCreated).getTime())) {
+            completedAt = new Date(pCreated).toISOString();
+          } else if (pDateStr && pDateStr < todayLocal) {
+            completedAt = new Date(`${pDateStr}T23:59:59`).toISOString();
+          } else {
+            completedAt = new Date().toISOString();
+          }
+        } else {
+          const cCreated = c.createdAt || c.created_at;
+          const cStart = String(c.startDate || c.start_date || '').split('T')[0];
+          const todayLocal = getLocalDateString();
+          if (cCreated && !isNaN(new Date(cCreated).getTime())) {
+            completedAt = new Date(cCreated).toISOString();
+          } else if (cStart && cStart < todayLocal) {
+            completedAt = new Date(`${cStart}T23:59:59`).toISOString();
+          } else {
+            completedAt = new Date().toISOString();
+          }
+        }
+      }
 
       if (
         c.totalPaid !== authoritativePaid ||
@@ -4994,6 +5029,10 @@ export const resolvePaymentConflictInDatabase = async (id: string | any, updates
 
   const current = getLocalCache<any>('payment_conflicts');
   const existing = current.find((c) => c.id === docId);
+  if (!existing && payload?.status === 'resolved') {
+    await recordPaymentConflictInDatabase(payload);
+    return;
+  }
   const merged = existing ? { ...existing, ...payload } : payload;
 
   updateLocalCacheItem('payment_conflicts', merged);

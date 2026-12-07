@@ -38,28 +38,19 @@ export const RepsPaymentsSummaryBox: React.FC<RepsPaymentsSummaryBoxProps> = ({
   // Internal list selection state - defaults to 'all' so supervisors/admins see all their accessible lists immediately
   const [boxListId, setBoxListId] = useState<string>('all');
 
-  // Date range state - defaults to today or persisted localStorage
-  const [startDate, setStartDate] = useState<string>(() => {
-    try {
-      return localStorage.getItem('alkarrar_repsbox_start_date') || getLocalDateString();
-    } catch (e) {
-      return getLocalDateString();
-    }
-  });
-  const [endDate, setEndDate] = useState<string>(() => {
-    try {
-      return localStorage.getItem('alkarrar_repsbox_end_date') || getLocalDateString();
-    } catch (e) {
-      return getLocalDateString();
-    }
-  });
+  // Date range state - always defaults to today's date automatically when opened
+  const [startDate, setStartDate] = useState<string>(() => getLocalDateString());
+  const [endDate, setEndDate] = useState<string>(() => getLocalDateString());
 
   useEffect(() => {
+    const today = getLocalDateString();
+    setStartDate(today);
+    setEndDate(today);
     try {
-      localStorage.setItem('alkarrar_repsbox_start_date', startDate);
-      localStorage.setItem('alkarrar_repsbox_end_date', endDate);
+      localStorage.removeItem('alkarrar_repsbox_start_date');
+      localStorage.removeItem('alkarrar_repsbox_end_date');
     } catch (e) {}
-  }, [startDate, endDate]);
+  }, []);
 
   // Selected rep detail modal state
   const [selectedRepDetails, setSelectedRepDetails] = useState<SalesRepresentative | null>(null);

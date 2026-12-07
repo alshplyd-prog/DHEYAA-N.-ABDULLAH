@@ -3,6 +3,7 @@ import { formatZeroBalanceCountdown, isZeroBalanceExpired24h } from '../lib/date
 
 interface ZeroBalanceCountdownProps {
   contract: {
+    id?: string;
     remainingBalance?: number;
     status?: string;
     startDate?: string;

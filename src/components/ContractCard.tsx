@@ -4,6 +4,7 @@ import { InstallmentContract, Language, CustomerList, SalesRepresentative } from
 import { ActionMenu, ActionMenuItem } from './ActionMenu';
 import { formatDistanceLabel } from '../lib/geolocationHelper';
 import { registerBackHandler } from '../lib/backButtonManager';
+import { ZeroBalanceCountdown } from './ZeroBalanceCountdown';
 
 interface ContractCardProps {
   contract: InstallmentContract;
@@ -125,10 +126,19 @@ const ContractCardInner: React.FC<ContractCardProps> = ({
               <span>{formatDistanceLabel(distanceMeters, isAr)}</span>
             </span>
           )}
-          {contract.status === 'completed' && (
-            <span className="text-[10px] font-extrabold px-2 py-0.5 rounded-lg bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300">
-              {isAr ? 'مكتمل' : 'Completed'}
-            </span>
+          {(contract.status === 'completed' || (contract.remainingBalance ?? 0) <= 0) && (
+            <>
+              <span className="text-[10px] font-extrabold px-2 py-0.5 rounded-lg bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300">
+                {isAr ? 'مكتمل' : 'Completed'}
+              </span>
+              {!isAdmin && (
+                <ZeroBalanceCountdown
+                  contract={contract}
+                  isAr={isAr}
+                  className="text-[10px] font-extrabold px-2 py-0.5 rounded-lg bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300"
+                />
+              )}
+            </>
           )}
         </div>
         <div className="flex items-center gap-1">
@@ -282,7 +292,7 @@ const ContractCardInner: React.FC<ContractCardProps> = ({
                 {isAr ? `فائض بحوزة المندوب: ${formatMoney(cardExcessAmount)}` : `Excess with rep: ${formatMoney(cardExcessAmount)}`}
               </span>
             </div>
-            {onSettleExcess && (isAdmin || currentRep?.role === 'supervisor') && (
+            {onSettleExcess && isAdmin && (
               <button
                 type="button"
                 onClick={(e) => {

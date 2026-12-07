@@ -46,7 +46,7 @@ import { Language, InstallmentContract, PaymentRecord, ActiveTab, SalesRepresent
 import { DEFAULT_REPS } from '../data/initialContracts';
 import { reconcileAllLocalWithDatabase } from '../lib/postgresClient';
 import { requestAllBackgroundAndSyncPermissions } from '../lib/offlineQueue';
-import { isAppointmentDueForNotification, requestExternalNotificationPermission, showBrowserNotification, canRepAccessList, resolveEffectiveListId } from '../lib/dateUtils';
+import { isAppointmentDueForNotification, requestExternalNotificationPermission, showBrowserNotification, canRepAccessList, resolveEffectiveListId, isZeroBalanceExpired24h } from '../lib/dateUtils';
 import { registerBackHandler } from '../lib/backButtonManager';
 
 interface AppNotificationItem {
@@ -771,15 +771,28 @@ export const HeaderAndStats: React.FC<HeaderAndStatsProps> = ({
     return currentRep.allowedListIds?.includes(list.id);
   });
 
+  const customerBoxContracts = useMemo(() => {
+    if (!currentRep || currentRep.role === 'admin') {
+      return contracts;
+    }
+    return contracts.filter((c) => {
+      if (isZeroBalanceExpired24h(c)) return false;
+      if (!hasFullAccess && (!c.listId || !currentRep.allowedListIds?.includes(c.listId))) {
+        return false;
+      }
+      return true;
+    });
+  }, [contracts, currentRep, hasFullAccess]);
+
   const listCounts = useMemo(() => {
     const counts: Record<string, number> = {};
     for (const list of customerLists) {
-      counts[list.id] = contracts.filter(
+      counts[list.id] = customerBoxContracts.filter(
         (c) => c.listId === list.id || (c.listName && c.listName.trim() === list.name.trim())
       ).length;
     }
     return counts;
-  }, [contracts, customerLists]);
+  }, [customerBoxContracts, customerLists]);
 
   const selectedListObj = useMemo(() => {
     if (selectedListId === 'all') return null;
@@ -1149,47 +1162,56 @@ export const HeaderAndStats: React.FC<HeaderAndStatsProps> = ({
                                 {/* excess or conflict buttons */}
                                 {notif.type === 'conflict_pending' && (
                                   <div className="pt-1.5 flex items-center gap-1.5 flex-wrap">
-                                    {onOpenOfflineConflictsModal && (
-                                      <button
-                                        type="button"
-                                        onClick={(e) => {
-                                          e.stopPropagation();
-                                          if (isUnread) {
-                                            saveReadNotifs([...readNotifIds, notif.id]);
-                                          }
-                                          onOpenOfflineConflictsModal();
-                                          setIsNotificationsOpen(false);
-                                        }}
-                                        className="px-2.5 py-1 rounded-lg bg-teal-600 hover:bg-teal-700 text-white text-[11px] font-black inline-flex items-center gap-1 shadow-xs transition-all cursor-pointer"
-                                      >
-                                        <ShieldAlert className="w-3.5 h-3.5" />
-                                        <span>{isAr ? 'تعديل وتصفية' : 'Edit & Settle'}</span>
-                                      </button>
-                                    )}
-                                    {onRejectConflict && notif.conflictId && (
-                                      <button
-                                        type="button"
-                                        onClick={(e) => {
-                                          e.stopPropagation();
-                                          const targetConflict = paymentConflicts.find((c) => c.id === notif.conflictId);
-                                          if (targetConflict) {
-                                            if (isUnread) {
-                                              saveReadNotifs([...readNotifIds, notif.id]);
-                                            }
-                                            onRejectConflict(targetConflict);
-                                          }
-                                        }}
-                                        className="px-2.5 py-1 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-[11px] font-black inline-flex items-center gap-1 shadow-xs transition-all cursor-pointer"
-                                      >
-                                        <Trash2 className="w-3.5 h-3.5" />
-                                        <span>{isAr ? 'حذف' : 'Delete'}</span>
-                                      </button>
+                                    {isAdmin ? (
+                                      <>
+                                        {onOpenOfflineConflictsModal && (
+                                          <button
+                                            type="button"
+                                            onClick={(e) => {
+                                              e.stopPropagation();
+                                              if (isUnread) {
+                                                saveReadNotifs([...readNotifIds, notif.id]);
+                                              }
+                                              onOpenOfflineConflictsModal();
+                                              setIsNotificationsOpen(false);
+                                            }}
+                                            className="px-2.5 py-1 rounded-lg bg-teal-600 hover:bg-teal-700 text-white text-[11px] font-black inline-flex items-center gap-1 shadow-xs transition-all cursor-pointer"
+                                          >
+                                            <ShieldAlert className="w-3.5 h-3.5" />
+                                            <span>{isAr ? 'تعديل وتصفية' : 'Edit & Settle'}</span>
+                                          </button>
+                                        )}
+                                        {onRejectConflict && notif.conflictId && (
+                                          <button
+                                            type="button"
+                                            onClick={(e) => {
+                                              e.stopPropagation();
+                                              const targetConflict = paymentConflicts.find((c) => c.id === notif.conflictId);
+                                              if (targetConflict) {
+                                                if (isUnread) {
+                                                  saveReadNotifs([...readNotifIds, notif.id]);
+                                                }
+                                                onRejectConflict(targetConflict);
+                                              }
+                                            }}
+                                            className="px-2.5 py-1 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-[11px] font-black inline-flex items-center gap-1 shadow-xs transition-all cursor-pointer"
+                                          >
+                                            <Trash2 className="w-3.5 h-3.5" />
+                                            <span>{isAr ? 'حذف' : 'Delete'}</span>
+                                          </button>
+                                        )}
+                                      </>
+                                    ) : (
+                                      <div className="text-[10px] text-amber-700 dark:text-amber-300 font-bold bg-amber-50 dark:bg-amber-950/40 px-2 py-1 rounded-lg border border-amber-200 dark:border-amber-900/60 flex items-center gap-1">
+                                        <Lock className="w-3 h-3 text-amber-600 shrink-0" />
+                                        <span>{isAr ? 'للاطلاع فقط - صلاحية التسوية والتعديل للمدير حصراً' : 'Read-only - Settlement & edit reserved for Manager'}</span>
+                                      </div>
                                     )}
                                   </div>
                                 )}
                                 {notif.type === 'excess_payment' && (
                                   <div className="pt-1.5 flex items-center gap-1.5 flex-wrap">
-                                    {isSupervisorOrAdmin ? (
+                                    {isAdmin ? (
                                       <>
                                         {onSettleExcessPayment && (notif.contractId || notif.customerName) && (
                                           <button
@@ -1213,7 +1235,7 @@ export const HeaderAndStats: React.FC<HeaderAndStatsProps> = ({
                                     ) : (
                                       <div className="text-[10px] text-amber-700 dark:text-amber-300 font-bold bg-amber-50 dark:bg-amber-950/40 px-2 py-1 rounded-lg border border-amber-200 dark:border-amber-900/60 flex items-center gap-1">
                                         <Lock className="w-3 h-3 text-amber-600 shrink-0" />
-                                        <span>{isAr ? 'للاطلاع فقط - صلاحية التسوية للمدير حصراً' : 'Read-only - Settlement reserved for Manager'}</span>
+                                        <span>{isAr ? 'للاطلاع فقط - صلاحية التسوية والتعديل للمدير حصراً' : 'Read-only - Settlement reserved for Manager'}</span>
                                       </div>
                                     )}
                                   </div>
@@ -1295,7 +1317,7 @@ export const HeaderAndStats: React.FC<HeaderAndStatsProps> = ({
                   </div>
                   <div className="flex items-center gap-1.5 shrink-0">
                     <span className="text-[10px] px-2 py-0.5 rounded-md bg-slate-200/60 dark:bg-slate-700 text-slate-700 dark:text-slate-300 font-extrabold">
-                      {selectedListId === 'all' ? contracts.length : (listCounts[selectedListId] || 0)}
+                      {selectedListId === 'all' ? customerBoxContracts.length : (listCounts[selectedListId] || 0)}
                     </span>
                     <ChevronDown className={`w-3.5 h-3.5 text-slate-400 transition-transform duration-200 ${isListDropdownOpen ? 'rotate-180' : ''}`} />
                   </div>
@@ -1327,7 +1349,7 @@ export const HeaderAndStats: React.FC<HeaderAndStatsProps> = ({
                       </div>
                       <div className="flex items-center gap-1.5">
                         <span className="text-[10px] px-1.5 py-0.5 rounded-md bg-slate-100 dark:bg-slate-700 text-slate-600 dark:text-slate-300 font-extrabold">
-                          {contracts.length}
+                          {customerBoxContracts.length}
                         </span>
                         {selectedListId === 'all' && <Check className="w-3.5 h-3.5 text-teal-600" />}
                       </div>
@@ -1609,8 +1631,8 @@ export const HeaderAndStats: React.FC<HeaderAndStatsProps> = ({
         </div>
       )}
 
-      {/* Dedicated Quick Edit Modal for Excess Payment directly from Notification */}
-      {quickExcessEdit && (
+      {/* Dedicated Quick Edit Modal for Excess Payment directly from Notification (Admin only) */}
+      {isAdmin && quickExcessEdit && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/70 backdrop-blur-xs p-3 dir-rtl animate-in fade-in duration-200">
           <div className="bg-white dark:bg-slate-800 rounded-2xl max-w-lg w-full shadow-2xl border border-slate-200 dark:border-slate-700 overflow-hidden">
             {/* Header */}

@@ -45,30 +45,42 @@ export const CustomerStatementModal: React.FC<CustomerStatementModalProps> = ({
   }, [isOpen]);
   const [selectedListIds, setSelectedListIds] = useState<string[]>(['all']);
   const [isListDropdownOpen, setIsListDropdownOpen] = useState<boolean>(false);
-  const [startDate, setStartDate] = useState<string>(() => {
-    try {
-      return localStorage.getItem('alkarrar_stmt_start_date') || getLocalDateString();
-    } catch (e) {
-      return getLocalDateString();
-    }
-  });
-  const [endDate, setEndDate] = useState<string>(() => {
-    try {
-      return localStorage.getItem('alkarrar_stmt_end_date') || getLocalDateString();
-    } catch (e) {
-      return getLocalDateString();
-    }
-  });
+  const getLast4DaysRange = () => {
+    const end = new Date();
+    const start = new Date(end.getFullYear(), end.getMonth(), end.getDate() - 3);
+    return {
+      startDate: getLocalDateString(start),
+      endDate: getLocalDateString(end),
+    };
+  };
 
+  const [startDate, setStartDate] = useState<string>(() => getLast4DaysRange().startDate);
+  const [endDate, setEndDate] = useState<string>(() => getLast4DaysRange().endDate);
+
+  // Reset statement range to last 4 days automatically whenever opened
   useEffect(() => {
-    try {
-      localStorage.setItem('alkarrar_stmt_start_date', startDate);
-      localStorage.setItem('alkarrar_stmt_end_date', endDate);
-    } catch (e) {}
-  }, [startDate, endDate]);
+    if (isOpen) {
+      const range = getLast4DaysRange();
+      setStartDate(range.startDate);
+      setEndDate(range.endDate);
+      try {
+        localStorage.removeItem('alkarrar_stmt_start_date');
+        localStorage.removeItem('alkarrar_stmt_end_date');
+      } catch (e) {}
+    }
+  }, [isOpen]);
 
   const [searchQuery, setSearchQuery] = useState<string>('');
-  const [numDaysToShow, setNumDaysToShow] = useState<number>(5);
+  const [expiryTick, setExpiryTick] = useState<number>(0);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    const interval = setInterval(() => {
+      setExpiryTick((t) => t + 1);
+    }, 60000);
+    return () => clearInterval(interval);
+  }, [isOpen]);
+  const [numDaysToShow, setNumDaysToShow] = useState<number>(4);
   const [viewMode, setViewMode] = useState<'transactions' | 'customer_summaries' | 'matrix'>('matrix');
   const [historyModalContract, setHistoryModalContract] = useState<InstallmentContract | null>(null);
   const [subColResult, setSubColResult] = useState<SubCollectionStatementResult | null>(null);
@@ -168,23 +180,26 @@ export const CustomerStatementModal: React.FC<CustomerStatementModalProps> = ({
     return isAr ? `${selectedListIds.length} قوائم` : `${selectedListIds.length} Lists`;
   };
 
-  // 1. Filter base contracts by customer list & search query
-  const filteredContracts = accessibleContracts.filter((c) => {
-    if (!c) return false;
-    if (isZeroBalanceExpired24h(c)) {
-      return false;
-    }
-    const isAll = selectedListIds.includes('all') || selectedListIds.length === 0;
-    if (!isAll && (!c.listId || !selectedListIds.includes(c.listId))) {
-      return false;
-    }
-    if (searchQuery.trim()) {
-      const q = searchQuery.toLowerCase().trim();
-      const matchName = (c.customerName || '').toLowerCase().includes(q);
-      return matchName;
-    }
-    return true;
-  });
+  // 1. Filter base contracts by customer list, 24h zero-balance expiry, & search query
+  const filteredContracts = useMemo(() => {
+    void expiryTick;
+    return accessibleContracts.filter((c) => {
+      if (!c) return false;
+      if (isZeroBalanceExpired24h(c)) {
+        return false;
+      }
+      const isAll = selectedListIds.includes('all') || selectedListIds.length === 0;
+      if (!isAll && (!c.listId || !selectedListIds.includes(c.listId))) {
+        return false;
+      }
+      if (searchQuery.trim()) {
+        const q = searchQuery.toLowerCase().trim();
+        const matchName = (c.customerName || '').toLowerCase().includes(q);
+        return matchName;
+      }
+      return true;
+    });
+  }, [accessibleContracts, selectedListIds, searchQuery, expiryTick]);
 
   const filteredContractIds = useMemo(() => new Set(filteredContracts.map((c) => c.id)), [filteredContracts]);
 
@@ -383,11 +398,15 @@ export const CustomerStatementModal: React.FC<CustomerStatementModalProps> = ({
 
       // 2. If user selected an explicit date range filter
       if (startDate || endDate) {
-        let startD = startDate ? new Date(startDate) : new Date();
-        let endD = endDate ? new Date(endDate) : new Date();
+        const parseLocal = (str: string): Date => {
+          const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(str.trim());
+          if (m) return new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
+          const d = new Date(str);
+          return isNaN(d.getTime()) ? new Date() : d;
+        };
 
-        if (isNaN(startD.getTime())) startD = new Date();
-        if (isNaN(endD.getTime())) endD = new Date();
+        let startD = startDate ? parseLocal(startDate) : new Date();
+        let endD = endDate ? parseLocal(endDate) : new Date();
 
         if (startD > endD) {
           const temp = startD;
@@ -396,9 +415,10 @@ export const CustomerStatementModal: React.FC<CustomerStatementModalProps> = ({
         }
 
         const dates: string[] = [];
-        const current = new Date(startD);
+        const current = new Date(startD.getFullYear(), startD.getMonth(), startD.getDate());
+        const endOnly = new Date(endD.getFullYear(), endD.getMonth(), endD.getDate());
         let guard = 0;
-        while (current <= endD && guard < 180) {
+        while (current <= endOnly && guard < 180) {
           dates.push(getLocalDateString(current));
           current.setDate(current.getDate() + 1);
           guard++;
@@ -413,11 +433,11 @@ export const CustomerStatementModal: React.FC<CustomerStatementModalProps> = ({
         return sortedPaymentDates;
       }
 
-      // Fallback if no payments exist yet: show last 5 days
+      // Fallback if no payments exist yet: show last 4 days
       const dates: string[] = [];
-      const current = new Date();
-      current.setDate(current.getDate() - 4);
-      for (let i = 0; i < 5; i++) {
+      const now = new Date();
+      const current = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 3);
+      for (let i = 0; i < 4; i++) {
         dates.push(getLocalDateString(current));
         current.setDate(current.getDate() + 1);
       }
