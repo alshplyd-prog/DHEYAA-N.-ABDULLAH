@@ -668,6 +668,11 @@ public class MainActivity extends BridgeActivity {
 
         @JavascriptInterface
         public boolean showNotification(String title, String body) {
+            return showNotificationWithTag(title, body, null);
+        }
+
+        @JavascriptInterface
+        public boolean showNotificationWithTag(String title, String body, String tag) {
             try {
                 if (!hasNotificationPermission()) {
                     return false;
@@ -677,12 +682,19 @@ public class MainActivity extends BridgeActivity {
 
                 ensureMainNotificationChannel();
 
+                String cleanTag = (tag != null && !tag.trim().isEmpty()) ? tag.trim() : null;
+                if (cleanTag != null) {
+                    ForegroundSyncService.markNativeTagNotified(MainActivity.this, cleanTag);
+                }
+
                 Intent intent = getPackageManager().getLaunchIntentForPackage(getPackageName());
                 if (intent == null) {
                     intent = new Intent(MainActivity.this, MainActivity.class);
                 }
                 intent.setFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
-                int notifId = notifIdCounter.incrementAndGet();
+                int notifId = cleanTag != null
+                    ? ((cleanTag.hashCode() & 0x7fffffff) % 1000000 + 10000)
+                    : notifIdCounter.incrementAndGet();
                 PendingIntent pendingIntent = PendingIntent.getActivity(
                     MainActivity.this,
                     notifId,
@@ -707,7 +719,11 @@ public class MainActivity extends BridgeActivity {
                     .setDefaults(Notification.DEFAULT_VIBRATE | Notification.DEFAULT_LIGHTS)
                     .setContentIntent(pendingIntent);
 
-                manager.notify(notifId, builder.build());
+                if (cleanTag != null) {
+                    manager.notify(cleanTag, notifId, builder.build());
+                } else {
+                    manager.notify(notifId, builder.build());
+                }
                 return true;
             } catch (Throwable e) {
                 Log.w(TAG, "Native showNotification error: " + e.getMessage());

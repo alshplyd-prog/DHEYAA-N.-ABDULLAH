@@ -891,6 +891,34 @@ public class ForegroundSyncService extends Service {
         } catch (Throwable ignored) {}
     }
 
+    public static synchronized void markNativeTagNotified(Context context, String tag) {
+        if (context == null || tag == null || tag.trim().isEmpty()) return;
+        try {
+            String cleanTag = tag.trim();
+            SharedPreferences prefs = context.getSharedPreferences(PREFS_ALKARRAR, Context.MODE_PRIVATE);
+            String rawIds = prefs.getString(KEY_NATIVE_NOTIFIED_IDS, "[]");
+            JSONArray idArr = new JSONArray(rawIds != null ? rawIds : "[]");
+            java.util.LinkedHashSet<String> notifiedIds = new java.util.LinkedHashSet<>();
+            for (int i = 0; i < idArr.length(); i++) {
+                String v = idArr.optString(i, "");
+                if (!v.isEmpty()) notifiedIds.add(v);
+            }
+            boolean changed = notifiedIds.add(cleanTag);
+            if (cleanTag.startsWith("conflict_")) {
+                changed = notifiedIds.add(cleanTag.substring("conflict_".length())) || changed;
+            }
+            if (changed) {
+                JSONArray out = new JSONArray();
+                int skip = Math.max(0, notifiedIds.size() - 5000);
+                int idx = 0;
+                for (String id : notifiedIds) {
+                    if (idx++ >= skip) out.put(id);
+                }
+                prefs.edit().putString(KEY_NATIVE_NOTIFIED_IDS, out.toString()).commit();
+            }
+        } catch (Throwable ignored) {}
+    }
+
     public static synchronized String readNativePulledSnapshot(Context context) {
         if (context == null) return "";
         try {
@@ -1436,14 +1464,38 @@ public class ForegroundSyncService extends Service {
                     String status = c.optString("status", "");
                     if (cid.isEmpty() || (!"pending_review".equals(status) && !"resolved".equals(status))) continue;
                     String key = cid + "_" + status;
-                    if (notifiedIds.contains(key)) continue;
+                    String prefixedKey = "conflict_" + key;
+                    if (notifiedIds.contains(key) || notifiedIds.contains(prefixedKey)) continue;
                     notifiedIds.add(key);
+                    notifiedIds.add(prefixedKey);
                     changed = true;
+
+                    // Skip replaying old conflicts (> 24h) if a client missed seeding
+                    try {
+                        String tsStr = "resolved".equals(status)
+                            ? c.optString("resolvedAt", c.optString("resolved_at", c.optString("createdAt", c.optString("created_at", ""))))
+                            : c.optString("createdAt", c.optString("created_at", ""));
+                        if (tsStr != null && !tsStr.isEmpty()) {
+                            java.text.SimpleDateFormat sdf = new java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss", Locale.US);
+                            sdf.setTimeZone(java.util.TimeZone.getTimeZone("UTC"));
+                            String normTs = tsStr.length() >= 19 ? tsStr.substring(0, 19) : tsStr;
+                            java.util.Date parsed = sdf.parse(normTs);
+                            if (parsed != null && (System.currentTimeMillis() - parsed.getTime()) > 24L * 60L * 60L * 1000L) {
+                                continue;
+                            }
+                        }
+                    } catch (Throwable ignored) {}
 
                     String cRep = c.optString("repName", c.optString("rep_name", "")).trim();
                     String cContractId = c.optString("contractId", c.optString("contract_id", "")).trim();
                     String cName = c.optString("customerName", c.optString("customer_name", "زبون")).trim();
                     String cListId = c.optString("listId", c.optString("list_id", "")).trim();
+                    if (cListId.isEmpty()) {
+                        String cListName = normalizeListKey(c.optString("listName", c.optString("list_name", "")));
+                        if (!cListName.isEmpty() && listNameToId.containsKey(cListName)) {
+                            cListId = listNameToId.get(cListName);
+                        }
+                    }
                     if (cListId.isEmpty() && !cContractId.isEmpty() && contractIdToListId.containsKey(cContractId)) {
                         cListId = contractIdToListId.get(cContractId);
                     }

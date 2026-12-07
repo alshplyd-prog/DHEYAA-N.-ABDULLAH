@@ -924,6 +924,12 @@ async function checkAndDispatchBackgroundNotifications(serverData, localSnapshot
       if (notifiedIds.has(conflictKey)) continue;
       newNotifiedIds.push(conflictKey);
 
+      const cTs = c.status === 'resolved'
+        ? (c.resolvedAt || c.resolved_at || c.createdAt || c.created_at)
+        : (c.createdAt || c.created_at);
+      const cTsMs = cTs ? new Date(cTs).getTime() : 0;
+      if (cTsMs > 0 && !isNaN(cTsMs) && (Date.now() - cTsMs) > 24 * 60 * 60 * 1000) continue;
+
       const effectiveListId = resolveSwListId(c);
       const isAssociatedRep = Boolean(
         currentRep.name &&

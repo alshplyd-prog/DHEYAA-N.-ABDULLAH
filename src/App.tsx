@@ -44,7 +44,7 @@ import {
   PaymentConflictRecord,
   AppointmentRecord
 } from './types';
-import { getLocalDateString, playNotificationSound, showBrowserNotification, isAppointmentDueForNotification, resolveEffectiveListId, canRepAccessList, isZeroBalanceExpired24h } from './lib/dateUtils';
+import { getLocalDateString, playNotificationSound, showBrowserNotification, isAppointmentDueForNotification, resolveEffectiveListId, canRepAccessList, isZeroBalanceExpired24h, resolveOrAnchorZeroBalanceCompletedAt } from './lib/dateUtils';
 import { initCapacitorPush, registerWebPushSubscription, requestExternalNotificationPermission, isExternalNotificationEnabled } from './lib/capacitorPush';
 import { INITIAL_CONTRACTS, DEFAULT_REPS, INITIAL_FUNDS, INITIAL_CUSTOMER_LISTS, INITIAL_EMPLOYEES } from './data/initialContracts';
 import { HeaderAndStats } from './components/HeaderAndStats';
@@ -544,7 +544,36 @@ export default function App() {
     }
   };
 
-  const knownConflictStatusRef = useRef<Set<string>>(new Set());
+  const SEEN_CONFLICT_STATUSES_KEY = 'alkarrar_seen_conflict_statuses_v1';
+  const CONFLICT_SEEDED_KEY = 'alkarrar_conflict_statuses_seeded_v1';
+  const knownConflictStatusRef = useRef<Set<string>>((() => {
+    try {
+      const raw = localStorage.getItem('alkarrar_seen_conflict_statuses_v1');
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) {
+          return new Set<string>(parsed.map((x) => String(x)));
+        }
+      }
+    } catch (e) {}
+    return new Set<string>();
+  })());
+  const markConflictStatusSeen = useCallback((keys: string | string[]) => {
+    const arr = Array.isArray(keys) ? keys : [keys];
+    let added = false;
+    for (const k of arr) {
+      if (k && !knownConflictStatusRef.current.has(k)) {
+        knownConflictStatusRef.current.add(k);
+        added = true;
+      }
+    }
+    if (added) {
+      try {
+        const list = Array.from(knownConflictStatusRef.current).slice(-1000);
+        localStorage.setItem(SEEN_CONFLICT_STATUSES_KEY, JSON.stringify(list));
+      } catch (e) {}
+    }
+  }, []);
   const isFirstConflictsLoadRef = useRef<boolean>(true);
   const isSyncingRef = useRef<boolean>(isSyncing);
   const isOnlinePullInFlightRef = useRef<boolean>(false);
@@ -1403,7 +1432,13 @@ export default function App() {
     const unsubPaymentConflicts = subscribeToPaymentConflicts((updatedConflicts) => {
       if (isFirstConflictsLoadRef.current) {
         isFirstConflictsLoadRef.current = false;
-        updatedConflicts.forEach((c) => knownConflictStatusRef.current.add(`${c.id}_${c.status}`));
+        const firstKeys = (updatedConflicts || []).map((c: any) => `${c.id}_${c.status}`);
+        if (firstKeys.length > 0) {
+          markConflictStatusSeen(firstKeys);
+          try {
+            localStorage.setItem(CONFLICT_SEEDED_KEY, '1');
+          } catch (e) {}
+        }
       }
       setPaymentConflicts(updatedConflicts);
     });
@@ -1474,10 +1509,13 @@ export default function App() {
 
   useEffect(() => {
     if (currentRep) {
-      localStorage.setItem(REP_STORAGE_KEY, JSON.stringify(currentRep));
+      const repJson = JSON.stringify(currentRep);
+      localStorage.setItem(REP_STORAGE_KEY, repJson);
+      localStorage.setItem('sami_app_logged_rep', repJson);
       saveCurrentRepToIndexedDb(currentRep).catch(() => {});
     } else {
       localStorage.removeItem(REP_STORAGE_KEY);
+      localStorage.removeItem('sami_app_logged_rep');
       saveCurrentRepToIndexedDb(null).catch(() => {});
     }
   }, [currentRep]);
@@ -1511,13 +1549,48 @@ export default function App() {
 
   // Real-time listener for payment conflicts:
   // 1. Alerts managers when a new pending conflict appears
-  // 2. Alerts are tracked via knownConflictStatusRef to prevent repeating on startup
+  // 2. Alerts are persisted in localStorage via knownConflictStatusRef to prevent repeating on startup
   useEffect(() => {
-    if (!paymentConflicts || !currentRep) return;
+    if (!paymentConflicts || !currentRep || !isPinUnlocked) return;
+
+    let wasSeededBefore = false;
+    try {
+      wasSeededBefore = localStorage.getItem(CONFLICT_SEEDED_KEY) === '1';
+    } catch (e) {}
+
+    if (!wasSeededBefore && paymentConflicts.length > 0) {
+      // Seed historical conflicts (> 5 mins old) silently on first server hydration after install/cache clear
+      const nowMs = Date.now();
+      const staleSeedKeys: string[] = [];
+      paymentConflicts.forEach((c) => {
+        const tsVal = c.status === 'resolved' ? (c.resolvedAt || c.createdAt) : c.createdAt;
+        const tsMs = tsVal ? new Date(tsVal).getTime() : 0;
+        if (!tsMs || isNaN(tsMs) || nowMs - tsMs > 5 * 60 * 1000) {
+          staleSeedKeys.push(`${c.id}_${c.status}`);
+        }
+      });
+      if (staleSeedKeys.length > 0) {
+        markConflictStatusSeen(staleSeedKeys);
+      }
+      try {
+        localStorage.setItem(CONFLICT_SEEDED_KEY, '1');
+      } catch (e) {}
+    }
+
+    const newlySeenKeys: string[] = [];
 
     paymentConflicts.forEach((c) => {
       const statusKey = `${c.id}_${c.status}`;
       if (knownConflictStatusRef.current.has(statusKey)) return;
+
+      newlySeenKeys.push(statusKey);
+
+      // Do not replay popup/external notifications for old historical conflicts (> 24 hours)
+      const conflictTs = c.status === 'resolved' ? (c.resolvedAt || c.createdAt) : c.createdAt;
+      const conflictTsMs = conflictTs ? new Date(conflictTs).getTime() : 0;
+      if (conflictTsMs > 0 && !isNaN(conflictTsMs) && Date.now() - conflictTsMs > 24 * 60 * 60 * 1000) {
+        return;
+      }
 
       // Filter notification strictly based on who has access to the list of the contract or is the submitting/assigned rep
       const associatedContract = contracts.find((con) =>
@@ -1537,8 +1610,6 @@ export default function App() {
       const hasConflictAccess = isAssociatedRep || isAllowedList;
 
       if (!hasConflictAccess) {
-        // Still add statusKey to knownConflictStatusRef so we don't process it again if permissions change dynamically
-        knownConflictStatusRef.current.add(statusKey);
         return;
       }
 
@@ -1612,10 +1683,12 @@ export default function App() {
           );
         }
       }
-
-      knownConflictStatusRef.current.add(statusKey);
     });
-  }, [paymentConflicts, isAr, currentRep, contracts, customerLists]);
+
+    if (newlySeenKeys.length > 0) {
+      markConflictStatusSeen(newlySeenKeys);
+    }
+  }, [paymentConflicts, isAr, currentRep, isPinUnlocked, contracts, customerLists, markConflictStatusSeen]);
 
   const showToast = (msg: string) => {
     setToastMessage(msg);
@@ -1695,39 +1768,15 @@ export default function App() {
       const excessAmount = Math.max(0, paymentsSum - net);
       const remainingBalance = Math.max(0, net - paymentsSum);
       const status: 'active' | 'completed' = (remainingBalance === 0 && (net === 0 || paymentsSum > 0)) ? 'completed' : 'active';
-      let completedAt: string | undefined = undefined;
-      if (status === 'completed') {
-        const existingCompletedAt = c.completedAt || (c as any).completed_at;
-        if (existingCompletedAt) {
-          completedAt = existingCompletedAt;
-        } else if (cPayments.length > 0) {
-          const sortedByLatest = [...cPayments].sort(
-            (a: any, b: any) =>
-              new Date(b.createdAt || b.created_at || b.paymentDate || b.payment_date || 0).getTime() -
-              new Date(a.createdAt || a.created_at || a.paymentDate || a.payment_date || 0).getTime()
-          );
-          const latestP: any = sortedByLatest[0];
-          const pCreated = latestP?.createdAt || latestP?.created_at;
-          const pDateStr = String(latestP?.paymentDate || latestP?.payment_date || '').split('T')[0];
-          if (pCreated && !isNaN(new Date(pCreated).getTime())) {
-            completedAt = new Date(pCreated).toISOString();
-          } else if (pDateStr && pDateStr < todayStr) {
-            completedAt = new Date(`${pDateStr}T23:59:59`).toISOString();
-          } else {
-            completedAt = new Date().toISOString();
-          }
-        } else {
-          const cCreated = c.createdAt || (c as any).created_at;
-          const cStart = String(c.startDate || (c as any).start_date || '').split('T')[0];
-          if (cCreated && !isNaN(new Date(cCreated).getTime())) {
-            completedAt = new Date(cCreated).toISOString();
-          } else if (cStart && cStart < todayStr) {
-            completedAt = new Date(`${cStart}T23:59:59`).toISOString();
-          } else {
-            completedAt = new Date().toISOString();
-          }
-        }
-      }
+      const completedAt: string | undefined = resolveOrAnchorZeroBalanceCompletedAt(
+        {
+          ...c,
+          remainingBalance,
+          status,
+        },
+        cPayments,
+        todayStr
+      );
 
       // Fallback coordinate resolution from customers state (respecting locationClearedAt)
       let lat = c.latitude != null && !isNaN(Number(c.latitude)) && Number(c.latitude) !== 0 ? Number(c.latitude) : undefined;
@@ -2405,6 +2454,12 @@ export default function App() {
           }
         }
 
+        const completedAtVal = resolveOrAnchorZeroBalanceCompletedAt(
+          { ...targetContract, remainingBalance: newRemaining, status: newStatus },
+          cPayments,
+          todayStr
+        );
+
         setContracts((prev) =>
           prev.map((c) =>
             c.id === targetContract.id
@@ -2413,6 +2468,7 @@ export default function App() {
                   totalPaid: newTotalPaid,
                   remainingBalance: newRemaining,
                   status: newStatus,
+                  completedAt: completedAtVal,
                   lastPaymentDate: newLastDate || c.lastPaymentDate,
                 }
               : c
@@ -2428,6 +2484,7 @@ export default function App() {
             totalPaid: newTotalPaid,
             remainingBalance: newRemaining,
             status: newStatus,
+            completedAt: completedAtVal,
             lastPaymentDate: newLastDate || selectedContract.lastPaymentDate,
           });
         }
@@ -2608,6 +2665,12 @@ export default function App() {
         const newRemaining = Math.max(0, netFinanced - paymentsSum);
         const newStatus = (newRemaining === 0 && (paymentsSum > 0 || netFinanced === 0)) ? 'completed' : 'active';
 
+        const completedAtVal = resolveOrAnchorZeroBalanceCompletedAt(
+          { ...targetContract, remainingBalance: newRemaining, status: newStatus },
+          cPayments,
+          todayStr
+        );
+
         setContracts((prev) =>
           prev.map((c) =>
             c.id === targetContract.id
@@ -2616,6 +2679,7 @@ export default function App() {
                   totalPaid: newTotalPaid,
                   remainingBalance: newRemaining,
                   status: newStatus,
+                  completedAt: completedAtVal,
                 }
               : c
           )
@@ -2630,6 +2694,7 @@ export default function App() {
             totalPaid: newTotalPaid,
             remainingBalance: newRemaining,
             status: newStatus,
+            completedAt: completedAtVal,
           });
         }
       }
@@ -4061,7 +4126,7 @@ export default function App() {
         resolutionNote: `تمت التسوية: قبول ${acceptedAmount.toLocaleString('en-US')} د.ع وقيد ${excessAmount.toLocaleString('en-US')} د.ع راجع للزبون`,
       };
 
-      knownConflictStatusRef.current.add(`${resolvedConflict.id}_${resolvedConflict.status}`);
+      markConflictStatusSeen(`${resolvedConflict.id}_${resolvedConflict.status}`);
       setPaymentConflicts((prev) =>
         prev.map((c) => (c.id === conflict.id ? resolvedConflict : c))
       );
@@ -4240,7 +4305,7 @@ export default function App() {
         acceptedAmount: netFinanced,
       };
 
-      knownConflictStatusRef.current.add(`${resolvedConflictRecord.id}_${resolvedConflictRecord.status}`);
+      markConflictStatusSeen(`${resolvedConflictRecord.id}_${resolvedConflictRecord.status}`);
       setPaymentConflicts((prev) => [resolvedConflictRecord, ...prev.filter((c) => c.contractId !== targetContract.id)]);
       try {
         await recordPaymentConflictInFirestore(resolvedConflictRecord);

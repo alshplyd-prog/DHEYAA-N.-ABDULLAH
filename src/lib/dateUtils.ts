@@ -232,6 +232,118 @@ export function getPaymentFormattedDateAndTime(
   return { dateStr, timeStr, cleanNote };
 }
 
+export function resolveOrAnchorZeroBalanceCompletedAt(
+  contract: {
+    id?: string;
+    remainingBalance?: number;
+    status?: string;
+    startDate?: string;
+    start_date?: string;
+    createdAt?: string | number;
+    created_at?: string | number;
+    completedAt?: string | number | null;
+    completed_at?: string | number | null;
+  },
+  contractPayments?: any[],
+  todayLocalInput?: string
+): string | undefined {
+  const isZero = (contract.remainingBalance ?? 0) <= 0 || contract.status === 'completed';
+  const contractId = contract.id ? String(contract.id).trim() : '';
+  const storageKey = contractId ? `zero_balance_completed_at_${contractId}` : '';
+
+  if (!isZero) {
+    if (typeof window !== 'undefined' && storageKey) {
+      try {
+        localStorage.removeItem(storageKey);
+      } catch {
+        // ignore
+      }
+    }
+    return undefined;
+  }
+
+  const persistAnchor = (ms: number): string => {
+    const iso = new Date(ms).toISOString();
+    if (typeof window !== 'undefined' && storageKey) {
+      try {
+        localStorage.setItem(storageKey, String(ms));
+      } catch {
+        // ignore
+      }
+    }
+    return iso;
+  };
+
+  // 1. Authoritative timestamp from database if present
+  const rawCompleted = contract.completedAt ?? contract.completed_at;
+  if (rawCompleted) {
+    const completedMs = new Date(rawCompleted as any).getTime();
+    if (!isNaN(completedMs) && completedMs > 0) {
+      return persistAnchor(completedMs);
+    }
+  }
+
+  // 2. Previously anchored timestamp in localStorage (must check BEFORE creating any fallback timestamp)
+  if (typeof window !== 'undefined' && storageKey) {
+    try {
+      const stored = localStorage.getItem(storageKey);
+      if (stored) {
+        const storedMs = parseInt(stored, 10);
+        if (!isNaN(storedMs) && storedMs > 0) {
+          return new Date(storedMs).toISOString();
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  const todayLocal = todayLocalInput || getLocalDateString();
+
+  // 3. Derive from latest payment if available
+  if (Array.isArray(contractPayments) && contractPayments.length > 0) {
+    const sortedByLatest = [...contractPayments].sort(
+      (a, b) =>
+        new Date(b?.createdAt || b?.created_at || b?.paymentDate || b?.payment_date || 0).getTime() -
+        new Date(a?.createdAt || a?.created_at || a?.paymentDate || a?.payment_date || 0).getTime()
+    );
+    const latestP = sortedByLatest[0];
+    const pCreated = latestP?.createdAt || latestP?.created_at;
+    const pDateStr = String(latestP?.paymentDate || latestP?.payment_date || '').split('T')[0];
+    if (pCreated) {
+      const pMs = new Date(pCreated).getTime();
+      if (!isNaN(pMs) && pMs > 0) {
+        return persistAnchor(pMs);
+      }
+    }
+    if (pDateStr && pDateStr < todayLocal) {
+      const dMs = new Date(`${pDateStr}T23:59:59`).getTime();
+      if (!isNaN(dMs) && dMs > 0) {
+        return persistAnchor(dMs);
+      }
+    }
+  } else {
+    // No payments: zeroed at contract creation/start
+    const cCreated = contract.createdAt ?? contract.created_at;
+    const cStart = String(contract.startDate ?? contract.start_date ?? '').split('T')[0];
+    if (cCreated) {
+      const cMs = new Date(cCreated as any).getTime();
+      if (!isNaN(cMs) && cMs > 0) {
+        return persistAnchor(cMs);
+      }
+    }
+    if (cStart && cStart < todayLocal) {
+      const sMs = new Date(`${cStart}T23:59:59`).getTime();
+      if (!isNaN(sMs) && sMs > 0) {
+        return persistAnchor(sMs);
+      }
+    }
+  }
+
+  // 4. First time observed as zeroed today without an explicit timestamp -> anchor once in localStorage
+  return persistAnchor(Date.now());
+}
+
 /**
  * Checks if a customer/contract has remaining balance of 0 (or status is completed)
  * and at least 24 hours (1 calendar day) have passed since that date.
@@ -274,26 +386,37 @@ export function getZeroBalanceExpiryMs(contract: {
   const isZero = (contract.remainingBalance ?? 0) <= 0 || contract.status === 'completed';
   if (!isZero) return 0;
 
+  const storageKey = contract.id ? `zero_balance_completed_at_${contract.id}` : '';
+
   if (contract.completedAt) {
     const completedMs = new Date(contract.completedAt).getTime();
-    if (!isNaN(completedMs)) {
+    if (!isNaN(completedMs) && completedMs > 0) {
+      if (typeof window !== 'undefined' && storageKey) {
+        try {
+          if (!localStorage.getItem(storageKey)) {
+            localStorage.setItem(storageKey, String(completedMs));
+          }
+        } catch {
+          // ignore
+        }
+      }
       return completedMs + 24 * 60 * 60 * 1000;
     }
   }
 
   // If completedAt is not in PostgreSQL yet, use localStorage to remember the exact moment it was zeroed
   if (typeof window !== 'undefined') {
-    const storageKey = `zero_balance_completed_at_${contract.id || 'unknown'}`;
-    const stored = localStorage.getItem(storageKey);
+    const fallbackKey = storageKey || 'zero_balance_completed_at_unknown';
+    const stored = localStorage.getItem(fallbackKey);
     if (stored) {
       const storedMs = parseInt(stored, 10);
-      if (!isNaN(storedMs)) {
+      if (!isNaN(storedMs) && storedMs > 0) {
         return storedMs + 24 * 60 * 60 * 1000;
       }
     } else {
       const now = Date.now();
       try {
-        localStorage.setItem(storageKey, String(now));
+        localStorage.setItem(fallbackKey, String(now));
       } catch {
         // ignore storage errors
       }
@@ -419,7 +542,7 @@ export function playNotificationSound() {
 
 export function getCurrentLoggedRepFromStorage(): { id?: string; name?: string; role?: string; allowedListIds?: any } | null {
   try {
-    const savedRep = localStorage.getItem('sami_app_logged_rep');
+    const savedRep = localStorage.getItem('sami_installments_rep') || localStorage.getItem('sami_app_logged_rep');
     if (!savedRep) return null;
     const rep = JSON.parse(savedRep);
     if (!rep || !rep.id || !rep.name) return null;

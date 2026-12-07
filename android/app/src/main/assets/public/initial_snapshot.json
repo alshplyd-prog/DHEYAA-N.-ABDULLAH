@@ -1,5 +1,5 @@
 {
-  "timestamp": 1796672051815,
+  "timestamp": 1796674451516,
   "contracts": [
     {
       "id": "contract_1790065355001_6tpr7",
@@ -824,7 +824,10 @@
       "excessAmount": 0,
       "rawTotalPaid": 245000,
       "repName": "ضياء المحاسب",
-      "locationAddress": "",
+      "latitude": 31.9637059,
+      "longitude": 44.6098411,
+      "locationAddress": "موقع تسديد (07-12-2026)",
+      "locationUpdatedAt": "2026-12-07T19:38:45.602Z",
       "createdAt": "2026-09-22T10:25:24.987Z",
       "completedAt": null,
       "updatedAt": "2026-09-22T10:25:25.329Z",
@@ -23863,6 +23866,19 @@
       "isRep": true,
       "repId": "rep_1790325874814_0njii",
       "createdAt": "2026-10-19T21:20:54.676Z"
+    },
+    {
+      "id": "emp_1796673546079_lixns",
+      "name": "ماهر",
+      "phone": "",
+      "jobTitle": "مندوب / محصل",
+      "position": "مندوب / محصل",
+      "salary": 0,
+      "debtBalance": 0,
+      "totalDebt": 0,
+      "isRep": true,
+      "repId": "rep_1790075504995_4y79u",
+      "createdAt": "2026-12-07T19:59:06.079Z"
     },
     {
       "id": "emp_1796482674353_8wzd0",

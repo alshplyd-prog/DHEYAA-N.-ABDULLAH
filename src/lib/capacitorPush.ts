@@ -274,9 +274,15 @@ export async function sendExternalNotification(
     // 1. Native Capacitor Android / iOS (APK) or Android Javascript Interface
     try {
       const androidBridge = getAndroidBridge();
-      if (androidBridge && typeof androidBridge.showNotification === 'function') {
-        const ok = androidBridge.showNotification(title || 'الكرار للتقسيط', body || '');
-        if (ok) return true;
+      if (androidBridge) {
+        if (typeof androidBridge.showNotificationWithTag === 'function') {
+          const ok = androidBridge.showNotificationWithTag(title || 'الكرار للتقسيط', body || '', notifTag);
+          if (ok) return true;
+        }
+        if (typeof androidBridge.showNotification === 'function') {
+          const ok = androidBridge.showNotification(title || 'الكرار للتقسيط', body || '');
+          if (ok) return true;
+        }
       }
     } catch (bridgeErr) {}
 
@@ -300,7 +306,16 @@ export async function sendExternalNotification(
           } catch (chanErr) {}
         }
 
-        const notifId = options?.id ?? Math.floor(Math.random() * 2147483640) + 1;
+        let deterministicId = 0;
+        if (options?.tag) {
+          let hash = 0;
+          for (let i = 0; i < options.tag.length; i++) {
+            hash = ((hash << 5) - hash) + options.tag.charCodeAt(i);
+            hash |= 0;
+          }
+          deterministicId = (Math.abs(hash) % 1000000) + 10000;
+        }
+        const notifId = options?.id ?? (deterministicId || (Math.floor(Math.random() * 2147483640) + 1));
         await LocalNotifications.schedule({
           notifications: [
             {

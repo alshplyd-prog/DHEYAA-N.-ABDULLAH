@@ -15,7 +15,7 @@ import {
 import { AppointmentRecord } from '../types';
 import { normalizeEntityName } from './nameHelpers';
 import { assignListOrderedRecordNumbers } from './recordNumbers';
-import { getLocalDateString } from './dateUtils';
+import { getLocalDateString, resolveOrAnchorZeroBalanceCompletedAt } from './dateUtils';
 
 export function generateUniqueId(prefix = 'pay') {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
@@ -852,41 +852,17 @@ export function recalculateAllContractsFromPayments(
         lastPaymentDate = sorted[0]?.paymentDate || sorted[0]?.payment_date || lastPaymentDate;
       }
 
-      let completedAt: string | null = null;
-      if (status === 'completed') {
-        const existingCompletedAt = c.completedAt || c.completed_at;
-        if (existingCompletedAt) {
-          completedAt = existingCompletedAt;
-        } else if (uniquePayments.length > 0) {
-          const sortedByLatest = [...uniquePayments].sort(
-            (a, b) =>
-              new Date(b.createdAt || b.created_at || b.paymentDate || b.payment_date || 0).getTime() -
-              new Date(a.createdAt || a.created_at || a.paymentDate || a.payment_date || 0).getTime()
-          );
-          const latestP = sortedByLatest[0];
-          const pCreated = latestP?.createdAt || latestP?.created_at;
-          const pDateStr = String(latestP?.paymentDate || latestP?.payment_date || '').split('T')[0];
-          const todayLocal = getLocalDateString();
-          if (pCreated && !isNaN(new Date(pCreated).getTime())) {
-            completedAt = new Date(pCreated).toISOString();
-          } else if (pDateStr && pDateStr < todayLocal) {
-            completedAt = new Date(`${pDateStr}T23:59:59`).toISOString();
-          } else {
-            completedAt = new Date().toISOString();
-          }
-        } else {
-          const cCreated = c.createdAt || c.created_at;
-          const cStart = String(c.startDate || c.start_date || '').split('T')[0];
-          const todayLocal = getLocalDateString();
-          if (cCreated && !isNaN(new Date(cCreated).getTime())) {
-            completedAt = new Date(cCreated).toISOString();
-          } else if (cStart && cStart < todayLocal) {
-            completedAt = new Date(`${cStart}T23:59:59`).toISOString();
-          } else {
-            completedAt = new Date().toISOString();
-          }
-        }
-      }
+      const completedAt: string | null = status === 'completed'
+        ? (resolveOrAnchorZeroBalanceCompletedAt(
+            {
+              ...c,
+              remainingBalance,
+              status,
+            },
+            uniquePayments,
+            getLocalDateString()
+          ) || null)
+        : (resolveOrAnchorZeroBalanceCompletedAt({ ...c, remainingBalance, status }) || null);
 
       if (
         c.totalPaid !== authoritativePaid ||
@@ -3866,11 +3842,19 @@ export const recordPaymentInDatabase = async (arg1: any, arg2?: any, arg3?: any,
       const newTotalPaid = (Number(contract.totalPaid) || 0) + Number(payload.amountPaid);
       const newRemaining = Math.max(0, (Number(contract.totalPrice) || 0) - (Number(contract.advancePayment) || 0) - newTotalPaid);
       const newStatus = newRemaining <= 0 ? 'completed' : contract.status;
+      const completedAtVal = newStatus === 'completed'
+        ? (resolveOrAnchorZeroBalanceCompletedAt(
+            { ...contract, remainingBalance: newRemaining, status: newStatus },
+            [payload],
+            getLocalDateString()
+          ) || new Date().toISOString())
+        : (resolveOrAnchorZeroBalanceCompletedAt({ ...contract, remainingBalance: newRemaining, status: newStatus }) || null);
       const contractUpdates: any = {
         ...contract,
         totalPaid: newTotalPaid,
         remainingBalance: newRemaining,
         status: newStatus,
+        completedAt: completedAtVal,
         lastPaymentDate: payload.paymentDate,
       };
 
@@ -4014,12 +3998,20 @@ export const updatePaymentInDatabase = async (
       const newStatus = (newRemaining === 0 && (netFinanced === 0 || newTotalPaid > 0)) ? 'completed' : 'active';
       const sorted = [...cPayments].sort((a: any, b: any) => new Date(b.paymentDate).getTime() - new Date(a.paymentDate).getTime());
       const newLastPaymentDate = sorted[0]?.paymentDate || null;
+      const completedAtVal = newStatus === 'completed'
+        ? (resolveOrAnchorZeroBalanceCompletedAt(
+            { ...target, remainingBalance: newRemaining, status: newStatus },
+            cPayments,
+            getLocalDateString()
+          ) || null)
+        : (resolveOrAnchorZeroBalanceCompletedAt({ ...target, remainingBalance: newRemaining, status: newStatus }) || null);
 
       const updatedContract = {
         ...target,
         totalPaid: newTotalPaid,
         remainingBalance: newRemaining,
         status: newStatus,
+        completedAt: completedAtVal,
         lastPaymentDate: newLastPaymentDate,
       };
 
@@ -4121,12 +4113,20 @@ export const deletePaymentFromDatabase = async (id: string | any, _contracts?: a
       
       const sorted = [...cPayments].sort((a: any, b: any) => new Date(b.paymentDate).getTime() - new Date(a.paymentDate).getTime());
       const newLastPaymentDate = sorted[0]?.paymentDate || null;
+      const completedAtVal = newStatus === 'completed'
+        ? (resolveOrAnchorZeroBalanceCompletedAt(
+            { ...target, remainingBalance: newRemaining, status: newStatus },
+            cPayments,
+            getLocalDateString()
+          ) || null)
+        : (resolveOrAnchorZeroBalanceCompletedAt({ ...target, remainingBalance: newRemaining, status: newStatus }) || null);
 
       const updatedContract = {
         ...target,
         totalPaid: newTotalPaid,
         remainingBalance: newRemaining,
         status: newStatus,
+        completedAt: completedAtVal,
         lastPaymentDate: newLastPaymentDate,
       };
 

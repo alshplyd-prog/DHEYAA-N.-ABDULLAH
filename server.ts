@@ -3469,6 +3469,21 @@ async function startServer() {
                 AND ((COALESCE(bc.sum_paid, 0) + COALESCE(bn.sum_paid, 0)) > 0 OR GREATEST(0, COALESCE(c.total_price, 0) - COALESCE(c.advance_payment, 0)) = 0)
               THEN 'completed'
               ELSE 'active'
+            END,
+            completed_at = CASE
+              WHEN GREATEST(0, GREATEST(0, COALESCE(c.total_price, 0) - COALESCE(c.advance_payment, 0)) - (COALESCE(bc.sum_paid, 0) + COALESCE(bn.sum_paid, 0))) = 0
+                AND ((COALESCE(bc.sum_paid, 0) + COALESCE(bn.sum_paid, 0)) > 0 OR GREATEST(0, COALESCE(c.total_price, 0) - COALESCE(c.advance_payment, 0)) = 0)
+              THEN COALESCE(
+                NULLIF(c.completed_at, ''),
+                (SELECT COALESCE(NULLIF(p2.created_at, ''), CASE WHEN NULLIF(p2.payment_date, '') IS NOT NULL THEN p2.payment_date || 'T12:00:00.000Z' END)
+                 FROM payments p2
+                 WHERE ${pgActivePaymentsWhere('p2')}
+                   AND (TRIM(COALESCE(p2.contract_id, '')) = TRIM(c.id) OR (TRIM(COALESCE(p2.contract_id, '')) = '' AND ${pgNormName('p2.customer_name')} = ${pgNormName('c.customer_name')}))
+                 ORDER BY COALESCE(NULLIF(p2.created_at, ''), p2.payment_date || 'T12:00:00.000Z') DESC
+                 LIMIT 1),
+                NOW()::text
+              )
+              ELSE NULL
             END
           FROM (
             SELECT s.id
@@ -3559,8 +3574,12 @@ async function startServer() {
           const excessAmount = Math.max(0, paymentsSum - net);
           const remainingBalance = Math.max(0, net - paymentsSum);
           const status = (remainingBalance === 0 && (net === 0 || paymentsSum > 0)) ? 'completed' : 'active';
-          const sorted = [...cPayments].sort((a: any, b: any) => new Date(b.paymentDate).getTime() - new Date(a.paymentDate).getTime());
+          const sorted = [...cPayments].sort((a: any, b: any) => new Date(b.createdAt || b.paymentDate || 0).getTime() - new Date(a.createdAt || a.paymentDate || 0).getTime());
           const lastPaymentDate = sorted[0]?.paymentDate || null;
+          let completedAt: string | null = null;
+          if (status === 'completed') {
+            completedAt = c.completedAt || c.completed_at || sorted[0]?.createdAt || (lastPaymentDate ? `${String(lastPaymentDate).split('T')[0]}T12:00:00.000Z` : null) || c.createdAt || new Date().toISOString();
+          }
           return {
             ...c,
             totalPaid,
@@ -3568,6 +3587,7 @@ async function startServer() {
             rawTotalPaid: paymentsSum,
             remainingBalance,
             status,
+            completedAt,
             lastPaymentDate,
           };
         });
@@ -3924,6 +3944,7 @@ async function startServer() {
                 total_paid = EXCLUDED.total_paid,
                 last_payment_date = EXCLUDED.last_payment_date,
                 rep_name = EXCLUDED.rep_name,
+                completed_at = CASE WHEN EXCLUDED.status = 'completed' THEN COALESCE(NULLIF(sales.completed_at, ''), NULLIF(EXCLUDED.completed_at, '')) ELSE NULL END,
                 updated_at = EXCLUDED.updated_at,
                 is_edited = EXCLUDED.is_edited`;
             const vals = [
@@ -4140,8 +4161,17 @@ async function startServer() {
         const col = fieldMap[k];
         if (col && !addedCols.has(col)) {
           addedCols.add(col);
-          setClauses.push(`${col} = $${idx++}`);
-          values.push(v);
+          if (col === 'completed_at') {
+            if (v === null || v === undefined || v === '') {
+              setClauses.push(`completed_at = NULL`);
+            } else {
+              setClauses.push(`completed_at = COALESCE(NULLIF(completed_at, ''), $${idx++})`);
+              values.push(v);
+            }
+          } else {
+            setClauses.push(`${col} = $${idx++}`);
+            values.push(v);
+          }
         }
       }
 
@@ -6942,7 +6972,7 @@ async function startServer() {
         broadcastPushNotification({
           title: '🔔 إشعار تسوية تصفير الحساب',
           body: `تمت تسوية وتصفير حساب الزبون "${saved.customerName}". الواصل يطابق سعر البيع (${acceptedFmt} د.ع). المبلغ الفائض في حوزة المندوب "${saved.repName || 'المندوب'}": ${excessFmt} د.ع`,
-          tag: `settle_${saved.id}`,
+          tag: `conflict_${saved.id}_resolved`,
           type: 'conflict',
           listId: conflictListId,
           targetRepName: saved.repName,
@@ -7017,7 +7047,7 @@ async function startServer() {
         broadcastPushNotification({
           title: '🔔 إشعار تسوية تصفير الحساب',
           body: `تمت تسوية وتصفير حساب الزبون "${mergedConflict.customerName || ''}". الواصل يطابق سعر البيع (${acceptedFmt} د.ع). المبلغ الفائض في حوزة المندوب "${mergedConflict.repName || 'المندوب'}": ${excessFmt} د.ع`,
-          tag: `settle_${mergedConflict.id}`,
+          tag: `conflict_${mergedConflict.id}_resolved`,
           type: 'conflict',
           listId,
           targetRepName: mergedConflict.repName,
@@ -8014,7 +8044,7 @@ async function startServer() {
                last_payment_date=COALESCE(EXCLUDED.last_payment_date, sales.last_payment_date),
                total_paid=EXCLUDED.total_paid,
                rep_name=COALESCE(NULLIF(EXCLUDED.rep_name, ''), sales.rep_name),
-               completed_at=COALESCE(EXCLUDED.completed_at, sales.completed_at),
+               completed_at=CASE WHEN EXCLUDED.status = 'completed' THEN COALESCE(NULLIF(sales.completed_at, ''), NULLIF(EXCLUDED.completed_at, '')) ELSE NULL END,
                updated_at=EXCLUDED.updated_at,
                is_edited=EXCLUDED.is_edited,
                latitude=CASE WHEN EXCLUDED.latitude IS NOT NULL THEN EXCLUDED.latitude WHEN EXCLUDED.location_cleared_at IS NOT NULL THEN NULL ELSE sales.latitude END,
@@ -9265,7 +9295,7 @@ async function startServer() {
               broadcastPushNotification({
                 title: '🔔 إشعار تسوية تصفير الحساب',
                 body: `تمت تسوية وتصفير حساب الزبون "${payload.customerName || payload.customer_name || ''}". الواصل يطابق سعر البيع (${acceptedFmt} د.ع). المبلغ الفائض في حوزة المندوب "${payload.repName || payload.rep_name || 'المندوب'}": ${excessFmt} د.ع`,
-                tag: `settle_${payload.id}`,
+                tag: `conflict_${payload.id}_resolved`,
                 type: 'conflict',
                 listId: conflictListId,
                 targetRepName: payload.repName || payload.rep_name,
@@ -9346,7 +9376,7 @@ async function startServer() {
             broadcastPushNotification({
               title: '🔔 إشعار تسوية تصفير الحساب',
               body: `تمت تسوية وتصفير حساب الزبون "${mergedConflict.customerName || ''}". الواصل يطابق سعر البيع (${acceptedFmt} د.ع). المبلغ الفائض في حوزة المندوب "${mergedConflict.repName || 'المندوب'}": ${excessFmt} د.ع`,
-              tag: `settle_${id}`,
+              tag: `conflict_${id}_resolved`,
               type: 'conflict',
               listId: conflictListId,
               targetRepName: mergedConflict.repName,
@@ -10107,7 +10137,7 @@ async function startServer() {
                 last_payment_date = COALESCE(EXCLUDED.last_payment_date, sales.last_payment_date),
                 total_paid = EXCLUDED.total_paid,
                 rep_name = COALESCE(NULLIF(EXCLUDED.rep_name, ''), sales.rep_name),
-                completed_at = COALESCE(EXCLUDED.completed_at, sales.completed_at),
+                completed_at = CASE WHEN EXCLUDED.status = 'completed' THEN COALESCE(NULLIF(sales.completed_at, ''), NULLIF(EXCLUDED.completed_at, '')) ELSE NULL END,
                 updated_at = EXCLUDED.updated_at,
                 is_edited = EXCLUDED.is_edited
             `, [JSON.stringify(dedupedContractRows)]);
@@ -10908,7 +10938,7 @@ async function startServer() {
                 last_payment_date = COALESCE(EXCLUDED.last_payment_date, sales.last_payment_date),
                 total_paid = EXCLUDED.total_paid,
                 rep_name = COALESCE(NULLIF(EXCLUDED.rep_name, ''), sales.rep_name),
-                completed_at = COALESCE(EXCLUDED.completed_at, sales.completed_at),
+                completed_at = CASE WHEN EXCLUDED.status = 'completed' THEN COALESCE(NULLIF(sales.completed_at, ''), NULLIF(EXCLUDED.completed_at, '')) ELSE NULL END,
                 updated_at = EXCLUDED.updated_at,
                 is_edited = EXCLUDED.is_edited
             `, [JSON.stringify(dedupedContractRows)]);
