@@ -68,6 +68,10 @@ public class MainActivity extends BridgeActivity {
         super.onCreate(savedInstanceState);
 
         try {
+            getWindow().setSoftInputMode(android.view.WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN);
+        } catch (Throwable ignored) {}
+
+        try {
             bluetoothAdapter = getBtAdapter();
         } catch (Throwable e) {
             Log.w(TAG, "BluetoothAdapter init error: " + e.getMessage());
@@ -470,6 +474,30 @@ public class MainActivity extends BridgeActivity {
         @JavascriptInterface
         public boolean isNative() {
             return true;
+        }
+
+        @JavascriptInterface
+        public void hideSoftKeyboard() {
+            runOnUiThread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        getWindow().setSoftInputMode(android.view.WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN);
+                        android.view.inputmethod.InputMethodManager imm =
+                            (android.view.inputmethod.InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
+                        if (imm != null) {
+                            WebView webView = getBridge() != null ? getBridge().getWebView() : null;
+                            if (webView != null) {
+                                imm.hideSoftInputFromWindow(webView.getWindowToken(), 0);
+                            }
+                            android.view.View focused = getCurrentFocus();
+                            if (focused != null) {
+                                imm.hideSoftInputFromWindow(focused.getWindowToken(), 0);
+                            }
+                        }
+                    } catch (Throwable ignored) {}
+                }
+            });
         }
 
         @JavascriptInterface

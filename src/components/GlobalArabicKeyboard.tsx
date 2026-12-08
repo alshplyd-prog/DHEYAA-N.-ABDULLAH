@@ -33,14 +33,27 @@ function isMobileEnvironment(): boolean {
   );
 }
 
+function callNativeHideSoftKeyboard(): void {
+  try {
+    const w = window as any;
+    const bridge = w.AndroidInterface || w.AndroidPrinter || w.Android || w.AndroidBridge;
+    if (bridge && typeof bridge.hideSoftKeyboard === 'function') {
+      bridge.hideSoftKeyboard();
+    }
+  } catch {}
+}
+
 function isEligibleInput(target: EventTarget | null): target is EditableElement {
   if (!target || !(target instanceof HTMLElement)) return false;
   const tag = target.tagName;
   if (tag !== 'INPUT' && tag !== 'TEXTAREA') return false;
 
   const el = target as EditableElement;
-  if (el.readOnly || el.disabled) return false;
+  if (el.disabled) return false;
   if (el.dataset.noVirtualKeyboard === 'true') return false;
+
+  // Respect inputs that were explicitly marked readOnly in JSX (e.g. LoginView PIN display, AddPaymentModal amount box)
+  if (el.readOnly && el.dataset.vkManaged !== 'true') return false;
 
   if (tag === 'INPUT') {
     const type = (el.getAttribute('type') || 'text').toLowerCase();
@@ -70,6 +83,30 @@ function preserveAndDetectMode(el: EditableElement): VirtualKeyboardMode {
     return 'numeric';
   }
   return 'text';
+}
+
+function prepareManagedInput(el: EditableElement): VirtualKeyboardMode {
+  const mode = preserveAndDetectMode(el);
+  el.dataset.vkManaged = 'true';
+  if (el.getAttribute('inputmode') !== 'none') {
+    el.setAttribute('inputmode', 'none');
+  }
+  if (!el.readOnly) {
+    el.readOnly = true;
+    el.setAttribute('readonly', 'readonly');
+  }
+  return mode;
+}
+
+function scanAndPrepareAllInputs(root: ParentNode = document): void {
+  try {
+    const nodes = root.querySelectorAll('input, textarea');
+    nodes.forEach((node) => {
+      if (isEligibleInput(node)) {
+        prepareManagedInput(node);
+      }
+    });
+  } catch {}
 }
 
 function getSelectionSafe(el: EditableElement): { start: number; end: number; supported: boolean } {
@@ -105,11 +142,34 @@ export const GlobalArabicKeyboard: React.FC = () => {
   useEffect(() => {
     if (!isMobileEnvironment()) return;
 
-    const handlePointerDown = (e: Event) => {
+    // Immediately lock all existing inputs against the OS keyboard
+    scanAndPrepareAllInputs(document);
+
+    // Watch DOM for dynamically mounted modals/inputs so autoFocus or immediate taps never open the phone keyboard
+    const observer = new MutationObserver((mutations) => {
+      for (const m of mutations) {
+        if (m.type === 'childList') {
+          m.addedNodes.forEach((added) => {
+            if (added instanceof HTMLElement) {
+              if (isEligibleInput(added)) {
+                prepareManagedInput(added);
+              } else {
+                scanAndPrepareAllInputs(added);
+              }
+            }
+          });
+        }
+      }
+    });
+
+    if (document.body) {
+      observer.observe(document.body, { childList: true, subtree: true });
+    }
+
+    const handlePointerOrTouchStart = (e: Event) => {
       if (!isEligibleInput(e.target)) return;
-      preserveAndDetectMode(e.target);
-      // Suppress OS soft keyboard before focus fires
-      e.target.setAttribute('inputmode', 'none');
+      prepareManagedInput(e.target);
+      callNativeHideSoftKeyboard();
     };
 
     const handleFocusIn = (e: FocusEvent) => {
@@ -122,8 +182,8 @@ export const GlobalArabicKeyboard: React.FC = () => {
       }
 
       const inputElem = e.target;
-      const mode = preserveAndDetectMode(inputElem);
-      inputElem.setAttribute('inputmode', 'none');
+      const mode = prepareManagedInput(inputElem);
+      callNativeHideSoftKeyboard();
 
       const isDifferentInput = activeInputRef.current !== inputElem;
       activeInputRef.current = inputElem;
@@ -135,6 +195,7 @@ export const GlobalArabicKeyboard: React.FC = () => {
 
       setTimeout(() => {
         if (activeInputRef.current === inputElem && inputElem.isConnected) {
+          callNativeHideSoftKeyboard();
           try {
             inputElem.scrollIntoView({ behavior: 'smooth', block: 'center' });
           } catch {}
@@ -163,12 +224,15 @@ export const GlobalArabicKeyboard: React.FC = () => {
       }, 150);
     };
 
-    document.addEventListener('pointerdown', handlePointerDown, { capture: true, passive: true });
+    document.addEventListener('touchstart', handlePointerOrTouchStart, { capture: true, passive: true });
+    document.addEventListener('pointerdown', handlePointerOrTouchStart, { capture: true, passive: true });
     document.addEventListener('focusin', handleFocusIn, { capture: true });
     document.addEventListener('focusout', handleFocusOut, { capture: true });
 
     return () => {
-      document.removeEventListener('pointerdown', handlePointerDown, { capture: true });
+      observer.disconnect();
+      document.removeEventListener('touchstart', handlePointerOrTouchStart, { capture: true });
+      document.removeEventListener('pointerdown', handlePointerOrTouchStart, { capture: true });
       document.removeEventListener('focusin', handleFocusIn, { capture: true });
       document.removeEventListener('focusout', handleFocusOut, { capture: true });
     };
@@ -269,6 +333,7 @@ export const GlobalArabicKeyboard: React.FC = () => {
         el.blur();
       } catch {}
     }
+    callNativeHideSoftKeyboard();
     activeInputRef.current = null;
     setIsVisible(false);
   }, []);
