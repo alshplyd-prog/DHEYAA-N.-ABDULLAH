@@ -13,6 +13,19 @@
     "createdAt": "2026-10-19T21:20:54.676Z"
   },
   {
+    "id": "emp_1796730700614_s7xkg",
+    "name": "سيد نزار",
+    "phone": "",
+    "jobTitle": "مندوب / محصل",
+    "position": "مندوب / محصل",
+    "salary": 0,
+    "debtBalance": 0,
+    "totalDebt": 0,
+    "isRep": true,
+    "repId": "rep_1796676292413_g2jgw",
+    "createdAt": "2026-12-08T11:51:40.614Z"
+  },
+  {
     "id": "emp_1796673546079_lixns",
     "name": "ماهر",
     "phone": "",

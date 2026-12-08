@@ -562,7 +562,7 @@ const ContractFormModalInner: React.FC<ContractFormModalProps> = ({
                   <input
                     ref={customerNameInputRef}
                     type="text"
-                    defaultValue={customerName}
+                    value={customerName}
                     disabled={isNonAdminEdit}
                     autoComplete="off"
                     autoCorrect="off"
@@ -585,9 +585,6 @@ const ContractFormModalInner: React.FC<ContractFormModalProps> = ({
                     onFocus={() => setShowNameSuggestions(true)}
                     onBlur={() => {
                       isNameComposingRef.current = false;
-                      if (customerNameInputRef.current) {
-                        setCustomerName(customerNameInputRef.current.value);
-                      }
                       setTimeout(() => setShowNameSuggestions(false), 220);
                     }}
                     placeholder={isAr ? 'أدخل الاسم الثلاثي الكامل للزبون...' : 'e.g. Ahmed Jasim Mohammed'}
@@ -702,7 +699,7 @@ const ContractFormModalInner: React.FC<ContractFormModalProps> = ({
               <input
                 ref={customerAddressInputRef}
                 type="text"
-                defaultValue={customerAddress}
+                value={customerAddress}
                 autoComplete="off"
                 autoCorrect="off"
                 autoCapitalize="off"
@@ -717,9 +714,6 @@ const ContractFormModalInner: React.FC<ContractFormModalProps> = ({
                 onChange={(e) => setCustomerAddress(e.currentTarget.value)}
                 onBlur={() => {
                   isAddressComposingRef.current = false;
-                  if (customerAddressInputRef.current) {
-                    setCustomerAddress(customerAddressInputRef.current.value);
-                  }
                 }}
                 placeholder={isAr ? 'مثال: بغداد - الكرادة - قرب جامع الخضيري' : 'e.g. Baghdad, Karrada'}
                 className="w-full px-2.5 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-slate-100 text-xs font-semibold focus:outline-none focus:ring-2 focus:ring-rose-500/20 bg-white dark:bg-slate-900"

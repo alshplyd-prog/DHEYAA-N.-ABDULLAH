@@ -79,6 +79,7 @@ import { PrinterSettingsModal } from './components/PrinterSettingsModal';
 import { BackgroundSyncModal } from './components/BackgroundSyncModal';
 import { ServerQueriesModal } from './components/ServerQueriesModal';
 import { ImportExcelModal } from './components/ImportExcelModal';
+import { GlobalArabicKeyboard } from './components/GlobalArabicKeyboard';
 import type { ParsedImportRow } from './lib/excelImportHelper';
 import { executeBackAction, hasActiveBackHandlers } from './lib/backButtonManager';
 import { silentAutoPrintReceipt, directPrintReceipt, openThermalPrintWindow, printOrQueueInvoice, processPrintQueue, getSavedPrinterConfig, ThermalReceiptData, Platform } from './lib/bluetoothPrinter';
@@ -5628,6 +5629,9 @@ export default function App() {
           {toastMessage}
         </div>
       )}
+
+      {/* Global Arabic Virtual Keyboard for Mobile */}
+      <GlobalArabicKeyboard />
     </div>
   );
 }

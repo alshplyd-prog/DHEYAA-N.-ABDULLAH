@@ -10,7 +10,7 @@
   {
     "id": "fund_1791618782897_u79cy",
     "name": "هيثم",
-    "balance": 644000,
+    "balance": 812000,
     "description": "",
     "orderIndex": 1,
     "createdAt": "2026-10-10T07:53:02.897Z"
@@ -26,7 +26,7 @@
   {
     "id": "fund_1787350349137_204v6",
     "name": "صندوق الاولى",
-    "balance": 0,
+    "balance": 105691000,
     "description": "",
     "orderIndex": 3,
     "createdAt": "2026-08-21T22:12:29.884Z"
@@ -34,7 +34,7 @@
   {
     "id": "fund_1787351541464_lqvd8",
     "name": "صندوق كربلاء العام 🌟🌹",
-    "balance": 0,
+    "balance": 600000,
     "description": "",
     "orderIndex": 4,
     "createdAt": "2026-08-21T22:32:22.201Z"
@@ -58,7 +58,7 @@
   {
     "id": "fund_1787412701870_5rh61",
     "name": "صندوق كربلاء الثانية",
-    "balance": 0,
+    "balance": 132880000,
     "description": "",
     "orderIndex": 7,
     "createdAt": "2026-08-22T15:31:41.870Z"
