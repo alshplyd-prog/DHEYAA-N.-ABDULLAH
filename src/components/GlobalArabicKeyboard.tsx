@@ -1,68 +1,180 @@
-import React, { useState, useEffect } from 'react';
-import { ArabicKeyboard } from './ArabicKeyboard';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
+import { ArabicKeyboard, VirtualKeyboardMode } from './ArabicKeyboard';
 import { Capacitor } from '@capacitor/core';
+import { registerBackHandler } from '../lib/backButtonManager';
+
+type EditableElement = HTMLInputElement | HTMLTextAreaElement;
+
+const IGNORED_INPUT_TYPES = new Set([
+  'checkbox',
+  'radio',
+  'submit',
+  'button',
+  'file',
+  'range',
+  'color',
+  'date',
+  'time',
+  'datetime-local',
+  'month',
+  'week',
+  'hidden',
+  'image',
+  'reset',
+]);
+
+function isMobileEnvironment(): boolean {
+  if (typeof window === 'undefined') return false;
+  return (
+    Capacitor.isNativePlatform() ||
+    window.innerWidth < 1024 ||
+    'ontouchstart' in window ||
+    (typeof navigator !== 'undefined' && navigator.maxTouchPoints > 0)
+  );
+}
+
+function isEligibleInput(target: EventTarget | null): target is EditableElement {
+  if (!target || !(target instanceof HTMLElement)) return false;
+  const tag = target.tagName;
+  if (tag !== 'INPUT' && tag !== 'TEXTAREA') return false;
+
+  const el = target as EditableElement;
+  if (el.readOnly || el.disabled) return false;
+  if (el.dataset.noVirtualKeyboard === 'true') return false;
+
+  if (tag === 'INPUT') {
+    const type = (el.getAttribute('type') || 'text').toLowerCase();
+    if (IGNORED_INPUT_TYPES.has(type)) return false;
+  }
+
+  return true;
+}
+
+function preserveAndDetectMode(el: EditableElement): VirtualKeyboardMode {
+  if (!el.hasAttribute('data-orig-inputmode')) {
+    el.setAttribute('data-orig-inputmode', el.getAttribute('inputmode') || '');
+  }
+  const origInputMode = (el.getAttribute('data-orig-inputmode') || '').toLowerCase();
+  const type = (el.getAttribute('type') || 'text').toLowerCase();
+  const pattern = el.getAttribute('pattern') || '';
+
+  if (
+    type === 'number' ||
+    type === 'tel' ||
+    origInputMode === 'numeric' ||
+    origInputMode === 'decimal' ||
+    origInputMode === 'tel' ||
+    pattern === '[0-9]*' ||
+    el.dataset.keyboardMode === 'numeric'
+  ) {
+    return 'numeric';
+  }
+  return 'text';
+}
+
+function getSelectionSafe(el: EditableElement): { start: number; end: number; supported: boolean } {
+  const val = el.value || '';
+  if (el.tagName === 'TEXTAREA') {
+    return {
+      start: el.selectionStart ?? val.length,
+      end: el.selectionEnd ?? val.length,
+      supported: true,
+    };
+  }
+  const type = (el.getAttribute('type') || 'text').toLowerCase();
+  if (type === 'text' || type === 'search' || type === 'url' || type === 'tel' || type === 'password') {
+    try {
+      return {
+        start: el.selectionStart ?? val.length,
+        end: el.selectionEnd ?? val.length,
+        supported: true,
+      };
+    } catch {
+      return { start: val.length, end: val.length, supported: false };
+    }
+  }
+  return { start: val.length, end: val.length, supported: false };
+}
 
 export const GlobalArabicKeyboard: React.FC = () => {
-  const [activeInput, setActiveInput] = useState<HTMLInputElement | HTMLTextAreaElement | null>(null);
+  const activeInputRef = useRef<EditableElement | null>(null);
   const [isVisible, setIsVisible] = useState(false);
+  const [keyboardMode, setKeyboardMode] = useState<VirtualKeyboardMode>('text');
+  const [inputKey, setInputKey] = useState(0);
 
   useEffect(() => {
-    const isMobileDevice = Capacitor.isNativePlatform() || window.innerWidth < 768 || 'ontouchstart' in window;
-    if (!isMobileDevice) return;
+    if (!isMobileEnvironment()) return;
+
+    const handlePointerDown = (e: Event) => {
+      if (!isEligibleInput(e.target)) return;
+      preserveAndDetectMode(e.target);
+      // Suppress OS soft keyboard before focus fires
+      e.target.setAttribute('inputmode', 'none');
+    };
 
     const handleFocusIn = (e: FocusEvent) => {
-      const target = e.target as HTMLElement;
-      if (
-        target &&
-        (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA') &&
-        !(target as HTMLInputElement).readOnly &&
-        !(target as HTMLInputElement).disabled &&
-        (target as HTMLInputElement).type !== 'checkbox' &&
-        (target as HTMLInputElement).type !== 'radio' &&
-        (target as HTMLInputElement).type !== 'submit' &&
-        (target as HTMLInputElement).type !== 'button' &&
-        (target as HTMLInputElement).type !== 'file' &&
-        (target as HTMLInputElement).type !== 'range' &&
-        (target as HTMLInputElement).type !== 'color'
-      ) {
-        const inputElem = target as HTMLInputElement | HTMLTextAreaElement;
-        inputElem.setAttribute('inputmode', 'none');
-        setActiveInput(inputElem);
-        setIsVisible(true);
+      if (!isEligibleInput(e.target)) {
+        const keyboardEl = document.getElementById('global-arabic-keyboard-container');
+        if (keyboardEl && e.target instanceof Node && keyboardEl.contains(e.target)) {
+          return;
+        }
+        return;
       }
+
+      const inputElem = e.target;
+      const mode = preserveAndDetectMode(inputElem);
+      inputElem.setAttribute('inputmode', 'none');
+
+      const isDifferentInput = activeInputRef.current !== inputElem;
+      activeInputRef.current = inputElem;
+      setKeyboardMode(mode);
+      if (isDifferentInput) {
+        setInputKey((k) => k + 1);
+      }
+      setIsVisible(true);
+
+      setTimeout(() => {
+        if (activeInputRef.current === inputElem && inputElem.isConnected) {
+          try {
+            inputElem.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          } catch {}
+        }
+      }, 80);
     };
 
     const handleFocusOut = (e: FocusEvent) => {
+      const related = e.relatedTarget as HTMLElement | null;
+      const keyboardEl = document.getElementById('global-arabic-keyboard-container');
+      if (related && keyboardEl && (keyboardEl.contains(related) || keyboardEl === related)) {
+        return;
+      }
+
       setTimeout(() => {
         const active = document.activeElement;
-        const keyboardEl = document.getElementById('global-arabic-keyboard-container');
-        if (
-          active &&
-          keyboardEl &&
-          (keyboardEl.contains(active) || keyboardEl === active)
-        ) {
+        const kb = document.getElementById('global-arabic-keyboard-container');
+        if (active && kb && (kb.contains(active) || kb === active)) {
           return;
         }
-        if (!active || (active.tagName !== 'INPUT' && active.tagName !== 'TEXTAREA')) {
-          setIsVisible(false);
-          setActiveInput(null);
+        if (isEligibleInput(active)) {
+          return;
         }
+        activeInputRef.current = null;
+        setIsVisible(false);
       }, 150);
     };
 
-    document.addEventListener('focusin', handleFocusIn);
-    document.addEventListener('focusout', handleFocusOut);
+    document.addEventListener('pointerdown', handlePointerDown, { capture: true, passive: true });
+    document.addEventListener('focusin', handleFocusIn, { capture: true });
+    document.addEventListener('focusout', handleFocusOut, { capture: true });
 
     return () => {
-      document.removeEventListener('focusin', handleFocusIn);
-      document.removeEventListener('focusout', handleFocusOut);
+      document.removeEventListener('pointerdown', handlePointerDown, { capture: true });
+      document.removeEventListener('focusin', handleFocusIn, { capture: true });
+      document.removeEventListener('focusout', handleFocusOut, { capture: true });
     };
   }, []);
 
-  if (!isVisible || !activeInput) return null;
-
-  const updateInputValue = (newVal: string, newCursorPos: number) => {
-    if (!activeInput) return;
+  const updateInputValue = useCallback((el: EditableElement, newVal: string, newCursorPos: number, selectionSupported: boolean) => {
     const nativeInputValueSetter = Object.getOwnPropertyDescriptor(
       window.HTMLInputElement.prototype,
       'value'
@@ -72,59 +184,116 @@ export const GlobalArabicKeyboard: React.FC = () => {
       'value'
     )?.set;
 
-    const setter = activeInput.tagName === 'TEXTAREA' ? nativeTextAreaValueSetter : nativeInputValueSetter;
+    const setter = el.tagName === 'TEXTAREA' ? nativeTextAreaValueSetter : nativeInputValueSetter;
     if (setter) {
-      setter.call(activeInput, newVal);
+      setter.call(el, newVal);
     } else {
-      activeInput.value = newVal;
+      el.value = newVal;
     }
 
-    activeInput.selectionStart = activeInput.selectionEnd = newCursorPos;
-
-    activeInput.dispatchEvent(new Event('input', { bubbles: true }));
-    activeInput.dispatchEvent(new Event('change', { bubbles: true }));
-  };
-
-  const handleInsert = (char: string) => {
-    if (!activeInput) return;
-    const start = activeInput.selectionStart ?? activeInput.value.length;
-    const end = activeInput.selectionEnd ?? activeInput.value.length;
-    const val = activeInput.value;
-    const newVal = val.substring(0, start) + char + val.substring(end);
-    updateInputValue(newVal, start + char.length);
-  };
-
-  const handleBackspace = () => {
-    if (!activeInput) return;
-    const start = activeInput.selectionStart ?? activeInput.value.length;
-    const end = activeInput.selectionEnd ?? activeInput.value.length;
-    const val = activeInput.value;
-
-    if (start !== end) {
-      const newVal = val.substring(0, start) + val.substring(end);
-      updateInputValue(newVal, start);
-    } else if (start > 0) {
-      const newVal = val.substring(0, start - 1) + val.substring(start);
-      updateInputValue(newVal, start - 1);
+    if (selectionSupported) {
+      try {
+        el.selectionStart = el.selectionEnd = newCursorPos;
+      } catch {}
     }
-  };
 
-  const handleDone = () => {
-    if (activeInput) {
-      activeInput.blur();
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+    el.dispatchEvent(new Event('change', { bubbles: true }));
+  }, []);
+
+  const handleInsert = useCallback((char: string) => {
+    const el = activeInputRef.current;
+    if (!el || !el.isConnected) {
+      activeInputRef.current = null;
+      setIsVisible(false);
+      return;
     }
+
+    const { start, end, supported } = getSelectionSafe(el);
+    const val = el.value || '';
+    const maxLenAttr = el.getAttribute('maxlength');
+    const maxLen = maxLenAttr ? parseInt(maxLenAttr, 10) : -1;
+
+    const newVal = supported
+      ? val.substring(0, start) + char + val.substring(end)
+      : val + char;
+
+    if (maxLen > 0 && newVal.length > maxLen) {
+      return;
+    }
+
+    const newCursor = supported ? start + char.length : newVal.length;
+    updateInputValue(el, newVal, newCursor, supported);
+  }, [updateInputValue]);
+
+  const handleBackspace = useCallback(() => {
+    const el = activeInputRef.current;
+    if (!el || !el.isConnected) {
+      activeInputRef.current = null;
+      setIsVisible(false);
+      return;
+    }
+
+    const { start, end, supported } = getSelectionSafe(el);
+    const val = el.value || '';
+
+    if (supported) {
+      if (start !== end) {
+        const newVal = val.substring(0, start) + val.substring(end);
+        updateInputValue(el, newVal, start, true);
+      } else if (start > 0) {
+        const newVal = val.substring(0, start - 1) + val.substring(start);
+        updateInputValue(el, newVal, start - 1, true);
+      }
+    } else if (val.length > 0) {
+      const newVal = val.slice(0, -1);
+      updateInputValue(el, newVal, newVal.length, false);
+    }
+  }, [updateInputValue]);
+
+  const handleClear = useCallback(() => {
+    const el = activeInputRef.current;
+    if (!el || !el.isConnected) {
+      activeInputRef.current = null;
+      setIsVisible(false);
+      return;
+    }
+    const { supported } = getSelectionSafe(el);
+    updateInputValue(el, '', 0, supported);
+  }, [updateInputValue]);
+
+  const handleDone = useCallback(() => {
+    const el = activeInputRef.current;
+    if (el) {
+      try {
+        el.blur();
+      } catch {}
+    }
+    activeInputRef.current = null;
     setIsVisible(false);
-    setActiveInput(null);
-  };
+  }, []);
+
+  useEffect(() => {
+    if (!isVisible) return;
+    return registerBackHandler(() => {
+      handleDone();
+      return true;
+    });
+  }, [isVisible, handleDone]);
+
+  if (!isVisible || !activeInputRef.current) return null;
 
   return (
     <div
       id="global-arabic-keyboard-container"
-      className="fixed bottom-0 left-0 right-0 z-50 bg-slate-950/95 shadow-2xl border-t border-slate-800"
+      className="fixed bottom-0 left-0 right-0 z-[9990] bg-slate-950/95 shadow-2xl border-t border-slate-800"
     >
       <ArabicKeyboard
+        mode={keyboardMode}
+        inputKey={inputKey}
         onInsert={handleInsert}
         onBackspace={handleBackspace}
+        onClear={handleClear}
         onDone={handleDone}
       />
     </div>
