@@ -1,1 +1,12 @@
-[]
+[
+  {
+    "id": "tx_1796730820134_fxn5s",
+    "employeeId": "emp_1796730700614_s7xkg",
+    "fundId": "fund_1787351541464_lqvd8",
+    "type": "loan",
+    "amount": 400000,
+    "notes": "من شهر 11",
+    "repName": "سيد نزار",
+    "createdAt": "2026-12-08T11:53:40.133Z"
+  }
+]

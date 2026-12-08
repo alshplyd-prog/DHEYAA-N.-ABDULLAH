@@ -21,47 +21,36 @@ export const ArabicKeyboard: React.FC<ArabicKeyboardProps> = ({
   onClear,
   onDone,
 }) => {
-  const [textSubMode, setTextSubMode] = useState<'ar' | 'ar_shift' | 'num' | 'en'>('ar');
+  const [textSubMode, setTextSubMode] = useState<'ar' | 'num' | 'en'>('ar');
 
   // Reset to primary Arabic letters whenever switching back to text mode or focusing a new input
   useEffect(() => {
     setTextSubMode('ar');
   }, [mode, inputKey]);
 
-  const arabicKeysNormal = [
-    ['ض', 'ص', 'ث', 'ق', 'ف', 'غ', 'ع', 'ه', 'خ', 'ح', 'ج', 'د'],
-    ['ش', 'س', 'ي', 'ب', 'ل', 'ا', 'ت', 'ن', 'م', 'ك', 'ط'],
-    ['ئ', 'ء', 'ؤ', 'ر', 'لا', 'ى', 'ة', 'و', 'ز', 'ظ', 'ذ']
-  ];
+  // Exact Arabic letter arrangement (Left-to-Right visually, matching reference layout)
+  const arabicRow1 = ['ض', 'ص', 'ث', 'ق', 'ف', 'غ', 'ع', 'ه', 'خ', 'ح', 'ج'];
+  const arabicRow2 = ['ش', 'س', 'ي', 'ب', 'ل', 'ا', 'ت', 'ن', 'م', 'ك', 'ط'];
+  const arabicRow3 = ['ذ', 'ء', 'ؤ', 'ر', 'ئ', 'ة', 'و', 'ز', 'ظ', 'د'];
 
-  const arabicKeysShift = [
-    ['أ', 'إ', 'آ', 'َ', 'ً', 'ُ', 'ٌ', 'ِ', 'ٍ', 'ْ', 'ّ', 'ـ'],
-    ['،', '؛', '؟', '!', '/', '-', ':', '(', ')', '+', '='],
-    ['«', '»', '"', "'", '.', '_', '*', '%', '@', '#', '÷']
-  ];
-
-  const textNumKeys = [
-    ['1', '2', '3', '4', '5', '6', '7', '8', '9', '0'],
-    ['-', '/', ':', ';', '(', ')', '$', '&', '@', '"'],
-    ['.', ',', '?', '!', "'", '_', '+', '=', '%', '#']
-  ];
-
-  const englishKeys = [
+  const englishRows = [
     ['q', 'w', 'e', 'r', 't', 'y', 'u', 'i', 'o', 'p'],
     ['a', 's', 'd', 'f', 'g', 'h', 'j', 'k', 'l'],
-    ['z', 'x', 'c', 'v', 'b', 'n', 'm', '.', '-']
+    ['z', 'x', 'c', 'v', 'b', 'n', 'm']
   ];
 
   const preventFocusLoss = (e: React.MouseEvent | React.TouchEvent) => {
     e.preventDefault();
   };
 
-  if (mode === 'numeric') {
+  // Strict Numbers-Only Pad (used for numeric fields and clean '123' toggle without symbols/commas)
+  if (mode === 'numeric' || textSubMode === 'num') {
     const numericRows = [
       ['1', '2', '3'],
       ['4', '5', '6'],
       ['7', '8', '9'],
     ];
+    const isTextNumToggle = mode !== 'numeric' && textSubMode === 'num';
 
     return (
       <div
@@ -72,23 +61,36 @@ export const ArabicKeyboard: React.FC<ArabicKeyboardProps> = ({
         <div className="flex items-center justify-between px-1 max-w-md mx-auto w-full">
           <div className="flex items-center gap-1.5 text-[11px] text-amber-300 font-bold px-2.5 py-0.5 rounded-lg bg-amber-950/60 border border-amber-700/60">
             <Sparkles className="w-3 h-3" />
-            <span>لوحة الأرقام فقط</span>
+            <span>{isTextNumToggle ? 'لوحة الأرقام' : 'لوحة الأرقام فقط'}</span>
           </div>
-          {onDone && (
-            <button
-              type="button"
-              tabIndex={-1}
-              onMouseDown={preventFocusLoss}
-              onClick={onDone}
-              className="px-3.5 py-1 bg-teal-600 hover:bg-teal-700 text-white rounded-xl text-xs font-black shadow-md flex items-center gap-1 cursor-pointer active:scale-95 transition-transform"
-            >
-              <span>تم</span>
-              <CornerDownLeft className="w-3.5 h-3.5" />
-            </button>
-          )}
+          <div className="flex items-center gap-1.5">
+            {isTextNumToggle && (
+              <button
+                type="button"
+                tabIndex={-1}
+                onMouseDown={preventFocusLoss}
+                onClick={() => setTextSubMode('ar')}
+                className="px-3 py-1 bg-slate-800 hover:bg-slate-700 text-teal-400 border border-slate-700/60 rounded-xl text-xs font-black shadow-xs cursor-pointer active:scale-95 transition-transform"
+              >
+                عربي
+              </button>
+            )}
+            {onDone && (
+              <button
+                type="button"
+                tabIndex={-1}
+                onMouseDown={preventFocusLoss}
+                onClick={onDone}
+                className="px-3.5 py-1 bg-teal-600 hover:bg-teal-700 text-white rounded-xl text-xs font-black shadow-md flex items-center gap-1 cursor-pointer active:scale-95 transition-transform"
+              >
+                <span>تم</span>
+                <CornerDownLeft className="w-3.5 h-3.5" />
+              </button>
+            )}
+          </div>
         </div>
 
-        {/* Strict Numbers-Only Dialer Pad */}
+        {/* Clean Numbers-Only Grid (No commas or symbols) */}
         <div dir="ltr" className="flex flex-col gap-1.5 w-full max-w-md mx-auto">
           {numericRows.map((row, rIdx) => (
             <div key={rIdx} className="grid grid-cols-3 gap-1.5">
@@ -146,15 +148,6 @@ export const ArabicKeyboard: React.FC<ArabicKeyboardProps> = ({
     );
   }
 
-  const currentRows =
-    textSubMode === 'num'
-      ? textNumKeys
-      : textSubMode === 'ar_shift'
-      ? arabicKeysShift
-      : textSubMode === 'en'
-      ? englishKeys
-      : arabicKeysNormal;
-
   return (
     <div
       dir="rtl"
@@ -180,90 +173,135 @@ export const ArabicKeyboard: React.FC<ArabicKeyboardProps> = ({
         )}
       </div>
 
-      {/* Keyboard rows */}
-      <div dir={textSubMode === 'en' || textSubMode === 'num' ? 'ltr' : 'rtl'} className="flex flex-col gap-1.5 w-full max-w-2xl mx-auto">
-        {currentRows.map((row, rIdx) => (
-          <div key={rIdx} className="flex items-center justify-center gap-1 sm:gap-1.5 w-full">
-            {row.map((keyChar, kIdx) => (
+      {/* Keyboard rows (forced dir="ltr" so letter order matches image left-to-right exactly) */}
+      {textSubMode === 'en' ? (
+        <div dir="ltr" className="flex flex-col gap-1.5 w-full max-w-2xl mx-auto">
+          {englishRows.map((row, rIdx) => (
+            <div key={rIdx} className="flex items-center justify-center gap-1 sm:gap-1.5 w-full">
+              {row.map((keyChar, kIdx) => (
+                <button
+                  key={`en_${rIdx}_${kIdx}`}
+                  type="button"
+                  tabIndex={-1}
+                  onMouseDown={preventFocusLoss}
+                  onClick={() => onInsert(keyChar)}
+                  className="flex-1 min-w-0 h-10 sm:h-11 bg-slate-800 hover:bg-slate-700 active:bg-teal-600 text-slate-100 font-black text-sm sm:text-base rounded-xl border border-slate-700/60 shadow-xs flex items-center justify-center cursor-pointer transition-colors"
+                >
+                  {keyChar}
+                </button>
+              ))}
+              {rIdx === 2 && (
+                <button
+                  type="button"
+                  tabIndex={-1}
+                  onMouseDown={preventFocusLoss}
+                  onClick={onBackspace}
+                  className="flex-[1.4] min-w-0 h-10 sm:h-11 bg-rose-950/75 hover:bg-rose-900 active:scale-95 border border-rose-800/80 text-rose-300 rounded-xl shadow-xs flex items-center justify-center cursor-pointer transition-colors"
+                  title="مسح حرف"
+                >
+                  <Delete className="w-5 h-5" />
+                </button>
+              )}
+            </div>
+          ))}
+        </div>
+      ) : (
+        <div dir="ltr" className="flex flex-col gap-1.5 w-full max-w-2xl mx-auto">
+          {/* Row 1: ض ص ث ق ف غ ع ه خ ح ج */}
+          <div className="flex items-center justify-center gap-1 sm:gap-1.5 w-full">
+            {arabicRow1.map((keyChar) => (
               <button
-                key={`${textSubMode}_${rIdx}_${kIdx}`}
+                key={keyChar}
                 type="button"
                 tabIndex={-1}
                 onMouseDown={preventFocusLoss}
                 onClick={() => onInsert(keyChar)}
-                className="flex-1 min-w-[26px] sm:min-w-[34px] h-10 sm:h-11 bg-slate-800 hover:bg-slate-700 active:bg-teal-600 text-slate-100 font-black text-sm sm:text-base rounded-xl border border-slate-700/60 shadow-xs flex items-center justify-center cursor-pointer transition-colors"
+                className="flex-1 min-w-0 h-10 sm:h-11 bg-slate-800 hover:bg-slate-700 active:bg-teal-600 text-slate-100 font-black text-sm sm:text-base rounded-xl border border-slate-700/60 shadow-xs flex items-center justify-center cursor-pointer transition-colors"
               >
                 {keyChar}
               </button>
             ))}
           </div>
-        ))}
 
-        {/* Bottom control row */}
-        <div dir="rtl" className="flex items-center justify-center gap-1 sm:gap-1.5 w-full">
-          <button
-            type="button"
-            tabIndex={-1}
-            onMouseDown={preventFocusLoss}
-            onClick={() => setTextSubMode(textSubMode === 'num' ? 'ar' : 'num')}
-            className={`px-2.5 sm:px-4 h-10 sm:h-11 font-bold text-xs sm:text-sm rounded-xl border border-slate-700/60 shadow-xs flex items-center justify-center cursor-pointer transition-colors ${
-              textSubMode === 'num'
-                ? 'bg-teal-600 text-white'
-                : 'bg-slate-800 hover:bg-slate-700 text-teal-400'
-            }`}
-          >
-            {textSubMode === 'num' ? 'عربي' : '123'}
-          </button>
+          {/* Row 2: ش س ي ب ل ا ت ن م ك ط */}
+          <div className="flex items-center justify-center gap-1 sm:gap-1.5 w-full">
+            {arabicRow2.map((keyChar) => (
+              <button
+                key={keyChar}
+                type="button"
+                tabIndex={-1}
+                onMouseDown={preventFocusLoss}
+                onClick={() => onInsert(keyChar)}
+                className="flex-1 min-w-0 h-10 sm:h-11 bg-slate-800 hover:bg-slate-700 active:bg-teal-600 text-slate-100 font-black text-sm sm:text-base rounded-xl border border-slate-700/60 shadow-xs flex items-center justify-center cursor-pointer transition-colors"
+              >
+                {keyChar}
+              </button>
+            ))}
+          </div>
 
-          <button
-            type="button"
-            tabIndex={-1}
-            onMouseDown={preventFocusLoss}
-            onClick={() => setTextSubMode(textSubMode === 'ar_shift' ? 'ar' : 'ar_shift')}
-            className={`px-2 sm:px-3.5 h-10 sm:h-11 font-bold text-[11px] sm:text-xs rounded-xl border border-slate-700/60 shadow-xs flex items-center justify-center cursor-pointer transition-colors ${
-              textSubMode === 'ar_shift'
-                ? 'bg-teal-600 text-white'
-                : 'bg-slate-800 hover:bg-slate-700 text-slate-200'
-            }`}
-          >
-            أ إ آ / رموز
-          </button>
-
-          <button
-            type="button"
-            tabIndex={-1}
-            onMouseDown={preventFocusLoss}
-            onClick={() => setTextSubMode(textSubMode === 'en' ? 'ar' : 'en')}
-            className={`px-2.5 sm:px-3 h-10 sm:h-11 font-bold text-xs rounded-xl border border-slate-700/60 shadow-xs flex items-center justify-center cursor-pointer transition-colors ${
-              textSubMode === 'en'
-                ? 'bg-indigo-600 text-white'
-                : 'bg-slate-800 hover:bg-slate-700 text-slate-300'
-            }`}
-          >
-            {textSubMode === 'en' ? 'ع' : 'EN'}
-          </button>
-
-          <button
-            type="button"
-            tabIndex={-1}
-            onMouseDown={preventFocusLoss}
-            onClick={() => onInsert(' ')}
-            className="flex-[2.5] h-10 sm:h-11 bg-slate-800 hover:bg-slate-700 active:bg-slate-600 text-slate-300 font-bold text-xs sm:text-sm rounded-xl border border-slate-700/60 shadow-xs flex items-center justify-center cursor-pointer transition-colors"
-          >
-            مسافة
-          </button>
-
-          <button
-            type="button"
-            tabIndex={-1}
-            onMouseDown={preventFocusLoss}
-            onClick={onBackspace}
-            className="flex-1 min-w-[42px] h-10 sm:h-11 bg-rose-950/75 hover:bg-rose-900 active:scale-95 border border-rose-800/80 text-rose-300 rounded-xl shadow-xs flex items-center justify-center cursor-pointer transition-colors"
-            title="مسح حرف"
-          >
-            <Delete className="w-5 h-5" />
-          </button>
+          {/* Row 3: ذ ء ؤ ر ى ة و ز ظ د [⌫] */}
+          <div className="flex items-center justify-center gap-1 sm:gap-1.5 w-full">
+            {arabicRow3.map((keyChar) => (
+              <button
+                key={keyChar}
+                type="button"
+                tabIndex={-1}
+                onMouseDown={preventFocusLoss}
+                onClick={() => onInsert(keyChar)}
+                className="flex-1 min-w-0 h-10 sm:h-11 bg-slate-800 hover:bg-slate-700 active:bg-teal-600 text-slate-100 font-black text-sm sm:text-base rounded-xl border border-slate-700/60 shadow-xs flex items-center justify-center cursor-pointer transition-colors"
+              >
+                {keyChar}
+              </button>
+            ))}
+            <button
+              type="button"
+              tabIndex={-1}
+              onMouseDown={preventFocusLoss}
+              onClick={onBackspace}
+              className="flex-1 min-w-0 h-10 sm:h-11 bg-rose-950/75 hover:bg-rose-900 active:scale-95 border border-rose-800/80 text-rose-300 rounded-xl shadow-xs flex items-center justify-center cursor-pointer transition-colors"
+              title="مسح حرف"
+            >
+              <Delete className="w-4 h-4 sm:w-5 sm:h-5" />
+            </button>
+          </div>
         </div>
+      )}
+
+      {/* Bottom control row */}
+      <div dir="rtl" className="flex items-center justify-center gap-1.5 w-full max-w-2xl mx-auto">
+        <button
+          type="button"
+          tabIndex={-1}
+          onMouseDown={preventFocusLoss}
+          onClick={() => setTextSubMode('num')}
+          className="px-3.5 sm:px-5 h-10 sm:h-11 bg-slate-800 hover:bg-slate-700 text-teal-400 font-bold text-xs sm:text-sm rounded-xl border border-slate-700/60 shadow-xs flex items-center justify-center cursor-pointer transition-colors"
+        >
+          123
+        </button>
+
+        <button
+          type="button"
+          tabIndex={-1}
+          onMouseDown={preventFocusLoss}
+          onClick={() => onInsert(' ')}
+          className="flex-[3] h-10 sm:h-11 bg-slate-800 hover:bg-slate-700 active:bg-slate-600 text-slate-300 font-bold text-xs sm:text-sm rounded-xl border border-slate-700/60 shadow-xs flex items-center justify-center cursor-pointer transition-colors"
+        >
+          مسافة
+        </button>
+
+        <button
+          type="button"
+          tabIndex={-1}
+          onMouseDown={preventFocusLoss}
+          onClick={() => setTextSubMode(textSubMode === 'en' ? 'ar' : 'en')}
+          className={`px-3 sm:px-4 h-10 sm:h-11 font-bold text-xs rounded-xl border border-slate-700/60 shadow-xs flex items-center justify-center cursor-pointer transition-colors ${
+            textSubMode === 'en'
+              ? 'bg-indigo-600 text-white'
+              : 'bg-slate-800 hover:bg-slate-700 text-slate-300'
+          }`}
+        >
+          {textSubMode === 'en' ? 'عربي' : 'EN'}
+        </button>
       </div>
     </div>
   );

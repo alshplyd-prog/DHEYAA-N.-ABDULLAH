@@ -1,5 +1,5 @@
 {
-  "timestamp": 1796738667083,
+  "timestamp": 1796741712380,
   "contracts": [
     {
       "id": "contract_1790065355001_6tpr7",
@@ -750,15 +750,15 @@
       "listName": "ماهر 1",
       "totalPrice": 2100000,
       "advancePayment": 0,
-      "remainingBalance": 1004000,
+      "remainingBalance": 989000,
       "dailyInstallment": 18000,
       "startDate": "2026-09-22",
       "notes": "",
       "status": "active",
-      "lastPaymentDate": "2026-12-06",
-      "totalPaid": 1096000,
+      "lastPaymentDate": "2026-12-08",
+      "totalPaid": 1111000,
       "excessAmount": 0,
-      "rawTotalPaid": 1096000,
+      "rawTotalPaid": 1111000,
       "repName": "ضياء المحاسب",
       "latitude": 31.9882367,
       "longitude": 44.9460167,
@@ -1963,17 +1963,20 @@
       "listName": "القائمة الاولى",
       "totalPrice": 2720000,
       "advancePayment": 0,
-      "remainingBalance": 102000,
+      "remainingBalance": 100000,
       "dailyInstallment": 24000,
       "startDate": "2026-12-08",
       "notes": "",
       "status": "active",
-      "lastPaymentDate": "2026-11-30",
-      "totalPaid": 2618000,
+      "lastPaymentDate": "2026-12-08",
+      "totalPaid": 2620000,
       "excessAmount": 0,
-      "rawTotalPaid": 2618000,
+      "rawTotalPaid": 2620000,
       "repName": "ضياء المحاسب",
-      "locationAddress": "",
+      "latitude": 31.9647233,
+      "longitude": 44.60856,
+      "locationAddress": "موقع تسديد (08-12-2026)",
+      "locationUpdatedAt": "2026-12-08T11:33:15.896Z",
       "createdAt": "2026-12-07T22:18:52.954Z",
       "completedAt": null,
       "updatedAt": "2026-12-07T22:32:48.102Z",
@@ -7347,6 +7350,19 @@
   ],
   "payments": [
     {
+      "id": "pay_7a398e1a-9f6d-4d5b-ba8e-1186275498ec",
+      "contractId": "contract_1790068034398_77e0w",
+      "customerName": "مرتضى محمد عباس",
+      "amountPaid": 15000,
+      "paymentDate": "2026-12-08",
+      "repName": "ماهر",
+      "note": "",
+      "fundId": "fund-4",
+      "updatedAt": null,
+      "createdAt": "2026-12-08T14:43:23.615Z",
+      "isEdited": false
+    },
+    {
       "id": "pay_e3e06cc0-945f-4925-9921-338b2103c11a",
       "contractId": "contract_1794756578331_15xlz",
       "customerName": "ناضم شهيد حمادي",
@@ -7357,6 +7373,32 @@
       "fundId": "fund_1791618782897_u79cy",
       "updatedAt": null,
       "createdAt": "2026-12-08T13:19:47.961Z",
+      "isEdited": false
+    },
+    {
+      "id": "pay_678f8d05-7478-4bf1-8c9d-284b4134f1fd",
+      "contractId": "contract_1796681932954_0_beqja",
+      "customerName": "زهره عبد هاني جبير",
+      "amountPaid": 1000,
+      "paymentDate": "2026-12-08",
+      "repName": "كرار",
+      "note": "",
+      "fundId": "fund_1787350349137_204v6",
+      "updatedAt": null,
+      "createdAt": "2026-12-08T13:13:08.833Z",
+      "isEdited": false
+    },
+    {
+      "id": "pay_79571741-70e6-4c15-a63e-2a821df71bfc",
+      "contractId": "contract_1796681932954_0_beqja",
+      "customerName": "زهره عبد هاني جبير",
+      "amountPaid": 1000,
+      "paymentDate": "2026-12-08",
+      "repName": "كرار",
+      "note": "",
+      "fundId": "fund_1787350349137_204v6",
+      "updatedAt": null,
+      "createdAt": "2026-12-08T13:12:25.958Z",
       "isEdited": false
     },
     {
@@ -31579,7 +31621,7 @@
     {
       "id": "fund-4",
       "name": "صندوق ماهر 1",
-      "balance": 2636000,
+      "balance": 2651000,
       "description": "",
       "orderIndex": 0,
       "createdAt": "2026-09-04T18:20:53.845Z"
@@ -31603,7 +31645,7 @@
     {
       "id": "fund_1787350349137_204v6",
       "name": "صندوق الاولى",
-      "balance": 105691000,
+      "balance": 105693000,
       "description": "",
       "orderIndex": 3,
       "createdAt": "2026-08-21T22:12:29.884Z"
