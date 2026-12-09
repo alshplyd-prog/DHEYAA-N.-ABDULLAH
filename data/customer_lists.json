@@ -23,7 +23,7 @@
     "fundId": "fund_1787412701870_5rh61",
     "description": "سجل زبائن الكرخ والمنصور واليرموك",
     "orderIndex": 0,
-    "receiptTemplate": "template_1",
+    "receiptTemplate": "template_2",
     "createdAt": "2026-09-04T18:12:13.160Z"
   },
   {
@@ -68,7 +68,7 @@
     "fundId": "fund_1787412692389_0x4u5",
     "description": "",
     "orderIndex": 0,
-    "receiptTemplate": "template_1",
+    "receiptTemplate": "template_2",
     "createdAt": "2026-08-22T16:44:31.734Z"
   },
   {

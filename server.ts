@@ -10,6 +10,7 @@ import { cleanupDuplicateEntities } from "./src/db/cleanupDuplicates.ts";
 import { normalizeEntityName } from "./src/lib/nameHelpers.ts";
 import { assignListOrderedRecordNumbers } from "./src/lib/recordNumbers.ts";
 import { DEFAULT_REPS, INITIAL_FUNDS, INITIAL_EMPLOYEES } from "./src/data/initialContracts.ts";
+import { registerUpdatesRoutes } from "./src/server/updates.ts";
 let globalSyncVersion: number = Date.now();
 export function bumpSyncVersion() {
   globalSyncVersion = Date.now();
@@ -1988,7 +1989,8 @@ async function startServer() {
       req.path === "/api/health" ||
       req.path.startsWith("/api/upstream/") ||
       req.path.startsWith("/api/push/") ||
-      req.path.startsWith("/api/seed")
+      req.path.startsWith("/api/seed") ||
+      req.path.startsWith("/api/app-update")
     ) {
       return next();
     }
@@ -2285,7 +2287,8 @@ async function startServer() {
       ["POST", "PUT", "PATCH", "DELETE"].includes(req.method) &&
       !req.path.startsWith("/api/push/") &&
       !req.path.startsWith("/api/upstream/") &&
-      !req.path.startsWith("/api/seed")
+      !req.path.startsWith("/api/seed") &&
+      !req.path.startsWith("/api/app-update")
     ) {
       res.on("finish", () => {
         if (
@@ -10614,6 +10617,8 @@ async function startServer() {
       timestamp: Date.now(),
     });
   });
+
+  registerUpdatesRoutes(app);
 
   app.post("/api/sync/beacon", async (req, res) => {
     try {

@@ -37,16 +37,21 @@ import androidx.core.content.ContextCompat;
 import androidx.core.content.FileProvider;
 import com.getcapacitor.BridgeActivity;
 import com.getcapacitor.WebViewListener;
+import android.content.pm.PackageInfo;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
+import java.io.InputStream;
 import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -58,10 +63,14 @@ public class MainActivity extends BridgeActivity {
     private static final String MAIN_NOTIF_CHANNEL_ID = "alkarrar_main_channel_v2";
     private static final String LEGACY_MAIN_NOTIF_CHANNEL_ID = "alkarrar_main_channel";
     private static final AtomicInteger notifIdCounter = new AtomicInteger(2000);
+    private static final String UPDATER_PREFS_NAME = "AlkarrarApkUpdater";
+    private static final String KEY_DOWNLOADED_APK_PATH = "downloaded_apk_path";
+    private static final String KEY_DOWNLOADED_APK_VERSION = "downloaded_apk_version";
 
     private BluetoothAdapter bluetoothAdapter;
     private BroadcastReceiver syncReceiver;
     private boolean webViewInterfaceAttached = false;
+    private final AtomicBoolean isApkDownloading = new AtomicBoolean(false);
 
     @Override
     public void onCreate(Bundle savedInstanceState) {
@@ -183,6 +192,7 @@ public class MainActivity extends BridgeActivity {
         try {
             ForegroundSyncService.startSyncService(this);
         } catch (Throwable ignored) {}
+        triggerApkResumeCheck();
     }
 
     @Override
@@ -1670,5 +1680,386 @@ public class MainActivity extends BridgeActivity {
                 return null;
             }
         }
+
+        @JavascriptInterface
+        public String getAppVersionName() {
+            try {
+                PackageInfo info = getPackageManager().getPackageInfo(getPackageName(), 0);
+                if (info != null && info.versionName != null && !info.versionName.trim().isEmpty()) {
+                    return info.versionName.trim();
+                }
+            } catch (Throwable e) {
+                Log.w(TAG, "getAppVersionName error: " + e.getMessage());
+            }
+            return "1.0";
+        }
+
+        @JavascriptInterface
+        public long getAppVersionCode() {
+            try {
+                PackageInfo info = getPackageManager().getPackageInfo(getPackageName(), 0);
+                if (info != null) {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                        return info.getLongVersionCode();
+                    }
+                    return info.versionCode;
+                }
+            } catch (Throwable e) {
+                Log.w(TAG, "getAppVersionCode error: " + e.getMessage());
+            }
+            return 1L;
+        }
+
+        @JavascriptInterface
+        public boolean canRequestPackageInstalls() {
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    return getPackageManager().canRequestPackageInstalls();
+                }
+                return true;
+            } catch (Throwable e) {
+                Log.w(TAG, "canRequestPackageInstalls error: " + e.getMessage());
+                return false;
+            }
+        }
+
+        @JavascriptInterface
+        public boolean requestInstallPackagesPermission() {
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    if (getPackageManager().canRequestPackageInstalls()) {
+                        return true;
+                    }
+                    Intent intent = new Intent(
+                        Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                        Uri.parse("package:" + getPackageName())
+                    );
+                    intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    startActivity(intent);
+                    return true;
+                }
+                return true;
+            } catch (Throwable e) {
+                Log.w(TAG, "requestInstallPackagesPermission fallback: " + e.getMessage());
+                openAppSettings();
+                return false;
+            }
+        }
+
+        @JavascriptInterface
+        public String getDownloadedApkStatus() {
+            JSONObject obj = new JSONObject();
+            try {
+                SharedPreferences prefs = getSharedPreferences(UPDATER_PREFS_NAME, Context.MODE_PRIVATE);
+                String savedPath = prefs.getString(KEY_DOWNLOADED_APK_PATH, "");
+                String savedVersion = prefs.getString(KEY_DOWNLOADED_APK_VERSION, "");
+                File updatesDir = getApkUpdatesDir();
+                File apkFile = (savedPath != null && !savedPath.isEmpty()) ? new File(savedPath) : null;
+                boolean valid = isValidApkFile(apkFile) && isFileInsideDir(apkFile, updatesDir);
+
+                obj.put("ready", valid);
+                obj.put("version", valid ? savedVersion : "");
+                obj.put("filePath", valid ? apkFile.getAbsolutePath() : "");
+                obj.put("canInstall", canRequestPackageInstalls());
+                obj.put("downloading", isApkDownloading.get());
+            } catch (Throwable e) {
+                try {
+                    obj.put("ready", false);
+                    obj.put("canInstall", canRequestPackageInstalls());
+                    obj.put("downloading", isApkDownloading.get());
+                } catch (Exception ignored) {}
+            }
+            return obj.toString();
+        }
+
+        @JavascriptInterface
+        public String installDownloadedApk() {
+            try {
+                SharedPreferences prefs = getSharedPreferences(UPDATER_PREFS_NAME, Context.MODE_PRIVATE);
+                String savedPath = prefs.getString(KEY_DOWNLOADED_APK_PATH, "");
+                if (savedPath == null || savedPath.trim().isEmpty()) {
+                    return "MISSING_FILE";
+                }
+
+                File updatesDir = getApkUpdatesDir();
+                File apkFile = new File(savedPath);
+                if (!isFileInsideDir(apkFile, updatesDir) || !isValidApkFile(apkFile)) {
+                    return "INVALID_FILE";
+                }
+
+                if (!canRequestPackageInstalls()) {
+                    return "NEEDS_PERMISSION";
+                }
+
+                apkFile.setReadable(true, false);
+
+                Intent installIntent = new Intent(Intent.ACTION_VIEW);
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                    Uri apkUri = FileProvider.getUriForFile(
+                        MainActivity.this,
+                        getPackageName() + ".fileprovider",
+                        apkFile
+                    );
+                    installIntent.setDataAndType(apkUri, "application/vnd.android.package-archive");
+                    installIntent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                } else {
+                    installIntent.setDataAndType(Uri.fromFile(apkFile), "application/vnd.android.package-archive");
+                }
+                installIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                startActivity(installIntent);
+                return "STARTED";
+            } catch (Throwable e) {
+                Log.e(TAG, "installDownloadedApk error: " + e.getMessage());
+                return "ERROR:" + (e.getMessage() != null ? e.getMessage() : "unknown");
+            }
+        }
+
+        @JavascriptInterface
+        public boolean downloadAndInstallApkUpdate(final String downloadUrl, final String version) {
+            if (downloadUrl == null || (!downloadUrl.startsWith("http://") && !downloadUrl.startsWith("https://"))) {
+                return false;
+            }
+            final String cleanVersion = (version != null && !version.trim().isEmpty())
+                ? version.trim().replaceAll("[^a-zA-Z0-9._-]", "")
+                : String.valueOf(System.currentTimeMillis());
+
+            if (!isApkDownloading.compareAndSet(false, true)) {
+                return false;
+            }
+
+            new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    File tempFile = null;
+                    HttpURLConnection conn = null;
+                    try {
+                        File updatesDir = getApkUpdatesDir();
+                        if (!updatesDir.exists() && !updatesDir.mkdirs()) {
+                            throw new IllegalStateException("Cannot create updates directory");
+                        }
+
+                        File targetFile = new File(updatesDir, "alkarrar-update-" + cleanVersion + ".apk");
+                        if (isValidApkFile(targetFile)) {
+                            saveDownloadedApkMeta(targetFile.getAbsolutePath(), cleanVersion);
+                            handleApkUpdateReady(cleanVersion, targetFile);
+                            return;
+                        }
+
+                        tempFile = new File(updatesDir, "alkarrar-update-" + cleanVersion + ".apk.tmp");
+                        if (tempFile.exists()) {
+                            tempFile.delete();
+                        }
+
+                        String currentUrl = downloadUrl;
+                        int redirects = 0;
+                        while (redirects < 5) {
+                            URL url = new URL(currentUrl);
+                            conn = (HttpURLConnection) url.openConnection();
+                            conn.setInstanceFollowRedirects(false);
+                            conn.setConnectTimeout(15000);
+                            conn.setReadTimeout(60000);
+                            conn.setRequestMethod("GET");
+                            conn.setRequestProperty("User-Agent", "AlkarrarMobileUpdater/1.0");
+                            conn.connect();
+
+                            int status = conn.getResponseCode();
+                            if (status == HttpURLConnection.HTTP_MOVED_PERM
+                                || status == HttpURLConnection.HTTP_MOVED_TEMP
+                                || status == 307
+                                || status == 308) {
+                                String location = conn.getHeaderField("Location");
+                                conn.disconnect();
+                                if (location == null || location.trim().isEmpty()) {
+                                    throw new IllegalStateException("Empty redirect location");
+                                }
+                                URL nextUrl = new URL(url, location);
+                                currentUrl = nextUrl.toString();
+                                redirects++;
+                                continue;
+                            }
+                            break;
+                        }
+
+                        if (conn == null || conn.getResponseCode() != HttpURLConnection.HTTP_OK) {
+                            int code = conn != null ? conn.getResponseCode() : 0;
+                            throw new IllegalStateException("HTTP download failed with status " + code);
+                        }
+
+                        long totalBytes = conn.getContentLengthLong();
+                        long downloadedBytes = 0;
+                        int lastPercent = -1;
+
+                        try (InputStream is = conn.getInputStream();
+                             FileOutputStream fos = new FileOutputStream(tempFile)) {
+                            byte[] buffer = new byte[16384];
+                            int read;
+                            while ((read = is.read(buffer)) != -1) {
+                                fos.write(buffer, 0, read);
+                                downloadedBytes += read;
+                                if (totalBytes > 0) {
+                                    int pct = (int) ((downloadedBytes * 100L) / totalBytes);
+                                    if (pct != lastPercent && (pct % 10 == 0 || pct == 100)) {
+                                        lastPercent = pct;
+                                        JSONObject prog = new JSONObject();
+                                        prog.put("version", cleanVersion);
+                                        prog.put("progress", pct);
+                                        emitApkUpdaterEvent("alkarrarOnApkUpdateProgress", prog);
+                                    }
+                                }
+                            }
+                            fos.flush();
+                        }
+
+                        if (!isValidApkFile(tempFile)) {
+                            throw new IllegalStateException("Downloaded file is not a valid APK archive");
+                        }
+
+                        File[] oldFiles = updatesDir.listFiles();
+                        if (oldFiles != null) {
+                            for (File old : oldFiles) {
+                                if (old != null && old.isFile() && !old.getName().equals(tempFile.getName())) {
+                                    old.delete();
+                                }
+                            }
+                        }
+
+                        if (!tempFile.renameTo(targetFile)) {
+                            throw new IllegalStateException("Failed to finalize APK file");
+                        }
+
+                        saveDownloadedApkMeta(targetFile.getAbsolutePath(), cleanVersion);
+                        handleApkUpdateReady(cleanVersion, targetFile);
+                    } catch (Throwable err) {
+                        Log.e(TAG, "APK update download failed: " + err.getMessage());
+                        if (tempFile != null && tempFile.exists()) {
+                            tempFile.delete();
+                        }
+                        try {
+                            JSONObject failPayload = new JSONObject();
+                            failPayload.put("version", cleanVersion);
+                            failPayload.put("error", err.getMessage() != null ? err.getMessage() : "Download failed");
+                            emitApkUpdaterEvent("alkarrarOnApkUpdateError", failPayload);
+                        } catch (Exception ignored) {}
+                    } finally {
+                        if (conn != null) {
+                            try { conn.disconnect(); } catch (Throwable ignored) {}
+                        }
+                        isApkDownloading.set(false);
+                    }
+                }
+            }, "AlkarrarApkDownloader").start();
+
+            return true;
+        }
+    }
+
+    private File getApkUpdatesDir() {
+        File cacheBase = getExternalCacheDir();
+        if (cacheBase == null) {
+            cacheBase = getCacheDir();
+        }
+        return new File(cacheBase, "apk_updates");
+    }
+
+    private boolean isFileInsideDir(File targetFile, File baseDir) {
+        try {
+            if (targetFile == null || baseDir == null) return false;
+            String baseCanonical = baseDir.getCanonicalPath();
+            String targetCanonical = targetFile.getCanonicalPath();
+            return targetCanonical.startsWith(baseCanonical + File.separator);
+        } catch (Throwable e) {
+            return false;
+        }
+    }
+
+    private boolean isValidApkFile(File file) {
+        if (file == null || !file.exists() || !file.isFile() || file.length() < 102400) {
+            return false;
+        }
+        try (FileInputStream fis = new FileInputStream(file)) {
+            int b0 = fis.read();
+            int b1 = fis.read();
+            return b0 == 0x50 && b1 == 0x4B; // ZIP/APK magic bytes "PK"
+        } catch (Throwable e) {
+            return false;
+        }
+    }
+
+    private void saveDownloadedApkMeta(String apkPath, String version) {
+        SharedPreferences prefs = getSharedPreferences(UPDATER_PREFS_NAME, Context.MODE_PRIVATE);
+        prefs.edit()
+            .putString(KEY_DOWNLOADED_APK_PATH, apkPath)
+            .putString(KEY_DOWNLOADED_APK_VERSION, version)
+            .apply();
+    }
+
+    private void handleApkUpdateReady(String version, File apkFile) {
+        boolean canInstall = false;
+        try {
+            canInstall = (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) || getPackageManager().canRequestPackageInstalls();
+        } catch (Throwable ignored) {}
+
+        try {
+            JSONObject readyPayload = new JSONObject();
+            readyPayload.put("version", version);
+            readyPayload.put("filePath", apkFile.getAbsolutePath());
+            readyPayload.put("canInstall", canInstall);
+            emitApkUpdaterEvent("alkarrarOnApkUpdateReady", readyPayload);
+        } catch (Exception ignored) {}
+
+        try {
+            PrinterJavascriptInterface helper = new PrinterJavascriptInterface();
+            if (canInstall) {
+                helper.showNotificationWithTag(
+                    "تحديث جديد جاهز (v" + version + ")",
+                    "تم تحميل التحديث بنجاح، اضغط لتثبيت الإصدار الجديد",
+                    "apk_update_" + version
+                );
+                runOnUiThread(new Runnable() {
+                    @Override
+                    public void run() {
+                        try {
+                            new PrinterJavascriptInterface().installDownloadedApk();
+                        } catch (Throwable ignored) {}
+                    }
+                });
+            } else {
+                helper.showNotificationWithTag(
+                    "يتوفر تحديث جديد (v" + version + ")",
+                    "يرجى السماح بصلاحية التثبيت من مصادر غير معروفة لإكمال التحديث",
+                    "apk_update_perm_" + version
+                );
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private void triggerApkResumeCheck() {
+        try {
+            emitApkUpdaterEvent("alkarrarOnApkResumeCheck", new JSONObject());
+        } catch (Throwable ignored) {}
+    }
+
+    private void emitApkUpdaterEvent(final String callbackName, final JSONObject payload) {
+        try {
+            if (getBridge() != null && getBridge().getWebView() != null) {
+                final String jsonStr = payload != null ? payload.toString() : "{}";
+                runOnUiThread(new Runnable() {
+                    @Override
+                    public void run() {
+                        try {
+                            WebView webView = getBridge().getWebView();
+                            if (webView != null) {
+                                webView.evaluateJavascript(
+                                    "if (typeof window !== 'undefined' && typeof window." + callbackName + " === 'function') {" +
+                                    "  try { window." + callbackName + "(" + jsonStr + "); } catch (e) {}" +
+                                    "}",
+                                    null
+                                );
+                            }
+                        } catch (Throwable ignored) {}
+                    }
+                });
+            }
+        } catch (Throwable ignored) {}
     }
 }

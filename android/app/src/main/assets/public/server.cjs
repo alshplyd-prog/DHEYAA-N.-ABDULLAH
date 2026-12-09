@@ -34,8 +34,8 @@ __export(server_exports, {
 });
 module.exports = __toCommonJS(server_exports);
 var import_dotenv2 = __toESM(require("dotenv"), 1);
-var import_express = __toESM(require("express"), 1);
-var import_path3 = __toESM(require("path"), 1);
+var import_express2 = __toESM(require("express"), 1);
+var import_path4 = __toESM(require("path"), 1);
 var import_vite = require("vite");
 
 // src/db/fileDb.ts
@@ -2126,11 +2126,414 @@ var INITIAL_APPOINTMENTS = [
   }
 ];
 
-// server.ts
+// src/server/updates.ts
+var import_express = __toESM(require("express"), 1);
 var import_fs3 = __toESM(require("fs"), 1);
+var import_path3 = __toESM(require("path"), 1);
+var import_crypto2 = __toESM(require("crypto"), 1);
+
+// src/server/security.ts
+var import_crypto = __toESM(require("crypto"), 1);
+var cachedJwtSecret = null;
+function base64UrlEncode(input) {
+  const buf = typeof input === "string" ? Buffer.from(input, "utf8") : input;
+  return buf.toString("base64").replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+function base64UrlDecode(input) {
+  const padded = input.replace(/-/g, "+").replace(/_/g, "/") + "===".slice((input.length + 3) % 4);
+  return Buffer.from(padded, "base64");
+}
+async function getJwtSecret() {
+  if (process.env.JWT_SECRET && process.env.JWT_SECRET.trim().length >= 32) {
+    return process.env.JWT_SECRET.trim();
+  }
+  if (cachedJwtSecret) return cachedJwtSecret;
+  if (isPgConfigured()) {
+    try {
+      const rows = await executePg("SELECT value FROM system_settings WHERE key = 'jwt_signing_secret' LIMIT 1");
+      if (rows && rows[0]?.value && String(rows[0].value).length >= 32) {
+        cachedJwtSecret = String(rows[0].value);
+        return cachedJwtSecret;
+      }
+      const generated = import_crypto.default.randomBytes(48).toString("hex");
+      await executePg(
+        `INSERT INTO system_settings (key, value) VALUES ('jwt_signing_secret', $1)
+         ON CONFLICT (key) DO NOTHING`,
+        [generated]
+      );
+      const reread = await executePg("SELECT value FROM system_settings WHERE key = 'jwt_signing_secret' LIMIT 1");
+      cachedJwtSecret = String(reread?.[0]?.value || generated);
+      return cachedJwtSecret;
+    } catch (e) {
+    }
+  }
+  try {
+    const settings = fileDb.get("system_settings") || [];
+    const existing = settings.find((s) => s.id === "jwt_signing_secret" || s.key === "jwt_signing_secret");
+    if (existing?.value && String(existing.value).length >= 32) {
+      cachedJwtSecret = String(existing.value);
+      return cachedJwtSecret;
+    }
+    const generated = import_crypto.default.randomBytes(48).toString("hex");
+    fileDb.upsert("system_settings", { id: "jwt_signing_secret", key: "jwt_signing_secret", value: generated });
+    cachedJwtSecret = generated;
+    return cachedJwtSecret;
+  } catch (e) {
+  }
+  cachedJwtSecret = import_crypto.default.randomBytes(48).toString("hex");
+  return cachedJwtSecret;
+}
+async function verifyAuthToken(token) {
+  if (!token || typeof token !== "string") return null;
+  const parts = token.trim().split(".");
+  if (parts.length !== 3) return null;
+  try {
+    const secret = await getJwtSecret();
+    const [headerB64, payloadB64, sigB64] = parts;
+    const expectedSig = base64UrlEncode(
+      import_crypto.default.createHmac("sha256", secret).update(`${headerB64}.${payloadB64}`).digest()
+    );
+    const a = Buffer.from(sigB64, "utf8");
+    const b = Buffer.from(expectedSig, "utf8");
+    if (a.length !== b.length || !import_crypto.default.timingSafeEqual(a, b)) {
+      return null;
+    }
+    const decoded = JSON.parse(base64UrlDecode(payloadB64).toString("utf8"));
+    if (!decoded || !decoded.repId || !decoded.jti) return null;
+    if (decoded.exp && Math.floor(Date.now() / 1e3) > decoded.exp) {
+      return null;
+    }
+    return decoded;
+  } catch (e) {
+    return null;
+  }
+}
+function extractBearerToken(req) {
+  const authHeader = req.headers.authorization || req.headers.Authorization;
+  if (typeof authHeader === "string" && authHeader.toLowerCase().startsWith("bearer ")) {
+    return authHeader.slice(7).trim();
+  }
+  return null;
+}
+
+// src/server/updates.ts
+var UPDATES_DIR = process.env.UPDATES_DIR || "/var/www/alkarrar-app/updates";
+var SAFE_DEFAULT_MANIFEST = {
+  hasUpdate: false,
+  version: "1.0.0",
+  downloadUrl: "",
+  notes: ""
+};
+function ensureUpdatesDirExists() {
+  try {
+    const resolvedDir = import_path3.default.resolve(UPDATES_DIR);
+    if (!import_fs3.default.existsSync(resolvedDir)) {
+      import_fs3.default.mkdirSync(resolvedDir, { recursive: true });
+    }
+    return resolvedDir;
+  } catch {
+    return null;
+  }
+}
+function resolveConfinedPath(baseDir, fileName) {
+  const resolvedBase = import_path3.default.resolve(baseDir);
+  const resolvedTarget = import_path3.default.resolve(resolvedBase, fileName);
+  if (!resolvedTarget.startsWith(resolvedBase + import_path3.default.sep)) {
+    return null;
+  }
+  return resolvedTarget;
+}
+function sanitizeVersion(raw) {
+  return String(raw ?? "").trim().replace(/[^a-zA-Z0-9._-]/g, "").slice(0, 64);
+}
+function sanitizeApkFileName(raw, version) {
+  const fallback = `alkarrar-${version || Date.now()}.apk`;
+  const base = import_path3.default.basename(String(raw ?? "").trim() || fallback);
+  const cleaned = base.replace(/[^a-zA-Z0-9._-]/g, "");
+  if (!cleaned) return fallback;
+  const lower = cleaned.toLowerCase();
+  if (lower.endsWith(".apk") || lower.endsWith(".zip")) {
+    return cleaned;
+  }
+  return `${cleaned}.apk`;
+}
+function readJsonManifestFile(filePath) {
+  try {
+    if (!import_fs3.default.existsSync(filePath)) return null;
+    const raw = import_fs3.default.readFileSync(filePath, "utf8");
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object") return null;
+    const version = typeof parsed.version === "string" && parsed.version.trim() ? parsed.version.trim() : SAFE_DEFAULT_MANIFEST.version;
+    const downloadUrl = typeof parsed.downloadUrl === "string" ? parsed.downloadUrl.trim() : "";
+    const notes = typeof parsed.notes === "string" ? parsed.notes.trim() : typeof parsed.releaseNotes === "string" ? parsed.releaseNotes.trim() : "";
+    const fileSize = typeof parsed.fileSize === "number" && Number.isFinite(parsed.fileSize) && parsed.fileSize > 0 ? parsed.fileSize : void 0;
+    const checksum = typeof parsed.checksum === "string" && parsed.checksum.trim() ? parsed.checksum.trim() : void 0;
+    const updatedAt = typeof parsed.updatedAt === "string" && parsed.updatedAt.trim() ? parsed.updatedAt.trim() : void 0;
+    const hasValidDownload = Boolean(
+      typeof parsed.version === "string" && parsed.version.trim() && downloadUrl
+    );
+    const hasUpdate = typeof parsed.hasUpdate === "boolean" ? parsed.hasUpdate && hasValidDownload : hasValidDownload;
+    return {
+      hasUpdate,
+      version,
+      downloadUrl,
+      notes,
+      ...fileSize ? { fileSize } : {},
+      ...checksum ? { checksum } : {},
+      ...updatedAt ? { updatedAt } : {}
+    };
+  } catch {
+    return null;
+  }
+}
+function readCurrentAppUpdateManifest() {
+  const resolvedDir = import_path3.default.resolve(UPDATES_DIR);
+  const candidates = ["latest.json", "update.json"];
+  for (const fileName of candidates) {
+    const candidatePath = resolveConfinedPath(resolvedDir, fileName);
+    if (!candidatePath) continue;
+    const manifest = readJsonManifestFile(candidatePath);
+    if (manifest) {
+      return manifest;
+    }
+  }
+  return { ...SAFE_DEFAULT_MANIFEST };
+}
+function constantTimeTokenMatch(provided, expected) {
+  const a = Buffer.from(provided, "utf8");
+  const b = Buffer.from(expected, "utf8");
+  if (a.length !== b.length) return false;
+  return import_crypto2.default.timingSafeEqual(a, b);
+}
+async function isAuthorizedToUploadUpdate(req) {
+  const configuredToken = (process.env.OTA_UPLOAD_TOKEN || "").trim();
+  const headerToken = typeof req.headers["x-upload-token"] === "string" ? req.headers["x-upload-token"].trim() : "";
+  const bearerToken = extractBearerToken(req) || "";
+  if (configuredToken) {
+    if (headerToken && constantTimeTokenMatch(headerToken, configuredToken)) {
+      return true;
+    }
+    if (bearerToken && constantTimeTokenMatch(bearerToken, configuredToken)) {
+      return true;
+    }
+  }
+  if (bearerToken) {
+    const user = await verifyAuthToken(bearerToken).catch(() => null);
+    if (user && user.role === "admin") {
+      return true;
+    }
+  }
+  const remoteAddr = req.socket?.remoteAddress || "";
+  const isDirectLoopback = (remoteAddr === "127.0.0.1" || remoteAddr === "::1" || remoteAddr === "::ffff:127.0.0.1") && !req.headers["x-forwarded-for"] && !req.headers["x-real-ip"];
+  return isDirectLoopback;
+}
+function parseMultipartFormBuffer(body, contentType) {
+  const boundaryMatch = contentType.match(/boundary=(?:"([^"]+)"|([^;\s]+))/i);
+  const boundary = boundaryMatch?.[1] || boundaryMatch?.[2];
+  if (!boundary) return null;
+  const boundaryBuf = Buffer.from(`--${boundary}`, "utf8");
+  const fields = {};
+  let fileBuffer;
+  let fileName;
+  let start = body.indexOf(boundaryBuf);
+  while (start !== -1) {
+    const partStart = start + boundaryBuf.length;
+    if (body.slice(partStart, partStart + 2).equals(Buffer.from("--", "utf8"))) {
+      break;
+    }
+    const headerOffset = body.slice(partStart, partStart + 2).equals(Buffer.from("\r\n", "utf8")) ? partStart + 2 : partStart;
+    const nextBoundary = body.indexOf(boundaryBuf, headerOffset);
+    if (nextBoundary === -1) break;
+    const headerEnd = body.indexOf(Buffer.from("\r\n\r\n", "utf8"), headerOffset);
+    if (headerEnd === -1 || headerEnd >= nextBoundary) {
+      start = nextBoundary;
+      continue;
+    }
+    const rawHeaders = body.slice(headerOffset, headerEnd).toString("utf8");
+    let contentEnd = nextBoundary;
+    if (body.slice(contentEnd - 2, contentEnd).equals(Buffer.from("\r\n", "utf8"))) {
+      contentEnd -= 2;
+    }
+    const partContent = body.slice(headerEnd + 4, contentEnd);
+    const nameMatch = rawHeaders.match(/name="([^"]+)"/i);
+    const filenameMatch = rawHeaders.match(/filename="([^"]*)"/i);
+    const fieldName = nameMatch?.[1];
+    if (filenameMatch && filenameMatch[1]) {
+      fileName = filenameMatch[1];
+      fileBuffer = partContent;
+    } else if (fieldName) {
+      fields[fieldName] = partContent.toString("utf8").trim();
+    }
+    start = nextBoundary;
+  }
+  return { fields, fileBuffer, fileName };
+}
+function createUpdatesRouter() {
+  const router = import_express.default.Router();
+  router.get("/api/app-update", (_req, res) => {
+    const manifest = readCurrentAppUpdateManifest();
+    res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
+    return res.json(manifest);
+  });
+  router.post(
+    "/api/app-update/upload",
+    import_express.default.raw({
+      type: [
+        "multipart/form-data*",
+        "application/vnd.android.package-archive",
+        "application/zip",
+        "application/octet-stream"
+      ],
+      limit: "250mb"
+    }),
+    async (req, res) => {
+      try {
+        const authorized = await isAuthorizedToUploadUpdate(req);
+        if (!authorized) {
+          return res.status(403).json({
+            success: false,
+            error: "Unauthorized app update upload request"
+          });
+        }
+        const resolvedDir = ensureUpdatesDirExists();
+        if (!resolvedDir) {
+          return res.status(500).json({
+            success: false,
+            error: "Failed to access updates storage directory"
+          });
+        }
+        const rawContentType = String(req.headers["content-type"] || "");
+        const contentType = rawContentType.toLowerCase();
+        let rawVersion = typeof req.query.version === "string" ? req.query.version : typeof req.headers["x-app-version"] === "string" ? req.headers["x-app-version"] : "";
+        let rawNotes = typeof req.query.notes === "string" ? req.query.notes : typeof req.headers["x-update-notes"] === "string" ? req.headers["x-update-notes"] : "";
+        let rawChecksum = typeof req.query.checksum === "string" ? req.query.checksum : typeof req.headers["x-checksum"] === "string" ? req.headers["x-checksum"] : "";
+        let rawFileName = typeof req.query.fileName === "string" ? req.query.fileName : typeof req.headers["x-file-name"] === "string" ? req.headers["x-file-name"] : "";
+        let rawDownloadUrl = "";
+        let packageBuffer = null;
+        if (Buffer.isBuffer(req.body)) {
+          if (contentType.includes("multipart/form-data")) {
+            const parsed = parseMultipartFormBuffer(req.body, rawContentType);
+            if (!parsed) {
+              return res.status(400).json({
+                success: false,
+                error: "Invalid multipart/form-data payload"
+              });
+            }
+            rawVersion = parsed.fields.version || rawVersion;
+            rawNotes = parsed.fields.notes || parsed.fields.releaseNotes || rawNotes;
+            rawChecksum = parsed.fields.checksum || rawChecksum;
+            rawFileName = parsed.fields.fileName || parsed.fileName || rawFileName;
+            rawDownloadUrl = parsed.fields.downloadUrl || rawDownloadUrl;
+            if (parsed.fileBuffer && parsed.fileBuffer.length > 0) {
+              packageBuffer = parsed.fileBuffer;
+            }
+          } else {
+            packageBuffer = req.body;
+          }
+        } else if (req.body && typeof req.body === "object") {
+          rawVersion = req.body.version || rawVersion;
+          rawNotes = req.body.notes || req.body.releaseNotes || rawNotes;
+          rawChecksum = req.body.checksum || rawChecksum;
+          rawFileName = req.body.fileName || rawFileName;
+          rawDownloadUrl = req.body.downloadUrl || "";
+          const b64 = req.body.apkBase64 || req.body.fileBase64 || req.body.zipBase64 || req.body.bundleBase64 || "";
+          if (typeof b64 === "string" && b64.trim()) {
+            const cleanedB64 = b64.replace(/^data:[^;]+;base64,/, "").trim();
+            packageBuffer = Buffer.from(cleanedB64, "base64");
+          }
+        }
+        const version = sanitizeVersion(rawVersion);
+        if (!version) {
+          return res.status(400).json({
+            success: false,
+            error: "Missing or invalid version"
+          });
+        }
+        let finalDownloadUrl = String(rawDownloadUrl || "").trim();
+        let fileSize;
+        let computedChecksum = String(rawChecksum || "").trim();
+        if (packageBuffer && packageBuffer.length > 0) {
+          const safeFileName = sanitizeApkFileName(rawFileName, version);
+          const packageTargetPath = resolveConfinedPath(resolvedDir, safeFileName);
+          if (!packageTargetPath) {
+            return res.status(400).json({
+              success: false,
+              error: "Invalid package filename"
+            });
+          }
+          import_fs3.default.writeFileSync(packageTargetPath, packageBuffer);
+          fileSize = packageBuffer.length;
+          if (!computedChecksum) {
+            computedChecksum = import_crypto2.default.createHash("sha256").update(packageBuffer).digest("hex");
+          }
+          finalDownloadUrl = `/updates/${safeFileName}`;
+        }
+        const isAllowedDownloadUrl = finalDownloadUrl.startsWith("/updates/") || finalDownloadUrl.startsWith("https://") || finalDownloadUrl.startsWith("http://");
+        if (!finalDownloadUrl || !isAllowedDownloadUrl) {
+          return res.status(400).json({
+            success: false,
+            error: "Either an .apk package file or a valid downloadUrl is required"
+          });
+        }
+        const manifest = {
+          hasUpdate: true,
+          version,
+          downloadUrl: finalDownloadUrl,
+          notes: String(rawNotes || "").trim(),
+          ...fileSize ? { fileSize } : {},
+          ...computedChecksum ? { checksum: computedChecksum } : {},
+          updatedAt: (/* @__PURE__ */ new Date()).toISOString()
+        };
+        for (const manifestFile of ["latest.json", "update.json"]) {
+          const manifestPath = resolveConfinedPath(resolvedDir, manifestFile);
+          if (manifestPath) {
+            import_fs3.default.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2), "utf8");
+          }
+        }
+        return res.json({
+          success: true,
+          ...manifest
+        });
+      } catch (err) {
+        return res.status(500).json({
+          success: false,
+          error: err?.message || "Failed to process APK update upload"
+        });
+      }
+    }
+  );
+  return router;
+}
+function registerUpdatesRoutes(app) {
+  ensureUpdatesDirExists();
+  app.use(
+    "/updates",
+    import_express.default.static(UPDATES_DIR, {
+      fallthrough: true,
+      index: false,
+      setHeaders: (res, filePath) => {
+        const lower = filePath.toLowerCase();
+        if (lower.endsWith(".apk")) {
+          res.setHeader("Content-Type", "application/vnd.android.package-archive");
+          res.setHeader(
+            "Content-Disposition",
+            `attachment; filename="${import_path3.default.basename(filePath)}"`
+          );
+        } else if (lower.endsWith(".zip")) {
+          res.setHeader("Content-Type", "application/zip");
+        }
+        res.setHeader("Cache-Control", "no-store");
+      }
+    })
+  );
+  app.use(createUpdatesRouter());
+}
+
+// server.ts
+var import_fs4 = __toESM(require("fs"), 1);
 var import_os2 = __toESM(require("os"), 1);
 var import_net = __toESM(require("net"), 1);
-var import_crypto = __toESM(require("crypto"), 1);
+var import_crypto3 = __toESM(require("crypto"), 1);
 var import_web_push = __toESM(require("web-push"), 1);
 import_dotenv2.default.config({ override: true });
 var globalSyncVersion = Date.now();
@@ -3205,14 +3608,14 @@ var vapidKeys = {
   publicKey: process.env.VAPID_PUBLIC_KEY || "",
   privateKey: process.env.VAPID_PRIVATE_KEY || ""
 };
-var VAPID_KEY_FILE = import_path3.default.join(process.cwd(), "data", "vapid_keys.json");
-var PUSH_SUBS_FILE = import_path3.default.join(process.cwd(), "data", "push_subscriptions.json");
+var VAPID_KEY_FILE = import_path4.default.join(process.cwd(), "data", "vapid_keys.json");
+var PUSH_SUBS_FILE = import_path4.default.join(process.cwd(), "data", "push_subscriptions.json");
 async function initVapidKeys() {
   try {
     if (!vapidKeys.publicKey || !vapidKeys.privateKey) {
-      if (import_fs3.default.existsSync(VAPID_KEY_FILE)) {
+      if (import_fs4.default.existsSync(VAPID_KEY_FILE)) {
         try {
-          const content = JSON.parse(import_fs3.default.readFileSync(VAPID_KEY_FILE, "utf8"));
+          const content = JSON.parse(import_fs4.default.readFileSync(VAPID_KEY_FILE, "utf8"));
           if (content.publicKey && content.privateKey) {
             vapidKeys = content;
           }
@@ -3239,10 +3642,10 @@ async function initVapidKeys() {
       const generated = import_web_push.default.generateVAPIDKeys();
       vapidKeys = generated;
       try {
-        if (!import_fs3.default.existsSync(import_path3.default.dirname(VAPID_KEY_FILE))) {
-          import_fs3.default.mkdirSync(import_path3.default.dirname(VAPID_KEY_FILE), { recursive: true });
+        if (!import_fs4.default.existsSync(import_path4.default.dirname(VAPID_KEY_FILE))) {
+          import_fs4.default.mkdirSync(import_path4.default.dirname(VAPID_KEY_FILE), { recursive: true });
         }
-        import_fs3.default.writeFileSync(VAPID_KEY_FILE, JSON.stringify(vapidKeys, null, 2));
+        import_fs4.default.writeFileSync(VAPID_KEY_FILE, JSON.stringify(vapidKeys, null, 2));
       } catch (e) {
       }
       if (isPgConfigured()) {
@@ -3267,8 +3670,8 @@ var pushSubsCache = /* @__PURE__ */ new Map();
 function loadPushSubsFromFile() {
   const map = /* @__PURE__ */ new Map();
   try {
-    if (import_fs3.default.existsSync(PUSH_SUBS_FILE)) {
-      const arr = JSON.parse(import_fs3.default.readFileSync(PUSH_SUBS_FILE, "utf8"));
+    if (import_fs4.default.existsSync(PUSH_SUBS_FILE)) {
+      const arr = JSON.parse(import_fs4.default.readFileSync(PUSH_SUBS_FILE, "utf8"));
       if (Array.isArray(arr)) {
         arr.forEach((item) => {
           if (item && item.endpoint) map.set(item.endpoint, item);
@@ -3281,10 +3684,10 @@ function loadPushSubsFromFile() {
 }
 function savePushSubsToFile(map) {
   try {
-    if (!import_fs3.default.existsSync(import_path3.default.dirname(PUSH_SUBS_FILE))) {
-      import_fs3.default.mkdirSync(import_path3.default.dirname(PUSH_SUBS_FILE), { recursive: true });
+    if (!import_fs4.default.existsSync(import_path4.default.dirname(PUSH_SUBS_FILE))) {
+      import_fs4.default.mkdirSync(import_path4.default.dirname(PUSH_SUBS_FILE), { recursive: true });
     }
-    import_fs3.default.writeFileSync(PUSH_SUBS_FILE, JSON.stringify(Array.from(map.values()), null, 2));
+    import_fs4.default.writeFileSync(PUSH_SUBS_FILE, JSON.stringify(Array.from(map.values()), null, 2));
   } catch (e) {
   }
 }
@@ -3511,15 +3914,15 @@ async function broadcastPushNotification(options) {
   await Promise.allSettled(promises);
 }
 async function startServer() {
-  const app = (0, import_express.default)();
+  const app = (0, import_express2.default)();
   const PORT = 3e3;
   try {
     const existingContracts = fileDb.get("contracts") || [];
     const isOnlyDemoOrEmpty = existingContracts.length <= 1 || existingContracts.length <= 2 && existingContracts.every((c) => c?.id === "contract-1" || c?.id === "contract-2");
     if (isOnlyDemoOrEmpty) {
-      const snapPath = import_path3.default.join(process.cwd(), "public", "initial_snapshot.json");
-      if (import_fs3.default.existsSync(snapPath)) {
-        const snapData = JSON.parse(import_fs3.default.readFileSync(snapPath, "utf-8"));
+      const snapPath = import_path4.default.join(process.cwd(), "public", "initial_snapshot.json");
+      if (import_fs4.default.existsSync(snapPath)) {
+        const snapData = JSON.parse(import_fs4.default.readFileSync(snapPath, "utf-8"));
         if (snapData) {
           if (Array.isArray(snapData.contracts) && snapData.contracts.length > 0) {
             fileDb.setAll("contracts", snapData.contracts);
@@ -3723,9 +4126,9 @@ async function startServer() {
     }
     next();
   });
-  app.use(import_express.default.json({ limit: "50mb" }));
-  app.use(import_express.default.urlencoded({ extended: true, limit: "50mb" }));
-  app.use(import_express.default.text({ type: ["text/*", "text/plain", "application/json"], limit: "50mb" }));
+  app.use(import_express2.default.json({ limit: "50mb" }));
+  app.use(import_express2.default.urlencoded({ extended: true, limit: "50mb" }));
+  app.use(import_express2.default.text({ type: ["text/*", "text/plain", "application/json"], limit: "50mb" }));
   app.use((req, res, next) => {
     if (typeof req.body === "string" || Buffer.isBuffer(req.body)) {
       try {
@@ -3836,7 +4239,7 @@ async function startServer() {
   };
   app.use(async (req, res, next) => {
     const cleanUrl = req.originalUrl || req.url || "";
-    if (isPgConfigured() || !UPSTREAM_SERVER_URL || process.env.DISABLE_UPSTREAM_SYNC === "true" || isRunningOnUpstreamHost() || isRequestMatchingUpstream(req) || !cleanUrl.startsWith("/api/") || req.path === "/api/health" || req.path.startsWith("/api/upstream/") || req.path.startsWith("/api/push/") || req.path.startsWith("/api/seed")) {
+    if (isPgConfigured() || !UPSTREAM_SERVER_URL || process.env.DISABLE_UPSTREAM_SYNC === "true" || isRunningOnUpstreamHost() || isRequestMatchingUpstream(req) || !cleanUrl.startsWith("/api/") || req.path === "/api/health" || req.path.startsWith("/api/upstream/") || req.path.startsWith("/api/push/") || req.path.startsWith("/api/seed") || req.path.startsWith("/api/app-update")) {
       return next();
     }
     if (req.method === "POST" && req.path === "/api/reps/location") {
@@ -4071,7 +4474,7 @@ async function startServer() {
     }
   });
   app.use((req, res, next) => {
-    if (req.path.startsWith("/api/") && ["POST", "PUT", "PATCH", "DELETE"].includes(req.method) && !req.path.startsWith("/api/push/") && !req.path.startsWith("/api/upstream/") && !req.path.startsWith("/api/seed")) {
+    if (req.path.startsWith("/api/") && ["POST", "PUT", "PATCH", "DELETE"].includes(req.method) && !req.path.startsWith("/api/push/") && !req.path.startsWith("/api/upstream/") && !req.path.startsWith("/api/seed") && !req.path.startsWith("/api/app-update")) {
       res.on("finish", () => {
         if (!res.locals?.upstreamSynced && !isPgConfigured() && UPSTREAM_SERVER_URL && process.env.DISABLE_UPSTREAM_SYNC !== "true" && res.statusCode >= 200 && res.statusCode < 300 && !isRequestMatchingUpstream(req)) {
           enqueueAndForwardUpstreamMutation(req.method, req.originalUrl, req.body);
@@ -4627,7 +5030,7 @@ async function startServer() {
   };
   const makeDeterministicCustomerId = (name) => {
     const normalized = (name || "").trim().replace(/\s+/g, " ").toLowerCase();
-    const hash = import_crypto.default.createHash("md5").update(normalized).digest("hex");
+    const hash = import_crypto3.default.createHash("md5").update(normalized).digest("hex");
     return `cust-${hash}`;
   };
   const upsertCustomerFromSaleInPg = async (saleData) => {
@@ -6285,7 +6688,7 @@ async function startServer() {
       if (amountVal <= 0) {
         return res.status(400).json({ error: "Payment amount must be greater than zero" });
       }
-      const id = p.id || (typeof import_crypto.default !== "undefined" && typeof import_crypto.default.randomUUID === "function" ? `pay_${import_crypto.default.randomUUID()}` : `pay_${Date.now()}_${Math.random().toString(36).substring(2, 11)}_${Math.random().toString(36).substring(2, 11)}`);
+      const id = p.id || (typeof import_crypto3.default !== "undefined" && typeof import_crypto3.default.randomUUID === "function" ? `pay_${import_crypto3.default.randomUUID()}` : `pay_${Date.now()}_${Math.random().toString(36).substring(2, 11)}_${Math.random().toString(36).substring(2, 11)}`);
       const contractId = p.contractId || "";
       let customerName = p.customerName || "";
       if (!customerName && contractId) {
@@ -11915,6 +12318,7 @@ async function startServer() {
       timestamp: Date.now()
     });
   });
+  registerUpdatesRoutes(app);
   app.post("/api/sync/beacon", async (req, res) => {
     try {
       let actions = [];
@@ -12313,10 +12717,10 @@ async function startServer() {
     });
     app.use(vite.middlewares);
   } else {
-    const distPath = import_path3.default.join(process.cwd(), "dist");
-    app.use(import_express.default.static(distPath));
+    const distPath = import_path4.default.join(process.cwd(), "dist");
+    app.use(import_express2.default.static(distPath));
     app.get("*", (req, res) => {
-      res.sendFile(import_path3.default.join(distPath, "index.html"));
+      res.sendFile(import_path4.default.join(distPath, "index.html"));
     });
   }
   const server = app.listen(PORT, "0.0.0.0", () => {

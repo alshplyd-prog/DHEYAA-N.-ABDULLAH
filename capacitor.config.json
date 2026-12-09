@@ -35,11 +35,6 @@
       "repeat": true,
       "interval": 10,
       "autoStart": true
-    },
-    "CapacitorUpdater": {
-      "autoUpdate": true,
-      "directUpdate": false,
-      "statsUrl": ""
     }
   },
   "android": {

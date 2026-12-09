@@ -80,6 +80,7 @@ import { BackgroundSyncModal } from './components/BackgroundSyncModal';
 import { ServerQueriesModal } from './components/ServerQueriesModal';
 import { ImportExcelModal } from './components/ImportExcelModal';
 import { GlobalArabicKeyboard } from './components/GlobalArabicKeyboard';
+import { ApkUpdateNotice } from './components/ApkUpdateNotice';
 import type { ParsedImportRow } from './lib/excelImportHelper';
 import { executeBackAction, hasActiveBackHandlers } from './lib/backButtonManager';
 import { silentAutoPrintReceipt, directPrintReceipt, openThermalPrintWindow, printOrQueueInvoice, processPrintQueue, getSavedPrinterConfig, ThermalReceiptData, Platform } from './lib/bluetoothPrinter';
@@ -88,6 +89,7 @@ import { App as CapApp } from '@capacitor/app';
 import { Network } from '@capacitor/network';
 import { initBackgroundSync, registerBackgroundSyncWorker, sendBeaconOnExit, runBackgroundExitSync, enableForegroundService, syncToNativeAndroid, requestAllBackgroundAndSyncPermissions } from './lib/offlineQueue';
 import { fetchWithFallback } from './lib/apiConfig';
+import { AppUpdaterService } from './services/updaterService';
 import { startRepLiveLocationBroadcast, markRepOffline } from './lib/repLocationTracker';
 import { captureDeviceLocation, calculateDistanceMeters } from './lib/geolocationHelper';
 import { calculateCustomerSearchScore } from './lib/searchUtils';
@@ -880,6 +882,16 @@ export default function App() {
 
   // One-time startup sync from PostgreSQL and enable foreground service when app boots
   useEffect(() => {
+    try {
+      void AppUpdaterService.init();
+    } catch (e) {}
+
+    const updateTimer = setTimeout(() => {
+      try {
+        void AppUpdaterService.silentCheckAndPrepareUpdate('/api/app-update');
+      } catch (e) {}
+    }, 3000);
+
     const bootSync = async () => {
       try {
         enableForegroundService().catch(() => {});
@@ -898,6 +910,10 @@ export default function App() {
       }
     };
     bootSync();
+
+    return () => {
+      clearTimeout(updateTimer);
+    };
   }, []);
 
   // Centralized hardware back button and browser gesture-back handler (mounted once, ref-driven)
@@ -4407,6 +4423,7 @@ export default function App() {
           }}
         />
         <GlobalArabicKeyboard />
+        <ApkUpdateNotice />
       </>
     );
   }
@@ -5635,6 +5652,7 @@ export default function App() {
 
       {/* Global Arabic Virtual Keyboard for Mobile */}
       <GlobalArabicKeyboard />
+      <ApkUpdateNotice />
     </div>
   );
 }
