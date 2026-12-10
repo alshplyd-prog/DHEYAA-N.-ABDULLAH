@@ -8,6 +8,8 @@ export const UPDATES_DIR = process.env.UPDATES_DIR || "/var/www/alkarrar-app/upd
 
 export interface AppUpdateManifest {
   hasUpdate: boolean;
+  forceUpdate: boolean;
+  buildSequence: number;
   version: string;
   downloadUrl: string;
   notes: string;
@@ -18,6 +20,8 @@ export interface AppUpdateManifest {
 
 const SAFE_DEFAULT_MANIFEST: AppUpdateManifest = {
   hasUpdate: false,
+  forceUpdate: false,
+  buildSequence: 0,
   version: "1.0.0",
   downloadUrl: "",
   notes: "",
@@ -63,6 +67,33 @@ function sanitizeApkFileName(raw: unknown, version: string): string {
   return `${cleaned}.apk`;
 }
 
+function parseBuildSequence(raw: unknown): number | null {
+  if (typeof raw === "number") {
+    return Number.isInteger(raw) && raw >= 0 ? raw : null;
+  }
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (!/^\d+$/.test(trimmed)) return null;
+    const parsed = Number(trimmed);
+    return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : null;
+  }
+  return null;
+}
+
+function parseBooleanFlag(raw: unknown): boolean | null {
+  if (typeof raw === "boolean") return raw;
+  if (typeof raw === "string") {
+    const lower = raw.trim().toLowerCase();
+    if (lower === "true" || lower === "1" || lower === "yes") return true;
+    if (lower === "false" || lower === "0" || lower === "no") return false;
+  }
+  if (typeof raw === "number") {
+    if (raw === 1) return true;
+    if (raw === 0) return false;
+  }
+  return null;
+}
+
 function readJsonManifestFile(filePath: string): AppUpdateManifest | null {
   try {
     if (!fs.existsSync(filePath)) return null;
@@ -70,12 +101,23 @@ function readJsonManifestFile(filePath: string): AppUpdateManifest | null {
     const parsed = JSON.parse(raw);
     if (!parsed || typeof parsed !== "object") return null;
 
+    const downloadUrl =
+      typeof parsed.downloadUrl === "string" ? parsed.downloadUrl.trim() : "";
+    const hasValidDownload = Boolean(downloadUrl);
+
+    const parsedSeq =
+      parseBuildSequence(parsed.buildSequence) ??
+      parseBuildSequence(parsed.build_sequence) ??
+      parseBuildSequence(parsed.sequence);
+    const buildSequence =
+      parsedSeq !== null ? parsedSeq : hasValidDownload ? 1 : SAFE_DEFAULT_MANIFEST.buildSequence;
+
     const version =
       typeof parsed.version === "string" && parsed.version.trim()
         ? parsed.version.trim()
-        : SAFE_DEFAULT_MANIFEST.version;
-    const downloadUrl =
-      typeof parsed.downloadUrl === "string" ? parsed.downloadUrl.trim() : "";
+        : buildSequence > 0
+          ? `1.0.${buildSequence}`
+          : SAFE_DEFAULT_MANIFEST.version;
     const notes =
       typeof parsed.notes === "string"
         ? parsed.notes.trim()
@@ -95,16 +137,17 @@ function readJsonManifestFile(filePath: string): AppUpdateManifest | null {
         ? parsed.updatedAt.trim()
         : undefined;
 
-    const hasValidDownload = Boolean(
-      typeof parsed.version === "string" && parsed.version.trim() && downloadUrl
-    );
     const hasUpdate =
       typeof parsed.hasUpdate === "boolean"
-        ? parsed.hasUpdate && hasValidDownload
-        : hasValidDownload;
+        ? parsed.hasUpdate && hasValidDownload && buildSequence > 0
+        : hasValidDownload && buildSequence > 0;
+    const parsedForce = parseBooleanFlag(parsed.forceUpdate);
+    const forceUpdate = parsedForce !== null ? parsedForce : hasUpdate;
 
     return {
       hasUpdate,
+      forceUpdate,
+      buildSequence,
       version,
       downloadUrl,
       notes,
@@ -276,6 +319,10 @@ export function createUpdatesRouter() {
 
         const rawContentType = String(req.headers["content-type"] || "");
         const contentType = rawContentType.toLowerCase();
+        let rawBuildSequence: unknown =
+          req.query.buildSequence ?? req.headers["x-build-sequence"];
+        let rawForceUpdate: unknown =
+          req.query.forceUpdate ?? req.headers["x-force-update"];
         let rawVersion =
           typeof req.query.version === "string"
             ? req.query.version
@@ -312,6 +359,12 @@ export function createUpdatesRouter() {
                 error: "Invalid multipart/form-data payload",
               });
             }
+            rawBuildSequence =
+              parsed.fields.buildSequence ??
+              parsed.fields.build_sequence ??
+              parsed.fields.sequence ??
+              rawBuildSequence;
+            rawForceUpdate = parsed.fields.forceUpdate ?? rawForceUpdate;
             rawVersion = parsed.fields.version || rawVersion;
             rawNotes = parsed.fields.notes || parsed.fields.releaseNotes || rawNotes;
             rawChecksum = parsed.fields.checksum || rawChecksum;
@@ -324,6 +377,12 @@ export function createUpdatesRouter() {
             packageBuffer = req.body;
           }
         } else if (req.body && typeof req.body === "object") {
+          rawBuildSequence =
+            req.body.buildSequence ??
+            req.body.build_sequence ??
+            req.body.sequence ??
+            rawBuildSequence;
+          rawForceUpdate = req.body.forceUpdate ?? rawForceUpdate;
           rawVersion = req.body.version || rawVersion;
           rawNotes = req.body.notes || req.body.releaseNotes || rawNotes;
           rawChecksum = req.body.checksum || rawChecksum;
@@ -342,20 +401,22 @@ export function createUpdatesRouter() {
           }
         }
 
-        const version = sanitizeVersion(rawVersion);
-        if (!version) {
-          return res.status(400).json({
-            success: false,
-            error: "Missing or invalid version",
-          });
-        }
+        const currentManifest = readCurrentAppUpdateManifest();
+        const explicitSeq = parseBuildSequence(rawBuildSequence);
+        const buildSequence =
+          explicitSeq !== null && explicitSeq > 0
+            ? explicitSeq
+            : Math.max(0, currentManifest.buildSequence || 0) + 1;
+
+        const forceUpdate = parseBooleanFlag(rawForceUpdate) ?? true;
+        const version = sanitizeVersion(rawVersion) || `1.0.${buildSequence}`;
 
         let finalDownloadUrl = String(rawDownloadUrl || "").trim();
         let fileSize: number | undefined;
         let computedChecksum = String(rawChecksum || "").trim();
 
         if (packageBuffer && packageBuffer.length > 0) {
-          const safeFileName = sanitizeApkFileName(rawFileName, version);
+          const safeFileName = sanitizeApkFileName(rawFileName, `seq-${buildSequence}-${version}`);
           const packageTargetPath = resolveConfinedPath(resolvedDir, safeFileName);
           if (!packageTargetPath) {
             return res.status(400).json({
@@ -385,6 +446,8 @@ export function createUpdatesRouter() {
 
         const manifest: AppUpdateManifest = {
           hasUpdate: true,
+          forceUpdate,
+          buildSequence,
           version,
           downloadUrl: finalDownloadUrl,
           notes: String(rawNotes || "").trim(),

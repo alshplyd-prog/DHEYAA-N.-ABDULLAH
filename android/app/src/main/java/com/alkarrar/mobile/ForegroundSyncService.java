@@ -112,7 +112,7 @@ public class ForegroundSyncService extends Service {
 
     public static void triggerSyncNow(final Context context) {
         if (instance != null) {
-            instance.triggerImmediateSync("Direct triggerSyncNow", true);
+            instance.triggerImmediateSync("Direct triggerSyncNow", false);
         } else if (context != null) {
             final Context appCtx = context.getApplicationContext();
             new Thread(new Runnable() {
@@ -120,7 +120,7 @@ public class ForegroundSyncService extends Service {
                 public void run() {
                     try {
                         performNativeStorageSync(appCtx);
-                        int pulled = performNativeServerPullSync(appCtx, true);
+                        int pulled = performNativeServerPullSync(appCtx, false);
                         if (pulled == 1) {
                             Intent pullIntent = new Intent("com.alkarrar.mobile.BACKGROUND_PULL_COMPLETE");
                             pullIntent.setPackage(appCtx.getPackageName());
@@ -130,6 +130,22 @@ public class ForegroundSyncService extends Service {
                 }
             }).start();
             startSyncService(appCtx);
+        }
+    }
+
+    public static void triggerUploadOnlyNow(final Context context) {
+        if (instance != null) {
+            instance.triggerImmediateSync("UploadOnly", false);
+        } else if (context != null) {
+            final Context appCtx = context.getApplicationContext();
+            new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        performNativeStorageSync(appCtx);
+                    } catch (Throwable ignored) {}
+                }
+            }).start();
         }
     }
 
@@ -253,12 +269,12 @@ public class ForegroundSyncService extends Service {
                             triggerImmediateSync("Network OnAvailable", true);
                         }
                     });
-                    // Delayed retry after 3 seconds in case DNS/socket routing was still settling at onAvailable T+0ms
+                    // Lightweight retry after 3 seconds only if server version changed or initial attempt missed DNS
                     mainHandler.postDelayed(new Runnable() {
                         @Override
                         public void run() {
                             if (isInternetAvailable()) {
-                                triggerImmediateSync("Network Settled Retry", true);
+                                triggerImmediateSync("Network Settled Retry", false);
                             }
                         }
                     }, 3000);
@@ -390,6 +406,7 @@ public class ForegroundSyncService extends Service {
         });
 
         // 2. Native Direct HTTP Push & Pull in Background Thread
+        final boolean isUploadOnly = "UploadOnly".equals(reason);
         executorService.execute(new Runnable() {
             @Override
             public void run() {
@@ -397,7 +414,11 @@ public class ForegroundSyncService extends Service {
                 int pullStatus = 0;
                 try {
                     syncedCount = performNativeStorageSync(ForegroundSyncService.this);
-                    pullStatus = performNativeServerPullSync(ForegroundSyncService.this, forceFullPull);
+                    boolean skipPullForForegroundBoot = isAppUiForeground && reason != null &&
+                        (reason.contains("onStartCommand") || reason.contains("Periodic"));
+                    if (!isUploadOnly && !skipPullForForegroundBoot) {
+                        pullStatus = performNativeServerPullSync(ForegroundSyncService.this, forceFullPull);
+                    }
                 } catch (Throwable e) {
                     Log.w(TAG, "Native storage sync/pull error: " + e.getMessage());
                 } finally {
@@ -551,11 +572,6 @@ public class ForegroundSyncService extends Service {
                     editor.commit();
                 } catch (Throwable ignored) {}
             }
-
-            // 3. Trigger immediate sync if network is available and queue is non-empty
-            if (!"[]".equals(queueJson.trim())) {
-                triggerSyncNow(context);
-            }
         } catch (Throwable e) {
             Log.w(TAG, "persistPendingQueueFromWeb error: " + e.getMessage());
         }
@@ -665,15 +681,13 @@ public class ForegroundSyncService extends Service {
             }
 
             java.util.List<String> targetUrls = new java.util.ArrayList<>();
+            if (customServerUrl != null && (customServerUrl.startsWith("http://") || customServerUrl.startsWith("https://"))) {
+                String cleanCustomBatch = customServerUrl.replaceAll("/+$", "") + "/api/sync/batch";
+                targetUrls.add(cleanCustomBatch);
+            }
             for (String u : CANDIDATE_SYNC_URLS) {
                 if (!targetUrls.contains(u)) {
                     targetUrls.add(u);
-                }
-            }
-            if (customServerUrl != null && (customServerUrl.startsWith("http://") || customServerUrl.startsWith("https://"))) {
-                String cleanCustomBatch = customServerUrl.replaceAll("/+$", "") + "/api/sync/batch";
-                if (!targetUrls.contains(cleanCustomBatch)) {
-                    targetUrls.add(cleanCustomBatch);
                 }
             }
 
@@ -700,8 +714,8 @@ public class ForegroundSyncService extends Service {
                         conn.setRequestMethod("POST");
                         conn.setRequestProperty("Content-Type", "application/json; charset=UTF-8");
                         conn.setRequestProperty("Accept", "application/json");
-                        conn.setConnectTimeout(15000);
-                        conn.setReadTimeout(25000);
+                        conn.setConnectTimeout(8000);
+                        conn.setReadTimeout(15000);
                         conn.setDoOutput(true);
 
                         OutputStream os = conn.getOutputStream();
@@ -1670,7 +1684,7 @@ public class ForegroundSyncService extends Service {
     public int onStartCommand(Intent intent, int flags, int startId) {
         startInForeground("يراقب الاتصال للمزامنة الفورية عند توفر الإنترنت");
         String triggerSource = (intent != null && intent.getAction() != null) ? intent.getAction() : "onStartCommand";
-        triggerImmediateSync(triggerSource);
+        triggerImmediateSync(triggerSource, !isAppUiForeground);
         scheduleRepeatingAlarmHeartbeat(30000);
         return START_STICKY; // Restart service automatically if memory pressured
     }

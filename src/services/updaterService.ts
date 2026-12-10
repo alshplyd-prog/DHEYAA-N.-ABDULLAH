@@ -1,22 +1,37 @@
 import { App as CapApp } from '@capacitor/app';
 import { Capacitor } from '@capacitor/core';
+import { Preferences } from '@capacitor/preferences';
 import { fetchWithFallback, getFullApiUrl } from '../lib/apiConfig';
 
+const INSTALLED_SEQ_KEY = 'alkarrar_installed_build_sequence';
+const PENDING_SEQ_KEY = 'alkarrar_pending_build_sequence';
+
 export interface UpdateInfo {
-  hasUpdate?: boolean;
-  version: string;
+  hasUpdate: boolean;
+  forceUpdate: boolean;
+  buildSequence: number;
   downloadUrl: string;
   notes?: string;
+  version?: string;
   fileSize?: number;
   checksum?: string;
 }
 
 export interface ApkUpdaterUiState {
-  status: 'idle' | 'downloading' | 'ready' | 'needs_permission';
-  version?: string;
+  status:
+    | 'idle'
+    | 'downloading'
+    | 'ready'
+    | 'needs_permission'
+    | 'error'
+    | 'update_success';
+  buildSequence?: number;
+  forceUpdate?: boolean;
   notes?: string;
   progress?: number;
-  dismissed?: boolean;
+  errorMessage?: string;
+  successTitle?: string;
+  successMessage?: string;
 }
 
 type StateListener = (state: ApkUpdaterUiState) => void;
@@ -26,16 +41,90 @@ function getNativeBridge(): any {
   return (window as any).AndroidInterface || (window as any).AndroidPrinter || null;
 }
 
+function parseSequence(raw: unknown): number | null {
+  if (typeof raw === 'number') {
+    return Number.isInteger(raw) && raw >= 0 ? raw : null;
+  }
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!/^\d+$/.test(trimmed)) return null;
+    const parsed = Number(trimmed);
+    return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : null;
+  }
+  return null;
+}
+
+async function readStoredSequence(key: string): Promise<number | null> {
+  try {
+    const localVal = typeof localStorage !== 'undefined' ? localStorage.getItem(key) : null;
+    const parsedLocal = parseSequence(localVal);
+    if (parsedLocal !== null) {
+      return parsedLocal;
+    }
+  } catch {}
+
+  try {
+    const prefRes = await Preferences.get({ key });
+    const parsedPref = parseSequence(prefRes?.value);
+    if (parsedPref !== null) {
+      try {
+        if (typeof localStorage !== 'undefined') {
+          localStorage.setItem(key, String(parsedPref));
+        }
+      } catch {}
+      return parsedPref;
+    }
+  } catch {}
+
+  return null;
+}
+
+function writeLocalSequenceSync(key: string, value: number): void {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(key, String(value));
+    }
+  } catch {}
+}
+
+async function writeStoredSequence(key: string, value: number): Promise<void> {
+  writeLocalSequenceSync(key, value);
+  try {
+    await Preferences.set({ key, value: String(value) });
+  } catch {}
+}
+
+async function removeStoredSequence(key: string): Promise<void> {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.removeItem(key);
+    }
+  } catch {}
+  try {
+    await Preferences.remove({ key });
+  } catch {}
+}
+
 export class AppUpdaterService {
   private static isInitialized = false;
   private static isCheckingOrDownloading = false;
   private static waitingForInstallPermission = false;
+  private static hasStartedInstallInSession = false;
   private static pendingNotes = '';
+  private static lastCheckUrl = '/api/app-update';
+  private static lastCheckAt = 0;
+  private static activeUpdateInfo: UpdateInfo | null = null;
+  private static activeBuildSequence: number | null = null;
   private static listeners = new Set<StateListener>();
   private static uiState: ApkUpdaterUiState = { status: 'idle' };
 
   private static setUiState(next: ApkUpdaterUiState) {
     this.uiState = next;
+    try {
+      if (typeof window !== 'undefined') {
+        (window as any).__alkarrarMandatoryUpdateActive = this.isMandatoryBlockingActive();
+      }
+    } catch {}
     for (const listener of this.listeners) {
       try {
         listener(this.uiState);
@@ -45,6 +134,11 @@ export class AppUpdaterService {
 
   static getUiState(): ApkUpdaterUiState {
     return this.uiState;
+  }
+
+  static isMandatoryBlockingActive(): boolean {
+    const s = this.uiState.status;
+    return s === 'downloading' || s === 'ready' || s === 'needs_permission' || s === 'error';
   }
 
   static subscribe(listener: StateListener): () => void {
@@ -82,29 +176,44 @@ export class AppUpdaterService {
         version?: string;
         canInstall?: boolean;
       }) => {
-        const version = String(payload?.version || this.uiState.version || '').trim();
         const canInstall = Boolean(payload?.canInstall);
         if (!canInstall) {
           this.waitingForInstallPermission = true;
         }
         this.setUiState({
           status: canInstall ? 'ready' : 'needs_permission',
-          version,
+          buildSequence: this.activeBuildSequence ?? this.uiState.buildSequence,
+          forceUpdate: true,
           notes: this.pendingNotes,
           progress: 100,
-          dismissed: false,
         });
       };
 
-      win.alkarrarOnApkUpdateError = () => {
-        if (this.uiState.status === 'downloading') {
-          this.setUiState({ status: 'idle' });
+      win.alkarrarOnApkUpdateError = (payload?: { error?: string }) => {
+        if (this.uiState.status === 'downloading' || this.activeUpdateInfo) {
+          this.setUiState({
+            status: 'error',
+            buildSequence: this.activeBuildSequence ?? this.uiState.buildSequence,
+            forceUpdate: true,
+            notes: this.pendingNotes,
+            errorMessage:
+              payload?.error ||
+              'تعذر تحميل ملف التحديث، تأكد من اتصال الإنترنت ثم أعد المحاولة.',
+          });
         }
       };
 
       win.alkarrarOnApkResumeCheck = () => {
         this.handleResumeAfterPermission().catch(() => {});
       };
+
+      CapApp.addListener('appStateChange', ({ isActive }) => {
+        if (!isActive) return;
+        if (this.hasStartedInstallInSession || this.isMandatoryBlockingActive()) return;
+        if (this.uiState.status === 'update_success') return;
+        if (Date.now() - this.lastCheckAt < 30000) return;
+        void this.silentCheckAndPrepareUpdate(this.lastCheckUrl);
+      }).catch(() => {});
     } catch (error) {
       console.error('Error initializing APK updater:', error);
     }
@@ -123,61 +232,17 @@ export class AppUpdaterService {
         this.waitingForInstallPermission = false;
         this.setUiState({
           status: 'ready',
-          version: status.version || this.uiState.version,
+          buildSequence: this.activeBuildSequence ?? this.uiState.buildSequence,
+          forceUpdate: true,
           notes: this.pendingNotes || this.uiState.notes,
           progress: 100,
-          dismissed: false,
         });
-        bridge.installDownloadedApk?.();
       }
     } catch {}
-  }
-
-  private static async getInstalledVersionName(): Promise<string> {
-    try {
-      const bridge = getNativeBridge();
-      if (bridge && typeof bridge.getAppVersionName === 'function') {
-        const v = String(bridge.getAppVersionName() || '').trim();
-        if (v) return v;
-      }
-    } catch {}
-
-    try {
-      const info = await CapApp.getInfo();
-      if (info?.version) return String(info.version).trim();
-    } catch {}
-
-    return '';
-  }
-
-  private static isIncomingVersionNewer(incomingVersion: string, currentVersion: string): boolean {
-    const cleanIncoming = incomingVersion.replace(/^v/i, '').trim();
-    const cleanCurrent = currentVersion.replace(/^v/i, '').trim();
-
-    if (!cleanIncoming) return false;
-    if (!cleanCurrent) return true;
-    if (cleanIncoming === cleanCurrent) return false;
-
-    const numericVersionRegex = /^\d+(?:\.\d+)*$/;
-    if (numericVersionRegex.test(cleanIncoming) && numericVersionRegex.test(cleanCurrent)) {
-      const incomingParts = cleanIncoming.split('.').map(Number);
-      const currentParts = cleanCurrent.split('.').map(Number);
-      const maxLen = Math.max(incomingParts.length, currentParts.length);
-
-      for (let i = 0; i < maxLen; i++) {
-        const incPart = incomingParts[i] ?? 0;
-        const curPart = currentParts[i] ?? 0;
-        if (incPart > curPart) return true;
-        if (incPart < curPart) return false;
-      }
-      return false;
-    }
-
-    return true;
   }
 
   /**
-   * Checks /api/app-update for a newer Android .apk package.
+   * Checks /api/app-update exclusively using integer buildSequence vs local installedSequence/pendingSequence.
    */
   static async checkForUpdates(
     customUpdateUrl?: string
@@ -187,8 +252,6 @@ export class AppUpdaterService {
     }
 
     try {
-      const currentVersion = await this.getInstalledVersionName();
-
       const isAbsoluteUrl =
         customUpdateUrl.startsWith('http://') || customUpdateUrl.startsWith('https://');
       const response = isAbsoluteUrl
@@ -199,19 +262,78 @@ export class AppUpdaterService {
         return { available: false };
       }
 
-      const data = (await response.json().catch(() => null)) as Partial<UpdateInfo> | null;
-      if (!data || data.hasUpdate === false) {
+      const data = (await response.json().catch(() => null)) as Record<string, unknown> | null;
+      if (!data || typeof data !== 'object') {
         return { available: false };
       }
 
-      const incomingVersion = data.version ? String(data.version).trim() : '';
-      const rawDownloadUrl = data.downloadUrl ? String(data.downloadUrl).trim() : '';
+      const serverBuildSequence =
+        parseSequence(data.buildSequence) ??
+        parseSequence(data.build_sequence) ??
+        parseSequence(data.sequence);
 
-      if (!incomingVersion || !rawDownloadUrl) {
+      if (serverBuildSequence === null) {
         return { available: false };
       }
 
-      if (!this.isIncomingVersionNewer(incomingVersion, currentVersion)) {
+      const pendingSequence = await readStoredSequence(PENDING_SEQ_KEY);
+
+      // Promote pendingSequence -> installedSequence ONLY on fresh app reopen matching server.buildSequence
+      if (
+        !this.hasStartedInstallInSession &&
+        pendingSequence !== null &&
+        pendingSequence > 0 &&
+        pendingSequence === serverBuildSequence
+      ) {
+        await writeStoredSequence(INSTALLED_SEQ_KEY, serverBuildSequence);
+        await removeStoredSequence(PENDING_SEQ_KEY);
+        try {
+          getNativeBridge()?.clearDownloadedApk?.();
+        } catch {}
+
+        try {
+          getNativeBridge()?.showNotificationWithTag?.(
+            'تحديث جديد',
+            'تم تحديث التطبيق بنجاح',
+            `apk_update_done_${serverBuildSequence}`
+          );
+        } catch {}
+
+        this.setUiState({
+          status: 'update_success',
+          buildSequence: serverBuildSequence,
+          successTitle: 'تحديث جديد',
+          successMessage: 'تم تحديث التطبيق بنجاح',
+        });
+
+        return { available: false };
+      }
+
+      const installedSequence = await readStoredSequence(INSTALLED_SEQ_KEY);
+
+      // First run after fresh installation: persist server.buildSequence as initial baseline
+      if (installedSequence === null) {
+        await writeStoredSequence(INSTALLED_SEQ_KEY, serverBuildSequence);
+        if (pendingSequence !== null) {
+          await removeStoredSequence(PENDING_SEQ_KEY);
+        }
+        return { available: false };
+      }
+
+      // Trigger update strictly when server.buildSequence > installedSequence
+      if (serverBuildSequence <= installedSequence) {
+        if (pendingSequence !== null && pendingSequence <= installedSequence) {
+          await removeStoredSequence(PENDING_SEQ_KEY);
+        }
+        return { available: false };
+      }
+
+      if (data.hasUpdate === false) {
+        return { available: false };
+      }
+
+      const rawDownloadUrl = typeof data.downloadUrl === 'string' ? data.downloadUrl.trim() : '';
+      if (!rawDownloadUrl) {
         return { available: false };
       }
 
@@ -222,10 +344,16 @@ export class AppUpdaterService {
 
       const updateInfo: UpdateInfo = {
         hasUpdate: true,
-        version: incomingVersion,
+        forceUpdate: typeof data.forceUpdate === 'boolean' ? data.forceUpdate : true,
+        buildSequence: serverBuildSequence,
         downloadUrl: resolvedDownloadUrl,
         ...(typeof data.notes === 'string' && data.notes.trim() ? { notes: data.notes.trim() } : {}),
-        ...(typeof data.fileSize === 'number' && data.fileSize > 0 ? { fileSize: data.fileSize } : {}),
+        ...(typeof data.version === 'string' && data.version.trim()
+          ? { version: data.version.trim() }
+          : {}),
+        ...(typeof data.fileSize === 'number' && data.fileSize > 0
+          ? { fileSize: data.fileSize }
+          : {}),
         ...(typeof data.checksum === 'string' && data.checksum.trim()
           ? { checksum: data.checksum.trim() }
           : {}),
@@ -239,30 +367,31 @@ export class AppUpdaterService {
   }
 
   /**
-   * Silently checks for a newer APK on startup, downloads it in a background native thread,
-   * and triggers Android's system APK installer (or prompts for REQUEST_INSTALL_PACKAGES on Android 8+).
+   * Checks for a newer APK buildSequence on startup; if found, forces a full-screen update lock
+   * and downloads the APK package for installation.
    */
   static async silentCheckAndPrepareUpdate(updateUrl: string): Promise<void> {
     if (!Capacitor.isNativePlatform() || !updateUrl || this.isCheckingOrDownloading) {
       return;
     }
 
+    this.lastCheckUrl = updateUrl;
+    this.lastCheckAt = Date.now();
     this.isCheckingOrDownloading = true;
     try {
       const { available, updateInfo } = await this.checkForUpdates(updateUrl);
-      if (available && updateInfo?.version && updateInfo?.downloadUrl) {
+      if (available && updateInfo?.buildSequence && updateInfo?.downloadUrl) {
         await this.downloadAndApplyUpdate(updateInfo);
       }
     } catch {
-      // Silent catch to avoid disrupting app boot or representative workflow
+      // Silent catch if offline or unreachable
     } finally {
       this.isCheckingOrDownloading = false;
     }
   }
 
   /**
-   * Starts native background APK download; upon completion MainActivity triggers
-   * the system package installer (or emits needs_permission if unknown-source install is blocked).
+   * Downloads the APK natively using the buildSequence cache key while locking the UI.
    */
   static async downloadAndApplyUpdate(updateInfo: UpdateInfo): Promise<boolean> {
     if (!Capacitor.isNativePlatform()) return false;
@@ -273,40 +402,100 @@ export class AppUpdaterService {
     }
 
     try {
+      this.activeUpdateInfo = updateInfo;
+      this.activeBuildSequence = updateInfo.buildSequence;
       this.pendingNotes = updateInfo.notes || '';
+
       this.setUiState({
         status: 'downloading',
-        version: updateInfo.version,
+        buildSequence: updateInfo.buildSequence,
+        forceUpdate: true,
         notes: updateInfo.notes,
         progress: 0,
-        dismissed: false,
       });
 
+      const cacheTag = `seq-${updateInfo.buildSequence}`;
       const started = Boolean(
-        bridge.downloadAndInstallApkUpdate(updateInfo.downloadUrl, updateInfo.version)
+        bridge.downloadAndInstallApkUpdate(updateInfo.downloadUrl, cacheTag)
       );
+
       if (!started) {
-        this.setUiState({ status: 'idle' });
+        // Check if downloader failed or APK is already downloading
+        const raw = bridge.getDownloadedApkStatus?.();
+        const status = typeof raw === 'string' ? JSON.parse(raw) : raw;
+        if (status?.ready && status?.version === cacheTag) {
+          this.setUiState({
+            status: status.canInstall ? 'ready' : 'needs_permission',
+            buildSequence: updateInfo.buildSequence,
+            forceUpdate: true,
+            notes: updateInfo.notes,
+            progress: 100,
+          });
+          return true;
+        }
+
+        if (!status?.downloading) {
+          this.setUiState({
+            status: 'error',
+            buildSequence: updateInfo.buildSequence,
+            forceUpdate: true,
+            notes: updateInfo.notes,
+            errorMessage: 'تعذر بدء تحميل التحديث، يرجى المحاولة مرة أخرى.',
+          });
+        }
       }
+
       return started;
     } catch (error) {
       console.error('Failed to start native APK update download:', error);
-      this.setUiState({ status: 'idle' });
+      this.setUiState({
+        status: 'error',
+        buildSequence: updateInfo.buildSequence,
+        forceUpdate: true,
+        notes: updateInfo.notes,
+        errorMessage: 'حدث خطأ أثناء تحميل التحديث، يرجى المحاولة مرة أخرى.',
+      });
       return false;
     }
   }
 
-  static installReadyApk(): void {
+  static retryDownload(): void {
+    if (this.activeUpdateInfo) {
+      void this.downloadAndApplyUpdate(this.activeUpdateInfo);
+    }
+  }
+
+  static async installReadyApk(): Promise<void> {
     const bridge = getNativeBridge();
     if (!bridge || typeof bridge.installDownloadedApk !== 'function') return;
 
+    const seq = this.activeBuildSequence ?? this.uiState.buildSequence;
+    if (seq && seq > 0) {
+      this.hasStartedInstallInSession = true;
+      await writeStoredSequence(PENDING_SEQ_KEY, seq);
+    }
+
     const res = String(bridge.installDownloadedApk() || '');
     if (res === 'NEEDS_PERMISSION') {
+      this.hasStartedInstallInSession = false;
       this.waitingForInstallPermission = true;
+      await removeStoredSequence(PENDING_SEQ_KEY);
       this.setUiState({
         ...this.uiState,
         status: 'needs_permission',
-        dismissed: false,
+        forceUpdate: true,
+      });
+      return;
+    }
+
+    if (res === 'MISSING_FILE' || res === 'INVALID_FILE' || res.startsWith('ERROR:')) {
+      this.hasStartedInstallInSession = false;
+      await removeStoredSequence(PENDING_SEQ_KEY);
+      this.setUiState({
+        ...this.uiState,
+        status: 'error',
+        forceUpdate: true,
+        errorMessage: 'ملف التحديث غير صالح أو غير مكتمل، اضغط لإعادة التحميل.',
       });
     }
   }
@@ -318,10 +507,9 @@ export class AppUpdaterService {
     bridge.requestInstallPackagesPermission();
   }
 
-  static dismissNotice(): void {
-    this.setUiState({
-      ...this.uiState,
-      dismissed: true,
-    });
+  static dismissSuccessNotice(): void {
+    if (this.uiState.status === 'update_success') {
+      this.setUiState({ status: 'idle' });
+    }
   }
 }

@@ -1,1 +1,78 @@
-[]
+[
+  {
+    "id": "up_1796841821869_1merrg",
+    "method": "POST",
+    "url": "/api/customers",
+    "body": {
+      "id": "cust-2YTZitirINi12K/Yp9mFINit2LPZitmG",
+      "name": "ليث صدام حسين",
+      "phone": "07861299823",
+      "address": "",
+      "listId": "list_1789987255564_y9e1d",
+      "listName": "ماهر 1",
+      "status": "active",
+      "totalPurchases": 434000,
+      "totalPaid": 269000,
+      "remainingBalance": 165000,
+      "sales_count": 1,
+      "latitude": 31.9803375,
+      "longitude": 44.946584,
+      "location_address": "",
+      "location_updated_at": "2026-10-17T19:16:56.106Z",
+      "notes": ""
+    },
+    "timestamp": 1796841821869,
+    "attempts": 1,
+    "lastAttemptAt": 1796841978242
+  },
+  {
+    "id": "up_1796841832363_9bfzkx",
+    "method": "POST",
+    "url": "/api/customers",
+    "body": {
+      "id": "cust-2LLZh9ix2KfYoSDYrNmB2KfYqiDYrNmI2KfYrw",
+      "name": "زهراء جفات جواد",
+      "phone": "07750001126",
+      "address": "",
+      "listId": "list_1791618798751_j2o66",
+      "listName": "هيثم",
+      "status": "active",
+      "totalPurchases": 980000,
+      "totalPaid": 290000,
+      "remainingBalance": 690000,
+      "sales_count": 1,
+      "latitude": 31.9829403,
+      "longitude": 44.9213836,
+      "location_address": "",
+      "location_updated_at": "2026-11-07T13:19:00.924Z",
+      "notes": ""
+    },
+    "timestamp": 1796841832363,
+    "attempts": 0
+  },
+  {
+    "id": "up_1796841967301_oemud7",
+    "method": "POST",
+    "url": "/api/customers",
+    "body": {
+      "id": "cust-2K3Ys9mK2YYg2YHZhNin2K0g2K3Ys9mG",
+      "name": "حسين فلاح حسن",
+      "phone": "07864582292",
+      "address": "",
+      "listId": "list_1789987255564_y9e1d",
+      "listName": "ماهر 1",
+      "status": "active",
+      "totalPurchases": 1400000,
+      "totalPaid": 60000,
+      "remainingBalance": 1340000,
+      "sales_count": 1,
+      "latitude": 31.9787353,
+      "longitude": 44.945644,
+      "location_address": "موقع تسديد (02-12-2026)",
+      "location_updated_at": "2026-12-02T15:10:26.283Z",
+      "notes": ""
+    },
+    "timestamp": 1796841967301,
+    "attempts": 0
+  }
+]

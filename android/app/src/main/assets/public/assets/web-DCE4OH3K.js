@@ -1,0 +1,1 @@
+import{W as t}from"./index-W2tIh2sI.js";class i extends t{beforeExit(e){throw this.unimplemented("Not implemented on web.")}finish(e){throw this.unimplemented("Not implemented on web.")}}export{i as BackgroundTaskWeb};

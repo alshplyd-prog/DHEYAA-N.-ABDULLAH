@@ -591,15 +591,16 @@ export default function App() {
       if (Network && typeof Network.addListener === 'function') {
         listenerPromise = Network.addListener('networkStatusChange', async (status) => {
           if (status.connected) {
-            if (isUserActivelyTypingOrInputFocused()) return;
-            console.log("عادت الشبكة، جاري المزامنة...");
+            console.log("عادت الشبكة، جاري الرفع والمزامنة الفورية...");
             try {
-              await checkNativeBackgroundPulledSnapshot(false).catch(() => false);
-              await flushPendingQueue();
+              const flushRes = await flushPendingQueue();
+              if (flushRes && typeof flushRes.remaining === 'number') {
+                setPendingCount(flushRes.remaining);
+              }
               if (!isUserActivelyTypingOrInputFocused()) {
-                await silentBackgroundSync();
-                const refreshed = await forceRefreshAllDataFromPostgres();
-                if (refreshed) setSyncError(false);
+                await checkNativeBackgroundPulledSnapshot(false).catch(() => false);
+                const syncRes = await reconcileAllLocalWithDatabase({ force: true, skipFlush: true });
+                if (syncRes?.success) setSyncError(false);
               }
             } catch (e) {}
           }
@@ -631,31 +632,24 @@ export default function App() {
     });
 
     const handleOnline = async () => {
-      if (isUserActivelyTypingOrInputFocused()) return;
       setSyncError(false);
-      if (isOnlinePullInFlightRef.current) return;
+      // Always flush outbound uploads immediately regardless of typing/focus
+      try {
+        const res = await flushPendingQueue();
+        if (res && typeof res.remaining === 'number') {
+          setPendingCount(res.remaining);
+        }
+      } catch (e) {}
+
+      if (isUserActivelyTypingOrInputFocused() || isOnlinePullInFlightRef.current) return;
       isOnlinePullInFlightRef.current = true;
       setIsSyncing(true);
       try {
         await checkNativeBackgroundPulledSnapshot(false).catch(() => false);
         await loadSnapshotFromIndexedDbIfAvailable().catch(() => {});
-        const res = await flushPendingQueue();
-        if (res && typeof res.remaining === 'number') {
-          setPendingCount(res.remaining);
-        }
-        if (res && res.remaining > 0) {
-          await new Promise((r) => setTimeout(r, 800));
-          if (!isUserActivelyTypingOrInputFocused()) {
-            const retryRes = await flushPendingQueue();
-            if (retryRes && typeof retryRes.remaining === 'number') {
-              setPendingCount(retryRes.remaining);
-            }
-          }
-        }
         if (!isUserActivelyTypingOrInputFocused()) {
-          await silentBackgroundSync();
-          const refreshed = await forceRefreshAllDataFromPostgres();
-          if (refreshed) setSyncError(false);
+          const syncRes = await reconcileAllLocalWithDatabase({ force: true, skipFlush: true });
+          if (syncRes?.success) setSyncError(false);
         }
       } catch (e) {
         console.warn('Sync on online notice:', e);
@@ -701,7 +695,7 @@ export default function App() {
     const handleVisibilityChange = () => {
       if (document.visibilityState === 'hidden') {
         handleAppCloseOrHide();
-      } else if (document.visibilityState === 'visible' && !isUserActivelyTypingOrInputFocused()) {
+      } else if (document.visibilityState === 'visible') {
         handleOnline();
       }
     };
@@ -710,7 +704,7 @@ export default function App() {
     window.addEventListener('offline', handleOffline);
     // Note: Do NOT listen to 'focus' on window to prevent interrupting Android keyboard input
     window.addEventListener('pageshow', () => {
-      if (!isUserActivelyTypingOrInputFocused() && !document.hidden) {
+      if (!document.hidden) {
         handleOnline();
       }
     });
@@ -728,12 +722,10 @@ export default function App() {
           event.data.type === 'BACKGROUND_DATA_UPDATED' ||
           event.data.type === 'SYNC_COMPLETE')
       ) {
-        if (!isUserActivelyTypingOrInputFocused()) {
-          if (event.data.type === 'BACKGROUND_DATA_UPDATED') {
-            await loadSnapshotFromIndexedDbIfAvailable().catch(() => {});
-          }
-          handleOnline();
+        if (event.data.type === 'BACKGROUND_DATA_UPDATED' && !isUserActivelyTypingOrInputFocused()) {
+          await loadSnapshotFromIndexedDbIfAvailable().catch(() => {});
         }
+        handleOnline();
       }
     };
     if ('serviceWorker' in navigator) {
@@ -743,7 +735,7 @@ export default function App() {
     // Run 5-day cycle for automatic cleanup of payments older than 1 year and periodic polling
     run5DayPruneAndPollingInspection(false).catch(() => {});
 
-    // Periodic heartbeat (every 15s) to test database connectivity & auto-flush pending queue
+    // Periodic heartbeat (every 15s) to auto-flush pending queue immediately & check server version
     const connectionHeartbeatInterval = setInterval(async () => {
       if (typeof navigator !== 'undefined' && navigator.onLine === false) {
         setSyncError(true);
@@ -751,11 +743,7 @@ export default function App() {
       }
       if (typeof document !== 'undefined' && document.hidden) return;
 
-      // Skip refresh while user is actively typing or an input is focused to guarantee zero input loss
-      if (isUserActivelyTypingOrInputFocused()) {
-        return;
-      }
-
+      // Always flush pending outbound uploads even if user has a search bar or form focused
       const queue = getPendingQueueSync();
       const hasUnsynced = queue.some((i) => i.status !== 'synced');
 
@@ -769,38 +757,39 @@ export default function App() {
             setSyncError(false);
             setIsSyncing(false);
           }
-          if (res && res.flushed > 0) {
-            const ok = await forceRefreshAllDataFromPostgres();
-            if (ok) setSyncError(false);
-          }
         } catch (e) {
           setSyncError(true);
         }
-      } else {
-        // Quick lightweight version verification (unified for Web & APK)
-        try {
-          const res = await fetchWithFallback('/api/sync/version', { method: 'GET', cache: 'no-store' }, 8000).catch(() => null);
-          if (res && res.ok) {
-            setSyncError(false);
-            setIsSyncing(false);
-            const data = await res.json().catch(() => null);
-            if (data && data.syncVersion) {
-              const lastKnownVersion = localStorage.getItem('sami_last_sync_version');
-              if (String(data.syncVersion) !== lastKnownVersion && !isUserActivelyTypingOrInputFocused()) {
-                reconcileAllLocalWithDatabase({ force: false })
-                  .then((syncRes) => {
-                    if (syncRes?.success) {
-                      localStorage.setItem('sami_last_sync_version', String(data.syncVersion));
-                      setSyncError(false);
-                    }
-                  })
-                  .catch(() => {});
-              }
+      }
+
+      // Skip incoming UI cache refresh only while user is actively typing/composing
+      if (isUserActivelyTypingOrInputFocused()) {
+        return;
+      }
+
+      // Quick lightweight version verification (unified for Web & APK)
+      try {
+        const res = await fetchWithFallback('/api/sync/version', { method: 'GET', cache: 'no-store' }, 8000).catch(() => null);
+        if (res && res.ok) {
+          setSyncError(false);
+          setIsSyncing(false);
+          const data = await res.json().catch(() => null);
+          if (data && data.syncVersion) {
+            const lastKnownVersion = localStorage.getItem('sami_last_sync_version');
+            if (String(data.syncVersion) !== lastKnownVersion && !isUserActivelyTypingOrInputFocused()) {
+              reconcileAllLocalWithDatabase({ force: false, skipFlush: true })
+                .then((syncRes) => {
+                  if (syncRes?.success) {
+                    localStorage.setItem('sami_last_sync_version', String(data.syncVersion));
+                    setSyncError(false);
+                  }
+                })
+                .catch(() => {});
             }
           }
-        } catch (e) {
-          // ignore transient health check
         }
+      } catch (e) {
+        // ignore transient health check
       }
     }, 15000);
 
@@ -890,18 +879,21 @@ export default function App() {
       try {
         void AppUpdaterService.silentCheckAndPrepareUpdate('/api/app-update');
       } catch (e) {}
-    }, 3000);
+    }, 500);
 
     const bootSync = async () => {
       try {
         enableForegroundService().catch(() => {});
-        const flushRes = await flushPendingQueue();
+        // Start immediate upload & cached background pull concurrently with single authoritative pull
+        const [flushRes] = await Promise.all([
+          flushPendingQueue().catch(() => ({ flushed: 0, remaining: 0 })),
+          checkNativeBackgroundPulledSnapshot(false).catch(() => false),
+        ]);
         if (flushRes && typeof flushRes.remaining === 'number') {
           setPendingCount(flushRes.remaining);
         }
-        await silentBackgroundSync();
-        const refreshed = await forceRefreshAllDataFromPostgres();
-        if (refreshed) {
+        const syncRes = await reconcileAllLocalWithDatabase({ force: true, skipFlush: true });
+        if (syncRes?.success) {
           setSyncError(false);
           setIsSyncing(false);
         }
@@ -959,6 +951,11 @@ export default function App() {
 
   const handleBackActionRef = useRef<() => 'HANDLED' | 'EXIT_PROMPT' | 'EXIT_APP'>(() => 'EXIT_APP');
   handleBackActionRef.current = (): 'HANDLED' | 'EXIT_PROMPT' | 'EXIT_APP' => {
+    // -1. Block back button completely while a mandatory APK update is active
+    if (AppUpdaterService.isMandatoryBlockingActive()) {
+      return 'HANDLED';
+    }
+
     // 0. Dismiss splash screen if active
     if (showSplash) {
       setShowSplash(false);

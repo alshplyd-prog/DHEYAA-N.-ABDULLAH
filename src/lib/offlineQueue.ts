@@ -307,7 +307,7 @@ export function isImeComposingActive(): boolean {
 export function isUserActivelyTypingOrInputFocused(): boolean {
   if (typeof document === 'undefined') return false;
   if (isImeComposing) return true;
-  if (Date.now() - lastUserInteractionTime < 5000) return true;
+  if (Date.now() - lastUserInteractionTime < 1500) return true;
   if (document.querySelector('[data-typing-protected="true"]')) {
     return true;
   }
@@ -629,25 +629,24 @@ export async function syncToNativeAndroidAsync(queue: PendingAction[], triggerIm
       } else if (typeof bridge.triggerImmediateCloseSync === 'function' && cleanQueue.length > 0) {
         bridge.triggerImmediateCloseSync(jsonStr, serverUrl);
       }
-      if (triggerImmediateService && cleanQueue.length > 0 && typeof bridge.triggerBackgroundSyncNow === 'function' && !isUserActivelyTypingOrInputFocused()) {
-        bridge.triggerBackgroundSyncNow();
-      }
     }
 
-    // 2. Multi-prefix Capacitor Preferences storage (awaited cleanly so reads never see stale data)
-    try {
-      const prefPromises: Promise<any>[] = [
-        Preferences.set({ key: QUEUE_KEY, value: jsonStr }).catch(() => {}),
-        Preferences.set({ key: `CapacitorStorage.${QUEUE_KEY}`, value: jsonStr }).catch(() => {}),
-        Preferences.set({ key: `CapacitorPreferences.${QUEUE_KEY}`, value: jsonStr }).catch(() => {}),
-        Preferences.set({ key: `_cap_${QUEUE_KEY}`, value: jsonStr }).catch(() => {}),
-      ];
-      if (serverUrl) {
-        prefPromises.push(Preferences.set({ key: 'alkarrar_backend_server_url', value: serverUrl }).catch(() => {}));
-        prefPromises.push(Preferences.set({ key: 'CapacitorStorage.alkarrar_backend_server_url', value: serverUrl }).catch(() => {}));
-      }
-      await withTimeout(Promise.allSettled(prefPromises), 1500, null);
-    } catch (e) {}
+    // 2. Multi-prefix Capacitor Preferences storage (only needed on Native APK where Java reads SharedPreferences)
+    if (isNativeOrApkEnvironment()) {
+      try {
+        const prefPromises: Promise<any>[] = [
+          Preferences.set({ key: QUEUE_KEY, value: jsonStr }).catch(() => {}),
+          Preferences.set({ key: `CapacitorStorage.${QUEUE_KEY}`, value: jsonStr }).catch(() => {}),
+          Preferences.set({ key: `CapacitorPreferences.${QUEUE_KEY}`, value: jsonStr }).catch(() => {}),
+          Preferences.set({ key: `_cap_${QUEUE_KEY}`, value: jsonStr }).catch(() => {}),
+        ];
+        if (serverUrl) {
+          prefPromises.push(Preferences.set({ key: 'alkarrar_backend_server_url', value: serverUrl }).catch(() => {}));
+          prefPromises.push(Preferences.set({ key: 'CapacitorStorage.alkarrar_backend_server_url', value: serverUrl }).catch(() => {}));
+        }
+        await withTimeout(Promise.allSettled(prefPromises), 500, null);
+      } catch (e) {}
+    }
   } catch (e) {}
 }
 
@@ -760,16 +759,16 @@ export async function addToPendingQueue(type: string, payload: any): Promise<Pen
     }
   }, 0);
 
-  // 3. Trigger debounced background network flush if online (gives time for saveToPostgres to complete and remove action)
+  // 3. Trigger fast background network flush if online (350ms micro-batch lets immediate REST save complete first)
   if (typeof navigator !== 'undefined' && navigator.onLine) {
     if (bgFlushTimer) clearTimeout(bgFlushTimer);
     bgFlushTimer = setTimeout(() => {
       flushPendingQueue().catch(() => {});
-    }, 1500);
+    }, 350);
   }
 
   // 4. Schedule idle verification re-query so when user stops typing/saving (سكون), it audits matches against server
-  scheduleIdleVerification(600);
+  scheduleIdleVerification(1200);
 
   return action;
 }
@@ -781,25 +780,28 @@ export async function removeFromPendingQueue(id: string): Promise<void> {
   try {
     inMemorySyncedIds.add(id);
     markActionIdsAsPermanentlySynced([id]);
+    let updatedList: PendingAction[] = [];
     try {
       const raw = localStorage.getItem(QUEUE_KEY);
       if (raw) {
         const parsed = JSON.parse(raw);
         if (Array.isArray(parsed)) {
-          const quickFiltered = parsed.filter((item: any) => item && item.id !== id);
-          localStorage.setItem(QUEUE_KEY, JSON.stringify(quickFiltered));
-          notifyQueueListeners(quickFiltered.filter((i: any) => i.status !== 'synced').length, true);
+          updatedList = parsed.filter((item: any) => item && item.id !== id && !inMemorySyncedIds.has(item.id));
+          localStorage.setItem(QUEUE_KEY, JSON.stringify(updatedList));
+          notifyQueueListeners(updatedList.filter((i: any) => i.status !== 'synced').length, true);
         }
       }
     } catch (e) {}
-    await deleteActionFromIndexedDb(id);
-    const queue = await getPendingQueue();
-    const filtered = queue.filter((item) => item.id !== id && !inMemorySyncedIds.has(item.id));
-    const jsonStr = JSON.stringify(filtered);
-    localStorage.setItem(QUEUE_KEY, jsonStr);
-    await syncToNativeAndroidAsync(filtered, false);
-    notifyQueueListeners(filtered.filter((i) => i.status !== 'synced').length, true);
-    notifyServiceWorker();
+
+    // Mirror removals to IndexedDB & native Android without blocking the caller
+    void (async () => {
+      try {
+        await deleteActionFromIndexedDb(id).catch(() => {});
+        const fresh = getPendingQueueSync().filter((item) => item.id !== id && !inMemorySyncedIds.has(item.id));
+        await syncToNativeAndroidAsync(fresh, false).catch(() => {});
+        notifyServiceWorker();
+      } catch (e) {}
+    })();
   } catch (e) {
     console.warn('Failed to remove from pending queue:', e);
   }
@@ -1140,6 +1142,78 @@ async function executeActionViaRestEndpoint(action: PendingAction): Promise<bool
 let isFlushing = false;
 let lastFlushStartTime = 0;
 
+async function getPendingQueueFastForUpload(): Promise<PendingAction[]> {
+  try {
+    // 1. Read synchronous localStorage queue + synchronous native bridge IDs immediately
+    let localActions = getPendingQueueSync();
+    let nativeActions: any[] = [];
+    let nativeSyncedIds: string[] = [];
+
+    try {
+      const bridge =
+        (window as any).AndroidInterface ||
+        (window as any).AndroidPrinter ||
+        (window as any).Android ||
+        (window as any).AndroidBridge;
+      if (bridge && typeof bridge.consumeNativeSyncedIds === 'function') {
+        const rawSynced = bridge.consumeNativeSyncedIds();
+        if (rawSynced && rawSynced.startsWith('[') && rawSynced.endsWith(']')) {
+          const parsedSynced = JSON.parse(rawSynced);
+          if (Array.isArray(parsedSynced)) nativeSyncedIds = parsedSynced.filter(Boolean);
+        }
+      }
+      if (bridge && typeof bridge.getPendingQueueFromNative === 'function') {
+        const rawNative = bridge.getPendingQueueFromNative();
+        if (rawNative && rawNative.startsWith('[') && rawNative.endsWith(']')) {
+          nativeActions = JSON.parse(rawNative);
+        }
+      }
+    } catch (e) {}
+
+    if (nativeSyncedIds.length > 0) {
+      markActionIdsAsPermanentlySynced(nativeSyncedIds);
+      const nativeSyncedSet = new Set(nativeSyncedIds);
+      localActions = localActions.filter((a) => !nativeSyncedSet.has(a.id));
+    }
+
+    // Only check IndexedDB if localStorage & native are empty or on a tight 350ms budget
+    const idbActions = await withTimeout(getActionsFromIndexedDb(), 350, [] as PendingAction[]);
+    const permSet = getPermanentlySyncedIds();
+    const dedup = new Map<string, PendingAction>();
+    const now = Date.now();
+
+    const addItem = (item: any) => {
+      if (!item || !item.id) return;
+      if (permSet.has(item.id) || inMemorySyncedIds.has(item.id) || item.status === 'synced') return;
+      if (isPoisonPillOrInvalidAction(item)) return;
+      const entityId = item.payload?.id || (typeof item.payload === 'string' ? item.payload : item.id);
+      const key = entityId ? `${item.type || 'ACTION'}:${entityId}` : item.id;
+      const existing = dedup.get(key);
+      if (!existing || Number(item.timestamp || 0) > Number(existing.timestamp || 0)) {
+        dedup.set(key, {
+          id: item.id,
+          type: item.type,
+          payload: item.payload,
+          timestamp: Number(item.timestamp) || now,
+          status: (item.status === 'syncing' && item.lastAttemptAt && now - item.lastAttemptAt < 10000 ? 'syncing' : 'pending') as ActionStatus,
+          retryCount: Number(item.retryCount) || 0,
+          error: item.error || null,
+          syncedAt: item.syncedAt || null,
+          lastAttemptAt: item.lastAttemptAt || null,
+        });
+      }
+    };
+
+    idbActions.forEach(addItem);
+    nativeActions.forEach(addItem);
+    localActions.forEach(addItem);
+
+    return Array.from(dedup.values()).sort((a, b) => Number(a.timestamp || 0) - Number(b.timestamp || 0));
+  } catch {
+    return getPendingQueueSync();
+  }
+}
+
 /**
  * Flush all pending offline actions using explicit transaction states (pending -> syncing -> synced)
  * with reliable multi-path upload (REST Batch + Individual REST Endpoints) and per-record verification.
@@ -1147,31 +1221,33 @@ let lastFlushStartTime = 0;
 export async function flushPendingQueue(): Promise<{ flushed: number; remaining: number }> {
   const now = Date.now();
   if (isFlushing) {
-    // Watchdog check: If flushing has been active for more than 20 seconds, force-reset the lock to prevent deadlock
-    if (now - lastFlushStartTime < 20000) {
+    // Watchdog check: If flushing has been active for more than 15 seconds, force-reset the lock to prevent deadlock
+    if (now - lastFlushStartTime < 15000) {
       const q = getPendingQueueSync();
       return { flushed: 0, remaining: q.filter((i) => i.status !== 'synced').length };
     }
-    console.warn('[Offline Sync Engine] Previous flush lock timed out (>20s). Resetting lock to unfreeze sync.');
+    console.warn('[Offline Sync Engine] Previous flush lock timed out (>15s). Resetting lock to unfreeze sync.');
     isFlushing = false;
   }
 
   isFlushing = true;
   lastFlushStartTime = Date.now();
   const verifiedSyncedIds: string[] = [];
+  let activeRemaining = 0;
 
   try {
-    const queue = await getPendingQueue();
+    const queue = await getPendingQueueFastForUpload();
 
     // 1. Select ALL un-synced actions (both 'pending' and recovering 'syncing' items)
     const actionsToSync = queue.filter((item) => item.status !== 'synced');
 
     if (actionsToSync.length === 0) {
       isFlushing = false;
+      notifyQueueListeners(0);
       return { flushed: 0, remaining: 0 };
     }
 
-    console.log(`[Offline Sync Engine] Initiating upload for ${actionsToSync.length} offline actions...`);
+    console.log(`[Offline Sync Engine] Initiating immediate upload for ${actionsToSync.length} offline actions...`);
 
     const timestampNow = Date.now();
     // 2. Mark candidate actions as 'syncing' and save synchronously to memory/localStorage immediately
@@ -1180,13 +1256,11 @@ export async function flushPendingQueue(): Promise<{ flushed: number; remaining:
       action.lastAttemptAt = timestampNow;
     }
     localStorage.setItem(QUEUE_KEY, JSON.stringify(queue));
-    // Save to IndexedDB asynchronously in background without blocking immediate batch network fetch
-    actionsToSync.forEach((a) => saveActionToIndexedDb(a).catch(() => {}));
 
-    // 3. Path A: Send Batch Request to /api/sync/batch in chunks of 40 (with 25s timeout for Hostinger RTT)
+    // 3. Path A: Send Batch Request to /api/sync/batch in chunks of 50 immediately
     let processedIdsFromBatch: string[] = [];
     let lastBatchErrorMsg: string | null = null;
-    const BATCH_CHUNK = 40;
+    const BATCH_CHUNK = 50;
     for (let b = 0; b < actionsToSync.length; b += BATCH_CHUNK) {
       const batchSlice = actionsToSync.slice(b, b + BATCH_CHUNK);
       try {
@@ -1197,7 +1271,7 @@ export async function flushPendingQueue(): Promise<{ flushed: number; remaining:
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ actions: batchSlice }),
           },
-          25000
+          20000
         );
 
         if (response && response.ok && response.status >= 200 && response.status < 300) {
@@ -1230,21 +1304,16 @@ export async function flushPendingQueue(): Promise<{ flushed: number; remaining:
     const batchConfirmedSet = new Set(processedIdsFromBatch);
     const pendingFallbackActions: PendingAction[] = [];
 
-    // 4. Process batch confirmed items immediately in parallel
-    const deletePromises: Promise<void>[] = [];
+    // 4. Collect batch confirmed items immediately
     for (const action of actionsToSync) {
       if (batchConfirmedSet.has(action.id)) {
         action.status = 'synced';
         action.syncedAt = Date.now();
         action.error = null;
         verifiedSyncedIds.push(action.id);
-        deletePromises.push(deleteActionFromIndexedDb(action.id).catch(() => {}));
       } else {
         pendingFallbackActions.push(action);
       }
-    }
-    if (deletePromises.length > 0) {
-      await Promise.all(deletePromises);
     }
 
     // 5. Fallback path for unconfirmed actions (parallel chunks of 6)
@@ -1260,7 +1329,6 @@ export async function flushPendingQueue(): Promise<{ flushed: number; remaining:
               action.syncedAt = Date.now();
               action.error = null;
               verifiedSyncedIds.push(action.id);
-              await deleteActionFromIndexedDb(action.id).catch(() => {});
               return;
             }
 
@@ -1268,14 +1336,12 @@ export async function flushPendingQueue(): Promise<{ flushed: number; remaining:
             action.status = 'pending';
             action.retryCount = (action.retryCount || 0) + 1;
             action.error = lastBatchErrorMsg || 'بانتظار الاتصال بسيرفر هوستنجر';
-            await saveActionToIndexedDb(action).catch(() => {});
           })
         );
       }
     }
 
     // 5.5. Reconcile any still-unconfirmed actions against server state (/api/sync/verify-match)
-    // so items whose records ALREADY exist on PostgreSQL (or were deleted on server) are purged cleanly
     const stillUnverified = pendingFallbackActions.filter((a) => !verifiedSyncedIds.includes(a.id));
     if (stillUnverified.length > 0) {
       try {
@@ -1315,7 +1381,7 @@ export async function flushPendingQueue(): Promise<{ flushed: number; remaining:
               employeeIds,
             }),
           },
-          10000
+          8000
         ).catch(() => null);
 
         if (vRes && vRes.ok) {
@@ -1359,7 +1425,6 @@ export async function flushPendingQueue(): Promise<{ flushed: number; remaining:
                 a.syncedAt = Date.now();
                 a.error = null;
                 verifiedSyncedIds.push(a.id);
-                await deleteActionFromIndexedDb(a.id).catch(() => {});
               }
             }
           }
@@ -1367,37 +1432,33 @@ export async function flushPendingQueue(): Promise<{ flushed: number; remaining:
       } catch (verifyErr) {}
     }
 
-    // 6. Clean up synced items and update global snapshot without dropping any actions added during sync
+    // 6. Clean up synced items synchronously in localStorage/memory WITHOUT blocking on IndexedDB/Preferences
     const verifiedSet = new Set(verifiedSyncedIds);
     const verifiedEntityIds = new Set<string>();
     for (const act of actionsToSync) {
       if (verifiedSet.has(act.id)) {
+        inMemorySyncedIds.add(act.id);
         const eid = typeof act.payload === 'string' ? act.payload : act.payload?.id;
         if (eid) verifiedEntityIds.add(String(eid));
       }
     }
     markActionIdsAsPermanentlySynced(verifiedSyncedIds);
 
-    // Also delete verified items from IndexedDB
-    for (const vid of verifiedSyncedIds) {
-      await deleteActionFromIndexedDb(vid).catch(() => {});
+    // Re-read synchronous localStorage queue so any items added mid-flight are preserved
+    const latestSyncList = getPendingQueueSync();
+    const permSetAfter = getPermanentlySyncedIds();
+    const mergedAfterMap = new Map<string, PendingAction>();
+    for (const item of [...queue, ...latestSyncList]) {
+      if (!item || !item.id) continue;
+      if (verifiedSet.has(item.id) || inMemorySyncedIds.has(item.id) || permSetAfter.has(item.id) || item.status === 'synced') {
+        continue;
+      }
+      mergedAfterMap.set(item.id, item.status === 'syncing' ? { ...item, status: 'pending' as const } : item);
     }
-
-    const freshQueue = await getPendingQueue();
-    const remainingQueue = freshQueue
-      .filter((item) => !verifiedSet.has(item.id) && !inMemorySyncedIds.has(item.id) && item.status !== 'synced')
-      .map((item) => {
-        if (item.status === 'syncing') {
-          return { ...item, status: 'pending' as const };
-        }
-        return item;
-      });
-    const jsonStr = JSON.stringify(remainingQueue);
-    localStorage.setItem(QUEUE_KEY, jsonStr);
-    await syncToNativeAndroidAsync(remainingQueue, false);
-
-    await syncQueueToIndexedDb(remainingQueue);
-    notifyQueueListeners(remainingQueue.length, true);
+    const remainingQueue = Array.from(mergedAfterMap.values()).sort((a, b) => Number(a.timestamp || 0) - Number(b.timestamp || 0));
+    localStorage.setItem(QUEUE_KEY, JSON.stringify(remainingQueue));
+    activeRemaining = remainingQueue.length;
+    notifyQueueListeners(activeRemaining, true);
 
     if (verifiedSyncedIds.length > 0) {
       console.log(`[Offline Sync Engine] Successfully synchronized & uploaded ${verifiedSyncedIds.length} records.`);
@@ -1428,24 +1489,28 @@ export async function flushPendingQueue(): Promise<{ flushed: number; remaining:
       notifySyncSuccessListeners();
     }
 
+    // Mirror queue cleanup to IndexedDB & Native Android asynchronously so flush returns immediately
+    void (async () => {
+      try {
+        await syncToNativeAndroidAsync(remainingQueue, false).catch(() => {});
+        await syncQueueToIndexedDb(remainingQueue).catch(() => {});
+      } catch (e) {}
+    })();
+
     // If there are still un-synced items and we made progress, trigger immediate follow-up flush
     if (remainingQueue.length > 0 && verifiedSyncedIds.length > 0) {
       setTimeout(() => {
         flushPendingQueue().catch(() => {});
-      }, 400);
+      }, 200);
     }
   } catch (err) {
     console.warn('[Offline Sync Engine] Flush queue exception:', err);
+    activeRemaining = getPendingQueueSync().filter((i) => i.status !== 'synced').length;
+    notifyQueueListeners(activeRemaining, true);
   } finally {
     isFlushing = false;
   }
 
-  const finalQueue = await getPendingQueue();
-  const permSet = getPermanentlySyncedIds();
-  const verifiedSet = new Set(verifiedSyncedIds);
-  const activeRemainingList = finalQueue.filter((i) => i.status !== 'synced' && !verifiedSet.has(i.id) && !permSet.has(i.id) && !inMemorySyncedIds.has(i.id));
-  const activeRemaining = activeRemainingList.length;
-  notifyQueueListeners(activeRemaining, true);
   return { flushed: verifiedSyncedIds.length, remaining: activeRemaining };
 }
 
@@ -1686,40 +1751,38 @@ export function scheduleIdleVerification(delayMs = 1200) {
 export function triggerImmediateSync(callback?: () => Promise<void>) {
   if (onlineDebounceTimer) clearTimeout(onlineDebounceTimer);
   onlineDebounceTimer = setTimeout(async () => {
-    // Never run background syncs or re-renders while the user is typing, composing Arabic text, or filling a protected form
-    if (isUserActivelyTypingOrInputFocused()) {
-      triggerImmediateSync(callback);
-      return;
-    }
     try {
+      // ALWAYS flush pending outbound uploads immediately regardless of typing/focus
       const res = await flushPendingQueue();
+      // Only pause incoming cache pulls while actively typing/composing to avoid clearing form inputs
       if (!isUserActivelyTypingOrInputFocused()) {
         await checkNativeBackgroundPulledSnapshot(false).catch(() => false);
-        reconcileAllLocalWithDatabase().catch(() => {});
+        reconcileAllLocalWithDatabase({ skipFlush: true }).catch(() => {});
         if (callback) {
           await callback().catch(() => {});
         }
         if (globalSyncCallback) {
           await globalSyncCallback().catch(() => {});
         }
+      } else {
+        setTimeout(() => {
+          if (!isUserActivelyTypingOrInputFocused()) {
+            checkNativeBackgroundPulledSnapshot(false).catch(() => false);
+            reconcileAllLocalWithDatabase({ skipFlush: true }).catch(() => {});
+          }
+        }, 1600);
       }
       return res;
     } catch (e) {
       console.warn('Trigger immediate sync error:', e);
     }
-  }, isUserActivelyTypingOrInputFocused() ? 2500 : 180);
+  }, 80);
 }
 
 // Automatic network reconnection and lifecycle handlers
 if (typeof window !== 'undefined') {
   (window as any).alkarrarFlushQueue = () => {
-    sendBeaconOnExit();
-    const res = flushPendingQueue();
-    if (!isUserActivelyTypingOrInputFocused()) {
-      checkNativeBackgroundPulledSnapshot(false).catch(() => false);
-      reconcileAllLocalWithDatabase({ force: false }).catch(() => {});
-    }
-    return res;
+    return flushPendingQueue();
   };
   (window as any).alkarrarSendBeacon = sendBeaconOnExit;
   (window as any).alkarrarOnSyncSuccess = () => {
@@ -2153,16 +2216,16 @@ export function initBackgroundSync(syncCallback?: () => Promise<void>) {
       }).catch(() => {});
     }
 
-    // 3. Setup Lightweight Periodic Sync Check (every 20s when active)
-    const SYNC_INTERVAL_MS = 20 * 1000;
+    // 3. Setup Lightweight Periodic Sync Check (every 15s when active)
+    const SYNC_INTERVAL_MS = 15 * 1000;
     setInterval(async () => {
       if (typeof document !== 'undefined' && document.hidden) return;
-      if (isUserActivelyTypingOrInputFocused()) return;
       const queue = getPendingQueueSync();
       const hasUnsynced = queue.some((i) => i.status !== 'synced');
       if (hasUnsynced && !isFlushing) {
         flushPendingQueue().catch(() => {});
       }
+      if (isUserActivelyTypingOrInputFocused()) return;
       // Check if native background sync pulled a newer snapshot while app was paused/closed
       try {
         const lastAppliedInMem = getLastAppliedPullTsInMemory();
@@ -2190,41 +2253,6 @@ export function initBackgroundSync(syncCallback?: () => Promise<void>) {
         }
       } catch (e) {}
     }, SYNC_INTERVAL_MS);
-
-    // 4. Setup Network Status Change Listener for Instant Automatic Sync
-    try {
-      if (Network && typeof Network.addListener === 'function') {
-        Network.addListener('networkStatusChange', (status) => {
-          console.log('[Network Status Change] Connected:', status.connected, status.connectionType);
-          if (status.connected) {
-            triggerImmediateSync();
-          }
-        }).catch(() => {});
-      }
-    } catch (netErr) {}
-
-    // 5. Setup Robust Browser Visibility & Online Listeners for Background Monitoring
-    try {
-      if (typeof document !== 'undefined') {
-        document.addEventListener('visibilitychange', () => {
-          if (document.visibilityState === 'visible') {
-            console.log('[Background Monitoring] App became visible. Triggering immediate sync...');
-            triggerImmediateSync();
-          } else {
-            console.log('[Background Monitoring] App hidden. Flushing pending queue...');
-            flushPendingQueue().catch(() => {});
-          }
-        });
-      }
-      if (typeof window !== 'undefined') {
-        window.addEventListener('online', () => {
-          console.log('[Background Monitoring] Network online detected. Triggering immediate sync...');
-          triggerImmediateSync();
-        });
-      }
-    } catch (bgMonErr) {
-      console.warn('Background monitoring listener error:', bgMonErr);
-    }
   } catch (e) {
     console.warn('Capacitor App change listener not supported on current platform:', e);
   }
@@ -2375,8 +2403,10 @@ function startWorkerKeepAlive(): void {
     globalKeepAliveWorker = new Worker(workerUrl);
     globalKeepAliveWorker.onmessage = (e) => {
       if (e.data === 'TICK') {
-        if (isUserActivelyTypingOrInputFocused()) return;
-        flushPendingQueue().catch(() => {});
+        const q = getPendingQueueSync();
+        if (q.some((i) => i.status !== 'synced')) {
+          flushPendingQueue().catch(() => {});
+        }
       }
     };
     globalKeepAliveWorker.postMessage('start');

@@ -188,7 +188,7 @@ public class MainActivity extends BridgeActivity {
         ForegroundSyncService.setAppUiForeground(true);
         setupWebViewInterface();
         triggerWebPullRefresh();
-        triggerWebSync();
+        triggerWebSync(false);
         try {
             ForegroundSyncService.startSyncService(this);
         } catch (Throwable ignored) {}
@@ -199,9 +199,9 @@ public class MainActivity extends BridgeActivity {
     public void onPause() {
         ForegroundSyncService.setAppUiForeground(false);
         super.onPause();
-        triggerWebSync();
+        triggerWebSync(true);
         try {
-            ForegroundSyncService.triggerSyncNow(this);
+            ForegroundSyncService.triggerUploadOnlyNow(this);
             SyncWorker.enqueueImmediateWork(this);
             SyncWorker.enqueuePeriodicWork(this);
         } catch (Throwable ignored) {}
@@ -211,9 +211,9 @@ public class MainActivity extends BridgeActivity {
     public void onStop() {
         ForegroundSyncService.setAppUiForeground(false);
         super.onStop();
-        triggerWebSync();
+        triggerWebSync(true);
         try {
-            ForegroundSyncService.triggerSyncNow(this);
+            ForegroundSyncService.triggerUploadOnlyNow(this);
             SyncWorker.enqueueImmediateWork(this);
             SyncWorker.enqueuePeriodicWork(this);
         } catch (Throwable ignored) {}
@@ -222,9 +222,9 @@ public class MainActivity extends BridgeActivity {
     @Override
     public void onDestroy() {
         ForegroundSyncService.setAppUiForeground(false);
-        triggerWebSync();
+        triggerWebSync(true);
         try {
-            ForegroundSyncService.triggerSyncNow(this);
+            ForegroundSyncService.triggerUploadOnlyNow(this);
             SyncWorker.enqueueImmediateWork(this);
             SyncWorker.enqueuePeriodicWork(this);
         } catch (Throwable ignored) {}
@@ -258,6 +258,10 @@ public class MainActivity extends BridgeActivity {
     }
 
     private void triggerWebSync() {
+        triggerWebSync(true);
+    }
+
+    private void triggerWebSync(final boolean sendBeaconFirst) {
         try {
             if (getBridge() != null && getBridge().getWebView() != null) {
                 runOnUiThread(new Runnable() {
@@ -266,11 +270,15 @@ public class MainActivity extends BridgeActivity {
                         try {
                             WebView webView = getBridge().getWebView();
                             if (webView != null) {
-                                webView.evaluateJavascript(
-                                    "if (typeof window !== 'undefined') {" +
-                                    "  try { if (typeof window.alkarrarSendBeacon === 'function') { window.alkarrarSendBeacon(); } } catch (e) {}" +
-                                    "  try { if (typeof window.alkarrarFlushQueue === 'function') { window.alkarrarFlushQueue(); } } catch (e) {}" +
-                                    "}", null);
+                                String script = sendBeaconFirst
+                                    ? "if (typeof window !== 'undefined') {" +
+                                      "  try { if (typeof window.alkarrarSendBeacon === 'function') { window.alkarrarSendBeacon(); } } catch (e) {}" +
+                                      "  try { if (typeof window.alkarrarFlushQueue === 'function') { window.alkarrarFlushQueue(); } } catch (e) {}" +
+                                      "}"
+                                    : "if (typeof window !== 'undefined') {" +
+                                      "  try { if (typeof window.alkarrarFlushQueue === 'function') { window.alkarrarFlushQueue(); } } catch (e) {}" +
+                                      "}";
+                                webView.evaluateJavascript(script, null);
                             }
                         } catch (Throwable ignored) {}
                     }
@@ -985,7 +993,7 @@ public class MainActivity extends BridgeActivity {
         @JavascriptInterface
         public void triggerBackgroundSyncNow() {
             try {
-                ForegroundSyncService.triggerSyncNow(MainActivity.this);
+                ForegroundSyncService.triggerUploadOnlyNow(MainActivity.this);
                 SyncWorker.enqueueImmediateWork(MainActivity.this);
             } catch (Throwable e) {
                 Log.w(TAG, "Error in triggerBackgroundSyncNow: " + e.getMessage());
@@ -998,16 +1006,8 @@ public class MainActivity extends BridgeActivity {
                 if (queueJson != null && !queueJson.trim().isEmpty()) {
                     ForegroundSyncService.persistPendingQueueFromWeb(MainActivity.this, queueJson, serverUrl);
                 }
-                ForegroundSyncService.triggerSyncNow(MainActivity.this);
+                ForegroundSyncService.triggerUploadOnlyNow(MainActivity.this);
                 SyncWorker.enqueueImmediateWork(MainActivity.this);
-                new Thread(new Runnable() {
-                    @Override
-                    public void run() {
-                        try {
-                            ForegroundSyncService.performNativeStorageSync(MainActivity.this);
-                        } catch (Throwable ignored) {}
-                    }
-                }).start();
             } catch (Throwable e) {
                 Log.w(TAG, "Error in triggerImmediateCloseSync: " + e.getMessage());
             }
@@ -1815,6 +1815,26 @@ public class MainActivity extends BridgeActivity {
         }
 
         @JavascriptInterface
+        public void clearDownloadedApk() {
+            try {
+                SharedPreferences prefs = getSharedPreferences(UPDATER_PREFS_NAME, Context.MODE_PRIVATE);
+                prefs.edit()
+                    .remove(KEY_DOWNLOADED_APK_PATH)
+                    .remove(KEY_DOWNLOADED_APK_VERSION)
+                    .apply();
+                File updatesDir = getApkUpdatesDir();
+                File[] files = updatesDir.listFiles();
+                if (files != null) {
+                    for (File f : files) {
+                        if (f != null && f.isFile()) {
+                            f.delete();
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {}
+        }
+
+        @JavascriptInterface
         public boolean downloadAndInstallApkUpdate(final String downloadUrl, final String version) {
             if (downloadUrl == null || (!downloadUrl.startsWith("http://") && !downloadUrl.startsWith("https://"))) {
                 return false;
@@ -2011,21 +2031,13 @@ public class MainActivity extends BridgeActivity {
             PrinterJavascriptInterface helper = new PrinterJavascriptInterface();
             if (canInstall) {
                 helper.showNotificationWithTag(
-                    "تحديث جديد جاهز (v" + version + ")",
-                    "تم تحميل التحديث بنجاح، اضغط لتثبيت الإصدار الجديد",
+                    "تحديث إجباري جاهز للتثبيت",
+                    "تم تحميل التحديث بنجاح، اضغط على تثبيت التحديث الآن لإكمال التحديث",
                     "apk_update_" + version
                 );
-                runOnUiThread(new Runnable() {
-                    @Override
-                    public void run() {
-                        try {
-                            new PrinterJavascriptInterface().installDownloadedApk();
-                        } catch (Throwable ignored) {}
-                    }
-                });
             } else {
                 helper.showNotificationWithTag(
-                    "يتوفر تحديث جديد (v" + version + ")",
+                    "يتوفر تحديث إجباري جديد",
                     "يرجى السماح بصلاحية التثبيت من مصادر غير معروفة لإكمال التحديث",
                     "apk_update_perm_" + version
                 );

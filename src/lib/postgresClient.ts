@@ -194,7 +194,7 @@ export function notifySubscribersRefresh() {
         // ignore
       }
     });
-  }, isUserActivelyTypingOrInputFocused() ? 1800 : 120);
+  }, isUserActivelyTypingOrInputFocused() ? 500 : 100);
 }
 
 // Auto-trigger subscriber refresh whenever offline queue successfully flushes to server
@@ -2413,30 +2413,44 @@ export function resetServerSyncVersionCache() {
   cachedServerSyncVersion = null;
 }
 
+// Coalescing locks so overlapping startup/reconnect/visibility syncs share one single network round-trip
+let inFlightReconcile: Promise<{ success: boolean; totalInserted: number; message: string }> | null = null;
+let inFlightForceRefresh: Promise<boolean> | null = null;
+
 // Reconcile and audit all client local datasets against PostgreSQL to ensure 0 missing records
 export async function reconcileAllLocalWithDatabase(options?: {
   force?: boolean;
   forcePushAll?: boolean;
+  skipFlush?: boolean;
 }): Promise<{ success: boolean; totalInserted: number; message: string }> {
+  if (inFlightReconcile && !options?.forcePushAll) {
+    return inFlightReconcile;
+  }
+
+  const run = async (): Promise<{ success: boolean; totalInserted: number; message: string }> => {
   try {
     // Skip non-forced reconciliation if user is currently typing/composing or has an input/form focused
     if (!options?.force && isUserActivelyTypingOrInputFocused()) {
       return { success: true, totalInserted: 0, message: 'مؤجل أثناء الكتابة' };
     }
     if (isImeComposingActive()) {
-      await new Promise((resolve) => setTimeout(resolve, 300));
+      await new Promise((resolve) => setTimeout(resolve, 250));
     }
 
-    // 0. Audit local cache and ensure any offline payments/contracts are queued
-    try {
-      await auditAndRequeueUnsyncedPayments();
-      await auditAndRequeueUnsyncedContracts();
-    } catch (e) {}
+    if (!options?.skipFlush) {
+      // 0. Audit local cache in parallel and ensure any offline payments/contracts are queued
+      try {
+        await Promise.all([
+          auditAndRequeueUnsyncedPayments().catch(() => 0),
+          auditAndRequeueUnsyncedContracts().catch(() => 0),
+        ]);
+      } catch (e) {}
 
-    // 1. Flush any pending offline queue first
-    try {
-      await flushPendingQueue();
-    } catch (e) {}
+      // 1. Flush any pending offline queue first
+      try {
+        await flushPendingQueue();
+      } catch (e) {}
+    }
 
     // 1.2. Lightweight version check: ONLY if not forced (commit version ONLY after data pull succeeds!)
     let incomingSyncVersion: number | string | null = null;
@@ -2628,7 +2642,7 @@ export async function reconcileAllLocalWithDatabase(options?: {
     }
 
     // Fallback: Individual batched endpoint refresh (reliable on Hostinger & mobile networks)
-    const refreshed = await forceRefreshAllDataFromPostgres();
+    const refreshed = await forceRefreshAllDataFromPostgres({ skipFlush: true });
     if (refreshed) {
       if (incomingSyncVersion !== null) {
         cachedServerSyncVersion = incomingSyncVersion;
@@ -2651,6 +2665,15 @@ export async function reconcileAllLocalWithDatabase(options?: {
   } catch (e: any) {
     return { success: false, totalInserted: 0, message: e.message || 'خطأ أثناء المطابقة' };
   }
+  };
+
+  if (options?.forcePushAll) {
+    return run();
+  }
+  inFlightReconcile = run().finally(() => {
+    inFlightReconcile = null;
+  });
+  return inFlightReconcile;
 }
 
 /**
@@ -2913,10 +2936,10 @@ export function triggerImmediateDataSync() {
 
 function scheduleUnifiedDataSync(delayMs = 50) {
   if (unifiedDebounceTimer) clearTimeout(unifiedDebounceTimer);
-  const effectiveDelay = isUserActivelyTypingOrInputFocused() ? Math.max(delayMs, 2000) : delayMs;
+  const effectiveDelay = isUserActivelyTypingOrInputFocused() ? Math.max(delayMs, 600) : delayMs;
   unifiedDebounceTimer = setTimeout(() => {
     if (isUserActivelyTypingOrInputFocused()) {
-      scheduleUnifiedDataSync(2000);
+      scheduleUnifiedDataSync(600);
       return;
     }
     reconcileAllLocalWithDatabase().catch(() => {});
@@ -5063,13 +5086,15 @@ export const syncAllEmployeesDebtBalances = async (..._args: any[]) => {
 
 let lastSilentSyncAt = 0;
 
-export const silentBackgroundSync = async (..._args: any[]) => {
+export const silentBackgroundSync = async (options?: { skipFlush?: boolean; force?: boolean }) => {
   try {
-    await flushPendingQueue();
-    if (!isUserActivelyTypingOrInputFocused() && Date.now() - lastSilentSyncAt > 4000) {
+    if (!options?.skipFlush) {
+      await flushPendingQueue();
+    }
+    if (!isUserActivelyTypingOrInputFocused() && (options?.force || Date.now() - lastSilentSyncAt > 4000)) {
       lastSilentSyncAt = Date.now();
       await checkNativeBackgroundPulledSnapshot(false).catch(() => false);
-      await reconcileAllLocalWithDatabase({ force: false }).catch(() => null);
+      await reconcileAllLocalWithDatabase({ force: options?.force ?? false, skipFlush: true }).catch(() => null);
     }
   } catch (e) {
     console.warn('silentBackgroundSync queue flush error:', e);
@@ -5078,15 +5103,24 @@ export const silentBackgroundSync = async (..._args: any[]) => {
   }
 };
 
-export async function forceRefreshAllDataFromPostgres(): Promise<boolean> {
+export async function forceRefreshAllDataFromPostgres(options?: { skipFlush?: boolean }): Promise<boolean> {
+  if (inFlightForceRefresh) {
+    return inFlightForceRefresh;
+  }
+
+  const runRefresh = async (): Promise<boolean> => {
   try {
-    // 1. Audit and flush any pending offline queue first to guarantee all offline additions are saved in Postgres
-    try {
-      await auditAndRequeueUnsyncedPayments();
-      await auditAndRequeueUnsyncedContracts();
-      await flushPendingQueue();
-    } catch (flushErr) {
-      console.warn('Pre-refresh flush note:', flushErr);
+    // 1. Audit and flush any pending offline queue first (unless caller already flushed)
+    if (!options?.skipFlush) {
+      try {
+        await Promise.all([
+          auditAndRequeueUnsyncedPayments().catch(() => 0),
+          auditAndRequeueUnsyncedContracts().catch(() => 0),
+        ]);
+        await flushPendingQueue();
+      } catch (flushErr) {
+        console.warn('Pre-refresh flush note:', flushErr);
+      }
     }
 
     // Try atomic full sync endpoint first unless in cooldown after timeout
@@ -5239,6 +5273,12 @@ export async function forceRefreshAllDataFromPostgres(): Promise<boolean> {
     console.warn('Force refresh error:', e);
     return false;
   }
+  };
+
+  inFlightForceRefresh = runRefresh().finally(() => {
+    inFlightForceRefresh = null;
+  });
+  return inFlightForceRefresh;
 }
 
 export const deleteAllCustomersAndPayments = async () => {
