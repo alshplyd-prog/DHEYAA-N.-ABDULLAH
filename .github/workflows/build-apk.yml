@@ -23,7 +23,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          node-version: '22'
 
       - name: Install dependencies
         run: npm install --legacy-peer-deps
@@ -39,7 +39,12 @@ jobs:
           chmod +x gradlew
           ./gradlew assembleDebug
 
-      - name: Upload APK and update OTA manifest
+      - name: Verify APK exists
+        if: success()
+        run: test -f android/app/build/outputs/apk/debug/app-debug.apk
+
+      - name: Ensure updates directory exists on VPS
+        if: success()
         uses: appleboy/ssh-action@v1.0.3
         with:
           host: ${{ secrets.VPS_HOST }}
@@ -49,6 +54,7 @@ jobs:
             mkdir -p /var/www/alkarrar-app/updates
 
       - name: Copy APK to VPS
+        if: success()
         uses: appleboy/scp-action@v0.1.7
         with:
           host: ${{ secrets.VPS_HOST }}
@@ -59,6 +65,7 @@ jobs:
           strip_components: 7
 
       - name: Update latest.json with sequential buildSequence
+        if: success()
         uses: appleboy/ssh-action@v1.0.3
         with:
           host: ${{ secrets.VPS_HOST }}
