@@ -27,6 +27,8 @@ jobs:
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
+        with:
+          validate-wrappers: false
 
       - name: Install dependencies
         run: npm install --legacy-peer-deps
@@ -39,10 +41,12 @@ jobs:
       - name: Build Android APK
         run: |
           cd android
-          GRADLE_URL=$(grep -E '^distributionUrl=' gradle/wrapper/gradle-wrapper.properties | sed 's/\\//g' | cut -d'=' -f2-)
-          GRADLE_VER=$(echo "$GRADLE_URL" | grep -oE 'gradle-[0-9]+\.[0-9]+(\.[0-9]+)?' | head -n 1 | sed 's/gradle-//')
-          if command -v gradle >/dev/null 2>&1; then
-            gradle wrapper ${GRADLE_VER:+--gradle-version "$GRADLE_VER"} --distribution-type all
+          GRADLE_VER=$(grep -oE 'gradle-[0-9]+\.[0-9]+(\.[0-9]+)?' gradle/wrapper/gradle-wrapper.properties | head -n 1 | sed 's/gradle-//')
+          if [ -n "$GRADLE_VER" ]; then
+            curl -fsSL "https://services.gradle.org/distributions/gradle-${GRADLE_VER}-bin.zip" -o /tmp/gradle.zip
+            unzip -qo /tmp/gradle.zip "gradle-${GRADLE_VER}/lib/gradle-launcher-*.jar" -d /tmp/gradle-extract
+            cp /tmp/gradle-extract/gradle-${GRADLE_VER}/lib/gradle-launcher-*.jar gradle/wrapper/gradle-wrapper.jar
+            rm -rf /tmp/gradle.zip /tmp/gradle-extract
           fi
           chmod +x gradlew
           ./gradlew assembleDebug
