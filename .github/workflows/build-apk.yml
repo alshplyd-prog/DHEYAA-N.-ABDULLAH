@@ -25,6 +25,9 @@ jobs:
         with:
           node-version: '22'
 
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
       - name: Install dependencies
         run: npm install --legacy-peer-deps
 
@@ -38,8 +41,8 @@ jobs:
           cd android
           GRADLE_URL=$(grep -E '^distributionUrl=' gradle/wrapper/gradle-wrapper.properties | sed 's/\\//g' | cut -d'=' -f2-)
           GRADLE_VER=$(echo "$GRADLE_URL" | grep -oE 'gradle-[0-9]+\.[0-9]+(\.[0-9]+)?' | head -n 1 | sed 's/gradle-//')
-          if [ -n "$GRADLE_VER" ]; then
-            curl -fsSL "https://raw.githubusercontent.com/gradle/gradle/v${GRADLE_VER}/gradle/wrapper/gradle-wrapper.jar" -o gradle/wrapper/gradle-wrapper.jar || true
+          if command -v gradle >/dev/null 2>&1; then
+            gradle wrapper ${GRADLE_VER:+--gradle-version "$GRADLE_VER"} --distribution-type all
           fi
           chmod +x gradlew
           ./gradlew assembleDebug
