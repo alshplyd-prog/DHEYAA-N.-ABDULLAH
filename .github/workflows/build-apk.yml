@@ -49,7 +49,7 @@ jobs:
           /tmp/gradle-dist/gradle-${GRADLE_VER}/bin/gradle wrapper --gradle-version "${GRADLE_VER}" --distribution-type all
           rm -rf /tmp/gradle.zip /tmp/gradle-dist
           chmod +x gradlew
-          ./gradlew assembleDebug
+          ./gradlew assembleDebug --no-daemon
 
       - name: Verify APK exists
         if: success()
