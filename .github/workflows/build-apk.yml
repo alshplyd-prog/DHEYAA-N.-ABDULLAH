@@ -36,6 +36,11 @@ jobs:
       - name: Build Android APK
         run: |
           cd android
+          GRADLE_URL=$(grep -E '^distributionUrl=' gradle/wrapper/gradle-wrapper.properties | sed 's/\\//g' | cut -d'=' -f2-)
+          GRADLE_VER=$(echo "$GRADLE_URL" | grep -oE 'gradle-[0-9]+\.[0-9]+(\.[0-9]+)?' | head -n 1 | sed 's/gradle-//')
+          if [ -n "$GRADLE_VER" ]; then
+            curl -fsSL "https://raw.githubusercontent.com/gradle/gradle/v${GRADLE_VER}/gradle/wrapper/gradle-wrapper.jar" -o gradle/wrapper/gradle-wrapper.jar || true
+          fi
           chmod +x gradlew
           ./gradlew assembleDebug
 
