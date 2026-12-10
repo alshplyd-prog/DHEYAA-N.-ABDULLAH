@@ -42,12 +42,12 @@ jobs:
         run: |
           cd android
           GRADLE_VER=$(grep -oE 'gradle-[0-9]+\.[0-9]+(\.[0-9]+)?' gradle/wrapper/gradle-wrapper.properties | head -n 1 | sed 's/gradle-//')
-          if [ -n "$GRADLE_VER" ]; then
-            curl -fsSL "https://services.gradle.org/distributions/gradle-${GRADLE_VER}-bin.zip" -o /tmp/gradle.zip
-            unzip -qo /tmp/gradle.zip "gradle-${GRADLE_VER}/lib/gradle-launcher-*.jar" -d /tmp/gradle-extract
-            cp /tmp/gradle-extract/gradle-${GRADLE_VER}/lib/gradle-launcher-*.jar gradle/wrapper/gradle-wrapper.jar
-            rm -rf /tmp/gradle.zip /tmp/gradle-extract
-          fi
+          GRADLE_VER=${GRADLE_VER:-8.11.1}
+          rm -f gradle/wrapper/gradle-wrapper.jar
+          curl -fsSL "https://services.gradle.org/distributions/gradle-${GRADLE_VER}-bin.zip" -o /tmp/gradle.zip
+          unzip -qo /tmp/gradle.zip -d /tmp/gradle-dist
+          /tmp/gradle-dist/gradle-${GRADLE_VER}/bin/gradle wrapper --gradle-version "${GRADLE_VER}" --distribution-type all
+          rm -rf /tmp/gradle.zip /tmp/gradle-dist
           chmod +x gradlew
           ./gradlew assembleDebug
 
