@@ -40,13 +40,15 @@ jobs:
         run: |
           chmod +x gradlew
           JAR_PATH="gradle/wrapper/gradle-wrapper.jar"
-          if ! unzip -t "$JAR_PATH" >/dev/null 2>&1; then
-            echo "gradle-wrapper.jar is invalid or corrupt. Regenerating wrapper..."
+          if ! unzip -t "$JAR_PATH" >/dev/null 2>&1 || ! unzip -p "$JAR_PATH" META-INF/MANIFEST.MF 2>/dev/null | grep -q "Main-Class:"; then
+            echo "Regenerating valid gradle-wrapper.jar using official Gradle distribution..."
             GRADLE_VER=$(sed -n 's/.*gradle-\([0-9.]*\)-.*/\1/p' gradle/wrapper/gradle-wrapper.properties | head -n 1)
             GRADLE_VER=${GRADLE_VER:-8.7}
-            mkdir -p gradle/wrapper
-            curl -fsSL "https://raw.githubusercontent.com/gradle/gradle/v${GRADLE_VER}/gradle/wrapper/gradle-wrapper.jar" -o "$JAR_PATH" || \
-            curl -fsSL "https://github.com/gradle/gradle/raw/v${GRADLE_VER}/gradle/wrapper/gradle-wrapper.jar" -o "$JAR_PATH"
+            rm -f "$JAR_PATH"
+            curl -fsSL "https://services.gradle.org/distributions/gradle-${GRADLE_VER}-bin.zip" -o /tmp/gradle.zip
+            unzip -qo /tmp/gradle.zip -d /tmp/gradle-dist
+            /tmp/gradle-dist/gradle-${GRADLE_VER}/bin/gradle wrapper --gradle-version "${GRADLE_VER}" --distribution-type bin
+            rm -rf /tmp/gradle.zip /tmp/gradle-dist
           fi
           ./gradlew assembleRelease
 
