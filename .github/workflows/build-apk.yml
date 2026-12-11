@@ -51,11 +51,49 @@ jobs:
         working-directory: android
         run: ./gradlew assembleDebug --no-daemon
 
+      - name: Sign APK with ANDROID_KEYSTORE_BASE64
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          SRC_APK="android/app/build/outputs/apk/debug/app-debug.apk"
+
+          if [ -z "$ANDROID_KEYSTORE_BASE64" ] || [ -z "$KEYSTORE_PASSWORD" ] || [ -z "$KEY_ALIAS" ] || [ -z "$KEY_PASSWORD" ]; then
+            echo "Error: Missing signing secrets (ANDROID_KEYSTORE_BASE64, KEYSTORE_PASSWORD, KEY_ALIAS, KEY_PASSWORD)."
+            exit 1
+          fi
+
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 -d > release.keystore
+
+          if [ ! -s release.keystore ]; then
+            echo "Error: Decoded release.keystore is empty."
+            exit 1
+          fi
+
+          BUILD_TOOLS_DIR=$(find "$ANDROID_HOME/build-tools" -maxdepth 1 -type d | sort -V | tail -n 1)
+          if [ -z "$BUILD_TOOLS_DIR" ]; then
+            echo "Error: Android build-tools directory not found."
+            exit 1
+          fi
+
+          "$BUILD_TOOLS_DIR/zipalign" -f -p 4 "$SRC_APK" app-aligned.apk
+          "$BUILD_TOOLS_DIR/apksigner" sign \
+            --ks release.keystore \
+            --ks-pass "pass:$KEYSTORE_PASSWORD" \
+            --ks-key-alias "$KEY_ALIAS" \
+            --key-pass "pass:$KEY_PASSWORD" \
+            --out app-debug.apk \
+            app-aligned.apk
+          "$BUILD_TOOLS_DIR/apksigner" verify --verbose app-debug.apk
+
       - name: Upload APK artifact for download in GitHub Actions
         uses: actions/upload-artifact@v4
         with:
           name: app-debug-apk
-          path: android/app/build/outputs/apk/debug/app-debug.apk
+          path: app-debug.apk
 
       - name: Ensure updates directory exists on VPS
         uses: appleboy/ssh-action@v1.1.0
@@ -78,7 +116,7 @@ jobs:
           key: ${{ secrets.VPS_SSH_KEY }}
           port: ${{ secrets.VPS_PORT || 22 }}
           timeout: 60s
-          source: "android/app/build/outputs/apk/debug/app-debug.apk"
+          source: "app-debug.apk"
           target: "/var/www/alkarrar-app/updates/"
 
       - name: Update latest.json with sequential buildSequence
@@ -93,16 +131,16 @@ jobs:
           script: |
             UPDATES_DIR="/var/www/alkarrar-app/updates"
             JSON_FILE="$UPDATES_DIR/latest.json"
-            
+
             if [ -f "$JSON_FILE" ]; then
               CURRENT_SEQ=$(grep -o '"buildSequence"[[:space:]]*:[[:space:]]*[0-9]*' "$JSON_FILE" | grep -o '[0-9]*' | head -n 1)
             else
               CURRENT_SEQ=0
             fi
-            
+
             CURRENT_SEQ=${CURRENT_SEQ:-0}
             NEXT_SEQ=$((CURRENT_SEQ + 1))
-            
+
             cat <<EOF > "$JSON_FILE"
             {
               "buildSequence": $NEXT_SEQ,
@@ -113,6 +151,6 @@ jobs:
               "downloadUrl": "/updates/app-debug.apk"
             }
             EOF
-            
+
             chmod 644 "$JSON_FILE" "$UPDATES_DIR/app-debug.apk"
             cat "$JSON_FILE"
