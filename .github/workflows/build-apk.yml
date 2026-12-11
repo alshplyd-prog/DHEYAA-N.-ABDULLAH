@@ -39,6 +39,15 @@ jobs:
         working-directory: android
         run: |
           chmod +x gradlew
+          JAR_PATH="gradle/wrapper/gradle-wrapper.jar"
+          if ! unzip -t "$JAR_PATH" >/dev/null 2>&1; then
+            echo "gradle-wrapper.jar is invalid or corrupt. Regenerating wrapper..."
+            GRADLE_VER=$(sed -n 's/.*gradle-\([0-9.]*\)-.*/\1/p' gradle/wrapper/gradle-wrapper.properties | head -n 1)
+            GRADLE_VER=${GRADLE_VER:-8.7}
+            mkdir -p gradle/wrapper
+            curl -fsSL "https://raw.githubusercontent.com/gradle/gradle/v${GRADLE_VER}/gradle/wrapper/gradle-wrapper.jar" -o "$JAR_PATH" || \
+            curl -fsSL "https://github.com/gradle/gradle/raw/v${GRADLE_VER}/gradle/wrapper/gradle-wrapper.jar" -o "$JAR_PATH"
+          fi
           ./gradlew assembleRelease
 
       - name: Sign APK with ANDROID_KEYSTORE_BASE64
