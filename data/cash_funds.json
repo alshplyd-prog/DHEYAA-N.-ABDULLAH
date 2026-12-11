@@ -2,7 +2,7 @@
   {
     "id": "fund-4",
     "name": "صندوق ماهر 1",
-    "balance": 2983000,
+    "balance": 3763000,
     "description": "",
     "orderIndex": 0,
     "createdAt": "2026-09-04T18:20:53.845Z"
@@ -10,7 +10,7 @@
   {
     "id": "fund_1791618782897_u79cy",
     "name": "هيثم",
-    "balance": 971000,
+    "balance": 1240000,
     "description": "",
     "orderIndex": 1,
     "createdAt": "2026-10-10T07:53:02.897Z"
@@ -50,7 +50,7 @@
   {
     "id": "fund_1787412692389_0x4u5",
     "name": "صندوق كربلاء الاولى",
-    "balance": 0,
+    "balance": 24000,
     "description": "",
     "orderIndex": 6,
     "createdAt": "2026-08-22T15:31:32.391Z"

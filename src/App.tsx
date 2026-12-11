@@ -4922,13 +4922,13 @@ export default function App() {
                     setCustomerPaymentsFilter(null);
                     setIsPaymentsHistoryOpen(true);
                   }}
-                  className="bg-rose-50/70 dark:bg-slate-800/90 border-2 border-rose-200/80 dark:border-slate-700 hover:border-rose-400 dark:hover:border-rose-500 rounded-2xl sm:rounded-3xl p-3 sm:p-4 md:p-5 text-right transition-all shadow-xs hover:shadow-md group flex flex-col justify-between cursor-pointer"
+                  className="bg-blue-50/70 dark:bg-slate-800/90 border-2 border-blue-200/80 dark:border-slate-700 hover:border-blue-400 dark:hover:border-blue-500 rounded-2xl sm:rounded-3xl p-3 sm:p-4 md:p-5 text-right transition-all shadow-xs hover:shadow-md group flex flex-col justify-between cursor-pointer"
                 >
                   <div className="flex items-center justify-between mb-2 sm:mb-3">
-                    <div className="p-2 sm:p-3 md:p-3.5 rounded-xl sm:rounded-2xl bg-rose-100 dark:bg-rose-900/50 text-rose-600 dark:text-rose-300 group-hover:scale-105 transition-transform shadow-2xs">
+                    <div className="p-2 sm:p-3 md:p-3.5 rounded-xl sm:rounded-2xl bg-blue-100 dark:bg-blue-900/50 text-blue-600 dark:text-blue-300 group-hover:scale-105 transition-transform shadow-2xs">
                       <History className="w-5 h-5 sm:w-7 sm:h-7 md:w-8 md:h-8" />
                     </div>
-                    <span className="text-xs sm:text-sm font-black bg-rose-700 text-white px-2.5 py-1 rounded-xl shadow-2xs whitespace-nowrap">
+                    <span className="text-xs sm:text-sm font-black bg-blue-700 text-white px-2.5 py-1 rounded-xl shadow-2xs whitespace-nowrap">
                       {todayAllCollected.toLocaleString('en-US')} {isAr ? 'د.ع اليوم' : 'IQD Today'}
                     </span>
                   </div>
@@ -4942,7 +4942,7 @@ export default function App() {
                         : 'Review payment history & accounts'}
                     </p>
                   </div>
-                  <div className="pt-2 sm:pt-3 border-t border-rose-200/60 dark:border-slate-700/80 flex items-center justify-between text-xs sm:text-sm md:text-base font-black text-rose-700 dark:text-rose-300">
+                  <div className="pt-2 sm:pt-3 border-t border-blue-200/60 dark:border-slate-700/80 flex items-center justify-between text-xs sm:text-sm md:text-base font-black text-blue-700 dark:text-blue-300">
                     <span>{isAr ? 'عرض التسديدات' : 'View Payments'}</span>
                     <ChevronLeft className="w-3.5 h-3.5 sm:w-4 sm:h-4 rtl:rotate-0 ltr:rotate-180 group-hover:-translate-x-1 transition-transform" />
                   </div>
