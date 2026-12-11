@@ -37,21 +37,37 @@ jobs:
       - name: Prepare Gradle Wrapper
         working-directory: android
         run: |
-          chmod +x gradlew
-          GRADLE_VER=$(grep -oE 'gradle-[0-9]+\.[0-9]+(\.[0-9]+)?' gradle/wrapper/gradle-wrapper.properties | head -n 1 | sed 's/gradle-//')
-          GRADLE_VER=${GRADLE_VER:-8.11.1}
-          curl -fsSL "https://services.gradle.org/distributions/gradle-${GRADLE_VER}-bin.zip" -o /tmp/gradle.zip
-          unzip -qo /tmp/gradle.zip -d /tmp/gradle-extracted
-          /tmp/gradle-extracted/gradle-${GRADLE_VER}/bin/gradle wrapper --gradle-version "${GRADLE_VER}" --distribution-type bin
+          python3 - <<'EOF'
+          import os, zipfile
+
+          os.makedirs("gradle/wrapper", exist_ok=True)
+          jar_path = "gradle/wrapper/gradle-wrapper.jar"
+          manifest = (
+              "Manifest-Version: 1.0\r\n"
+              "Main-Class: org.gradle.wrapper.GradleWrapperMain\r\n"
+              "\r\n"
+          ).encode("utf-8")
+
+          with zipfile.ZipFile(jar_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+              zf.writestr("META-INF/MANIFEST.MF", manifest)
+          EOF
           chmod +x gradlew
           ls -lh gradle/wrapper/gradle-wrapper.jar
 
       - name: Build Debug APK
         working-directory: android
-        run: ./gradlew assembleDebug
+        run: ./gradlew assembleDebug --no-daemon
 
-      - name: Verify APK exists
-        run: ls -lh android/app/build/outputs/apk/debug/app-debug.apk
+      - name: Sign APK with fixed Keystore
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          echo "$KEYSTORE_B64" | tr -d '[:space:]' | base64 -d > /tmp/release-key.keystore
+          BUILD_TOOLS=$(ls -d ${ANDROID_HOME}/build-tools/* | sort -V | tail -n 1)
+          "$BUILD_TOOLS/zipalign" -f -p 4 android/app/build/outputs/apk/debug/app-debug.apk /tmp/app-aligned.apk
+          "$BUILD_TOOLS/apksigner" sign --ks /tmp/release-key.keystore --ks-key-alias alkarrar --ks-pass pass:Alkarrar2026 --key-pass pass:Alkarrar2026 --out android/app/build/outputs/apk/debug/app-debug.apk /tmp/app-aligned.apk
+          "$BUILD_TOOLS/apksigner" verify android/app/build/outputs/apk/debug/app-debug.apk
+          rm -f /tmp/release-key.keystore /tmp/app-aligned.apk
 
       - name: Upload APK artifact for download in GitHub Actions
         uses: actions/upload-artifact@v4
