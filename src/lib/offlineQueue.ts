@@ -605,6 +605,8 @@ export async function getPendingQueue(): Promise<PendingAction[]> {
 /**
  * Asynchronously synchronize pending actions to Native Android storage & SharedPreferences
  */
+let lastNativeSyncSignature = '';
+
 export async function syncToNativeAndroidAsync(queue: PendingAction[], triggerImmediateService = false): Promise<void> {
   if (typeof window === 'undefined') return;
   try {
@@ -613,6 +615,11 @@ export async function syncToNativeAndroidAsync(queue: PendingAction[], triggerIm
       : [];
     const jsonStr = JSON.stringify(cleanQueue);
     const serverUrl = getApiBaseUrl() || (isNativeOrApkEnvironment() ? CANDIDATE_SERVERS[0] : window.location.origin);
+    const signature = `${serverUrl}|${jsonStr}`;
+    if (!triggerImmediateService && signature === lastNativeSyncSignature) {
+      return;
+    }
+    lastNativeSyncSignature = signature;
 
     // 1. Direct Native JavascriptInterface Bridge
     const bridge =
@@ -688,11 +695,25 @@ function notifyServiceWorker(msgType: string = 'QUEUE_UPDATED') {
 
 let addToQueueMutex: Promise<any> = Promise.resolve();
 let bgFlushTimer: any = null;
+let bgPersistTimer: any = null;
+const inFlightDirectActionIds = new Map<string, number>();
+
+export function markActionInFlightDirect(id: string): void {
+  if (id) inFlightDirectActionIds.set(id, Date.now());
+}
+
+export function clearActionInFlightDirect(id: string): void {
+  if (id) inFlightDirectActionIds.delete(id);
+}
 
 /**
  * Add a new action to the offline queue with explicit 'pending' status
  */
-export async function addToPendingQueue(type: string, payload: any): Promise<PendingAction> {
+export async function addToPendingQueue(
+  type: string,
+  payload: any,
+  options?: { deferFlushMs?: number; skipIdleVerify?: boolean }
+): Promise<PendingAction> {
   const action: PendingAction = {
     id: `${Date.now()}_${Math.random().toString(36).substr(2, 9)}`,
     type,
@@ -740,7 +761,7 @@ export async function addToPendingQueue(type: string, payload: any): Promise<Pen
     console.warn('Fast local queue write notice:', e);
   }
 
-  // 2. Persist to IndexedDB & sync to native Android asynchronously in the background without blocking the UI or caller
+  // 2. Persist to IndexedDB & sync to native Android asynchronously after allowing immediate REST saves to settle cleanly
   setTimeout(async () => {
     try {
       // Prevent resurrection race if saveToPostgres/removeFromPendingQueue already removed this action before timeout ran
@@ -751,24 +772,36 @@ export async function addToPendingQueue(type: string, payload: any): Promise<Pen
         return;
       }
       await saveActionToIndexedDb(action);
-      const freshList = getPendingQueueSync();
-      await syncToNativeAndroidAsync(freshList, false);
-      notifyServiceWorker();
+      if (bgPersistTimer) clearTimeout(bgPersistTimer);
+      bgPersistTimer = setTimeout(async () => {
+        const freshList = getPendingQueueSync();
+        await syncToNativeAndroidAsync(freshList, false);
+        if (freshList.length > 0) {
+          notifyServiceWorker();
+        }
+      }, 60);
     } catch (persistErr) {
       console.warn('Background persistence notice:', persistErr);
     }
   }, 0);
 
-  // 3. Trigger fast background network flush if online (350ms micro-batch lets immediate REST save complete first)
+  // 3. Trigger background network flush fallback if online
+  // When paired with a direct saveToPostgres call (deferFlushMs), give direct REST call time to upload & remove immediately without double-sending
   if (typeof navigator !== 'undefined' && navigator.onLine) {
+    const flushDelay = typeof options?.deferFlushMs === 'number' ? options.deferFlushMs : 1200;
     if (bgFlushTimer) clearTimeout(bgFlushTimer);
     bgFlushTimer = setTimeout(() => {
-      flushPendingQueue().catch(() => {});
-    }, 350);
+      const stillPending = getPendingQueueSync();
+      if (stillPending.length > 0) {
+        flushPendingQueue().catch(() => {});
+      }
+    }, flushDelay);
   }
 
-  // 4. Schedule idle verification re-query so when user stops typing/saving (سكون), it audits matches against server
-  scheduleIdleVerification(1200);
+  // 4. Schedule idle verification ONLY if explicitly not skipped (skipped when paired with immediate online REST save)
+  if (!options?.skipIdleVerify) {
+    scheduleIdleVerification(2200);
+  }
 
   return action;
 }
@@ -779,19 +812,32 @@ export async function addToPendingQueue(type: string, payload: any): Promise<Pen
 export async function removeFromPendingQueue(id: string): Promise<void> {
   try {
     inMemorySyncedIds.add(id);
+    inFlightDirectActionIds.delete(id);
     markActionIdsAsPermanentlySynced([id]);
-    let updatedList: PendingAction[] = [];
+    let remainingCount = 0;
     try {
       const raw = localStorage.getItem(QUEUE_KEY);
       if (raw) {
         const parsed = JSON.parse(raw);
         if (Array.isArray(parsed)) {
-          updatedList = parsed.filter((item: any) => item && item.id !== id && !inMemorySyncedIds.has(item.id));
+          const updatedList = parsed.filter((item: any) => item && item.id !== id && !inMemorySyncedIds.has(item.id));
           localStorage.setItem(QUEUE_KEY, JSON.stringify(updatedList));
-          notifyQueueListeners(updatedList.filter((i: any) => i.status !== 'synced').length, true);
+          remainingCount = updatedList.filter((i: any) => i.status !== 'synced').length;
+          notifyQueueListeners(remainingCount, true);
         }
       }
     } catch (e) {}
+
+    if (remainingCount === 0) {
+      if (bgFlushTimer) {
+        clearTimeout(bgFlushTimer);
+        bgFlushTimer = null;
+      }
+      if (idleVerificationTimer) {
+        clearTimeout(idleVerificationTimer);
+        idleVerificationTimer = null;
+      }
+    }
 
     // Mirror removals to IndexedDB & native Android without blocking the caller
     void (async () => {
@@ -799,7 +845,9 @@ export async function removeFromPendingQueue(id: string): Promise<void> {
         await deleteActionFromIndexedDb(id).catch(() => {});
         const fresh = getPendingQueueSync().filter((item) => item.id !== id && !inMemorySyncedIds.has(item.id));
         await syncToNativeAndroidAsync(fresh, false).catch(() => {});
-        notifyServiceWorker();
+        if (fresh.length > 0) {
+          notifyServiceWorker();
+        }
       } catch (e) {}
     })();
   } catch (e) {
@@ -1141,6 +1189,7 @@ async function executeActionViaRestEndpoint(action: PendingAction): Promise<bool
 
 let isFlushing = false;
 let lastFlushStartTime = 0;
+let hasHydratedIdbQueueOnce = false;
 
 async function getPendingQueueFastForUpload(): Promise<PendingAction[]> {
   try {
@@ -1176,8 +1225,14 @@ async function getPendingQueueFastForUpload(): Promise<PendingAction[]> {
       localActions = localActions.filter((a) => !nativeSyncedSet.has(a.id));
     }
 
-    // Only check IndexedDB if localStorage & native are empty or on a tight 350ms budget
-    const idbActions = await withTimeout(getActionsFromIndexedDb(), 350, [] as PendingAction[]);
+    // Only wait on IndexedDB on initial hydration or when localStorage & native are empty
+    // Avoids adding a 350ms IDB stall to every live flush
+    let idbActions: PendingAction[] = [];
+    if (!hasHydratedIdbQueueOnce || (localActions.length === 0 && nativeActions.length === 0)) {
+      idbActions = await withTimeout(getActionsFromIndexedDb(), 180, [] as PendingAction[]);
+      hasHydratedIdbQueueOnce = true;
+    }
+
     const permSet = getPermanentlySyncedIds();
     const dedup = new Map<string, PendingAction>();
     const now = Date.now();
@@ -1238,13 +1293,24 @@ export async function flushPendingQueue(): Promise<{ flushed: number; remaining:
   try {
     const queue = await getPendingQueueFastForUpload();
 
-    // 1. Select ALL un-synced actions (both 'pending' and recovering 'syncing' items)
-    const actionsToSync = queue.filter((item) => item.status !== 'synced');
+    // 1. Select ALL un-synced actions, skipping ones currently being uploaded directly (< 4s old) so REST + batch don't double-send
+    const nowCheck = Date.now();
+    const actionsToSync = queue.filter((item) => {
+      if (item.status === 'synced') return false;
+      const inFlightAt = inFlightDirectActionIds.get(item.id);
+      if (inFlightAt && nowCheck - inFlightAt < 4000) {
+        return false;
+      }
+      return true;
+    });
 
     if (actionsToSync.length === 0) {
       isFlushing = false;
-      notifyQueueListeners(0);
-      return { flushed: 0, remaining: 0 };
+      const actualPending = queue.filter((i) => i.status !== 'synced').length;
+      if (actualPending === 0) {
+        notifyQueueListeners(0);
+      }
+      return { flushed: 0, remaining: actualPending };
     }
 
     console.log(`[Offline Sync Engine] Initiating immediate upload for ${actionsToSync.length} offline actions...`);
@@ -1706,22 +1772,32 @@ let globalSyncCallback: (() => Promise<void>) | null = null;
 let onlineDebounceTimer: any = null;
 let idleVerificationTimer: any = null;
 let isVerifyingMatch = false;
+let lastVerifyMatchAt = 0;
+let lastImmediateSyncAt = 0;
 
 /**
  * Continuous Verification & Re-query Engine:
- * Whenever data is uploaded or when idle quiescence occurs,
- * automatically queries the server, uploads any remaining data, and re-queries in a loop
- * until 100% full match confirmation between the app and PostgreSQL is verified.
+ * Runs only when queued offline items actually exist or need reconciliation,
+ * avoiding full-database verification sweeps after normal online saves.
  */
-export function scheduleIdleVerification(delayMs = 1200) {
+export function scheduleIdleVerification(delayMs = 2000) {
   if (idleVerificationTimer) {
     clearTimeout(idleVerificationTimer);
   }
   idleVerificationTimer = setTimeout(async () => {
     if (isVerifyingMatch) return;
+    // Fast-path: if synchronous queue is already empty, skip heavy IDB + full-DB verify-match sweep
+    const quickQueue = getPendingQueueSync();
+    if (quickQueue.length === 0) {
+      return;
+    }
+    if (Date.now() - lastVerifyMatchAt < 15000) {
+      return;
+    }
     try {
       isVerifyingMatch = true;
-      
+      lastVerifyMatchAt = Date.now();
+
       // 1. Flush any un-synced actions first
       const queue = await getPendingQueue();
       const unSynced = queue.filter((i) => i.status !== 'synced');
@@ -1729,7 +1805,7 @@ export function scheduleIdleVerification(delayMs = 1200) {
         await flushPendingQueue().catch(() => {});
       }
 
-      // 2. Perform lightweight single-pass verification
+      // 2. Verify match only if items still remain or just flushed offline batch
       const verifyRes = await verifyAndReconcileUntilMatched(1).catch(() => null);
       if (verifyRes && verifyRes.matched) {
         const remainingQueue = (await getPendingQueue()).filter((item) => item.status !== 'synced');
@@ -1752,8 +1828,17 @@ export function triggerImmediateSync(callback?: () => Promise<void>) {
   if (onlineDebounceTimer) clearTimeout(onlineDebounceTimer);
   onlineDebounceTimer = setTimeout(async () => {
     try {
-      // ALWAYS flush pending outbound uploads immediately regardless of typing/focus
-      const res = await flushPendingQueue();
+      const hasQueued = getPendingQueueSync().some((i) => i.status !== 'synced');
+      const now = Date.now();
+      const res = hasQueued
+        ? await flushPendingQueue()
+        : { flushed: 0, remaining: 0 };
+
+      if (!callback && !hasQueued && now - lastImmediateSyncAt < 3000) {
+        return res;
+      }
+      lastImmediateSyncAt = now;
+
       // Only pause incoming cache pulls while actively typing/composing to avoid clearing form inputs
       if (!isUserActivelyTypingOrInputFocused()) {
         await checkNativeBackgroundPulledSnapshot(false).catch(() => false);
@@ -1776,7 +1861,7 @@ export function triggerImmediateSync(callback?: () => Promise<void>) {
     } catch (e) {
       console.warn('Trigger immediate sync error:', e);
     }
-  }, 80);
+  }, 120);
 }
 
 // Automatic network reconnection and lifecycle handlers

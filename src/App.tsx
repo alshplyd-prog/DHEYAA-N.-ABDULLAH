@@ -580,6 +580,7 @@ export default function App() {
   const isFirstConflictsLoadRef = useRef<boolean>(true);
   const isSyncingRef = useRef<boolean>(isSyncing);
   const isOnlinePullInFlightRef = useRef<boolean>(false);
+  const lastResumeSyncAtRef = useRef<number>(0);
   useEffect(() => {
     isSyncingRef.current = isSyncing;
   }, [isSyncing]);
@@ -591,15 +592,25 @@ export default function App() {
       if (Network && typeof Network.addListener === 'function') {
         listenerPromise = Network.addListener('networkStatusChange', async (status) => {
           if (status.connected) {
-            console.log("عادت الشبكة، جاري الرفع والمزامنة الفورية...");
+            const now = Date.now();
+            if (now - lastResumeSyncAtRef.current < 2500 || isOnlinePullInFlightRef.current) {
+              return;
+            }
+            lastResumeSyncAtRef.current = now;
             try {
-              const flushRes = await flushPendingQueue();
-              if (flushRes && typeof flushRes.remaining === 'number') {
-                setPendingCount(flushRes.remaining);
+              const queue = getPendingQueueSync();
+              const hasPending = queue.some((i) => i.status !== 'synced');
+              if (hasPending) {
+                const flushRes = await flushPendingQueue();
+                if (flushRes && typeof flushRes.remaining === 'number') {
+                  setPendingCount(flushRes.remaining);
+                }
+              } else {
+                setPendingCount((prev) => (prev === 0 ? prev : 0));
               }
               if (!isUserActivelyTypingOrInputFocused()) {
                 await checkNativeBackgroundPulledSnapshot(false).catch(() => false);
-                const syncRes = await reconcileAllLocalWithDatabase({ force: true, skipFlush: true });
+                const syncRes = await reconcileAllLocalWithDatabase({ force: false, skipFlush: true });
                 if (syncRes?.success) setSyncError(false);
               }
             } catch (e) {}
@@ -633,22 +644,36 @@ export default function App() {
 
     const handleOnline = async () => {
       setSyncError(false);
-      // Always flush outbound uploads immediately regardless of typing/focus
-      try {
-        const res = await flushPendingQueue();
-        if (res && typeof res.remaining === 'number') {
-          setPendingCount(res.remaining);
-        }
-      } catch (e) {}
+      // Always flush outbound uploads immediately if there are actually unsynced items
+      const queue = getPendingQueueSync();
+      const hasPending = queue.some((i) => i.status !== 'synced');
+      if (hasPending) {
+        try {
+          const res = await flushPendingQueue();
+          if (res && typeof res.remaining === 'number') {
+            setPendingCount(res.remaining);
+          }
+        } catch (e) {}
+      } else {
+        setPendingCount((prev) => (prev === 0 ? prev : 0));
+      }
 
-      if (isUserActivelyTypingOrInputFocused() || isOnlinePullInFlightRef.current) return;
+      const now = Date.now();
+      if (
+        isUserActivelyTypingOrInputFocused() ||
+        isOnlinePullInFlightRef.current ||
+        now - lastResumeSyncAtRef.current < 2500
+      ) {
+        return;
+      }
+      lastResumeSyncAtRef.current = now;
       isOnlinePullInFlightRef.current = true;
       setIsSyncing(true);
       try {
         await checkNativeBackgroundPulledSnapshot(false).catch(() => false);
         await loadSnapshotFromIndexedDbIfAvailable().catch(() => {});
         if (!isUserActivelyTypingOrInputFocused()) {
-          const syncRes = await reconcileAllLocalWithDatabase({ force: true, skipFlush: true });
+          const syncRes = await reconcileAllLocalWithDatabase({ force: false, skipFlush: true });
           if (syncRes?.success) setSyncError(false);
         }
       } catch (e) {
@@ -1731,19 +1756,71 @@ export default function App() {
     );
   }, [employees, currentRep]);
 
-  // Dynamically reconcile contracts with live payments so deletion/update always instantly updates totalPaid, remainingBalance, and status
+  // Dynamically reconcile contracts with live payments in O(C + P + Cu) using indexed maps
   const contractsWithLiveBalances = useMemo(() => {
     const firstContractIdByName = new Map<string, string>();
-    const sortedForOrphans = [...contracts].sort((a, b) => {
-      const ta = new Date(a.createdAt || 0).getTime();
-      const tb = new Date(b.createdAt || 0).getTime();
-      if (ta !== tb) return ta - tb;
-      return String(a.id || '').localeCompare(String(b.id || ''));
-    });
-    for (const sc of sortedForOrphans) {
+    const earliestTimeByName = new Map<string, { ts: number; id: string }>();
+
+    for (const sc of contracts) {
       const nk = normalizeEntityName(sc.customerName);
-      if (nk && !firstContractIdByName.has(nk)) {
-        firstContractIdByName.set(nk, String(sc.id || '').trim());
+      if (!nk) continue;
+      const cid = String(sc.id || '').trim();
+      const ts = new Date(sc.createdAt || 0).getTime();
+      const prev = earliestTimeByName.get(nk);
+      if (!prev || ts < prev.ts || (ts === prev.ts && cid.localeCompare(prev.id) < 0)) {
+        earliestTimeByName.set(nk, { ts, id: cid });
+        firstContractIdByName.set(nk, cid);
+      }
+    }
+
+    const paymentsByContractId = new Map<string, any[]>();
+    const orphanPaymentsByCustNorm = new Map<string, any[]>();
+
+    for (const p of payments as any[]) {
+      const amt = Number(p?.amountPaid) || Number(p?.amount_paid) || Number(p?.amount) || 0;
+      if (
+        !p ||
+        !p.id ||
+        amt <= 0 ||
+        p.id.startsWith('contract_') ||
+        p.id.startsWith('emp_') ||
+        p.id.startsWith('item_') ||
+        p.id.startsWith('fund_')
+      ) {
+        continue;
+      }
+      const pCid = p.contractId ? String(p.contractId).trim() : '';
+      if (pCid) {
+        let arr = paymentsByContractId.get(pCid);
+        if (!arr) {
+          arr = [];
+          paymentsByContractId.set(pCid, arr);
+        }
+        arr.push(p);
+      } else if (p.customerName) {
+        const pNorm = normalizeEntityName(p.customerName);
+        if (pNorm) {
+          let arr = orphanPaymentsByCustNorm.get(pNorm);
+          if (!arr) {
+            arr = [];
+            orphanPaymentsByCustNorm.set(pNorm, arr);
+          }
+          arr.push(p);
+        }
+      }
+    }
+
+    const customerById = new Map<string, any>();
+    const customerByNormName = new Map<string, any>();
+    for (const cu of customers) {
+      if (cu?.id && !customerById.has(cu.id)) {
+        customerById.set(cu.id, cu);
+      }
+      if (cu?.name) {
+        const cuNorm = normalizeEntityName(cu.name);
+        if (cuNorm && !customerByNormName.has(cuNorm)) {
+          customerByNormName.set(cuNorm, cu);
+        }
       }
     }
 
@@ -1751,32 +1828,19 @@ export default function App() {
       const cNameNorm = normalizeEntityName(c.customerName);
       const cIdTrim = String(c.id || '').trim();
       const isEarliestForName = Boolean(cNameNorm && firstContractIdByName.get(cNameNorm) === cIdTrim);
-      const cPayments = payments.filter((p: any) => {
-        const amt = Number(p?.amountPaid) || Number(p?.amount_paid) || Number(p?.amount) || 0;
-        if (
-          !p ||
-          !p.id ||
-          amt <= 0 ||
-          p.id.startsWith('contract_') ||
-          p.id.startsWith('emp_') ||
-          p.id.startsWith('item_') ||
-          p.id.startsWith('fund_')
-        ) {
-          return false;
-        }
-        const pCid = p.contractId ? String(p.contractId).trim() : '';
-        if (pCid) {
-          return pCid === cIdTrim;
-        }
-        if (isEarliestForName && p.customerName && cNameNorm && normalizeEntityName(p.customerName) === cNameNorm) {
-          return true;
-        }
-        return false;
-      });
-      const paymentsSum = cPayments.reduce(
-        (sum, p: any) => sum + (Number(p.amountPaid) || Number(p.amount_paid) || Number(p.amount) || 0),
-        0
-      );
+
+      const directPayments = paymentsByContractId.get(cIdTrim);
+      const orphanPayments = isEarliestForName ? orphanPaymentsByCustNorm.get(cNameNorm) : undefined;
+      const cPayments =
+        directPayments && orphanPayments
+          ? [...directPayments, ...orphanPayments]
+          : directPayments || orphanPayments || [];
+
+      let paymentsSum = 0;
+      for (const p of cPayments) {
+        paymentsSum += Number(p.amountPaid) || Number(p.amount_paid) || Number(p.amount) || 0;
+      }
+
       const net = Math.max(0, (Number(c.totalPrice) || 0) - (Number(c.advancePayment) || 0));
       const totalPaid = net > 0 ? Math.min(net, paymentsSum) : paymentsSum;
       const excessAmount = Math.max(0, paymentsSum - net);
@@ -1802,10 +1866,11 @@ export default function App() {
       if (lat == null || lng == null) {
         lat = undefined;
         lng = undefined;
-        const matchedCust = customers.find((cu) =>
-          (cu.id && (cu.id === c.id || cu.id === (c as any).customerId)) ||
-          (cu.name && cNameNorm && normalizeEntityName(cu.name) === cNameNorm)
-        );
+        const matchedCust =
+          customerById.get(c.id) ||
+          ((c as any).customerId ? customerById.get((c as any).customerId) : undefined) ||
+          (cNameNorm ? customerByNormName.get(cNameNorm) : undefined);
+
         if (matchedCust) {
           const custUpdatedAt = matchedCust.location_updated_at || matchedCust.locationUpdatedAt || '';
           const custClearedAt = matchedCust.location_cleared_at || matchedCust.locationClearedAt || '';
@@ -1919,9 +1984,13 @@ export default function App() {
         return payments;
       }
       const allowedSet = new Set(currentRep.allowedListIds);
+      const contractListIdById = new Map<string, string | undefined>();
+      for (const con of contractsWithLiveBalances) {
+        if (con.id) contractListIdById.set(con.id, con.listId);
+      }
       return payments.filter((p) => {
-        const c = contractsWithLiveBalances.find((con) => con.id === p.contractId);
-        return c?.listId ? allowedSet.has(c.listId) : true;
+        const listId = p.contractId ? contractListIdById.get(p.contractId) : undefined;
+        return listId ? allowedSet.has(listId) : true;
       });
     }
 
@@ -3285,6 +3354,25 @@ export default function App() {
     void zeroBalanceTick;
     const trimmedQ = (deferredSearchQuery || '').trim();
     const hasSearch = trimmedQ.length > 0;
+    const selectedListObj = selectedListId !== 'all' ? customerLists.find((l) => l.id === selectedListId) : null;
+    const selectedListNameTrimmed = selectedListObj?.name?.trim() || '';
+
+    let paidTodayContractIds: Set<string> | null = null;
+    let paidTodayCustomerNames: Set<string> | null = null;
+    if (activeFilter === 'dueToday') {
+      paidTodayContractIds = new Set<string>();
+      paidTodayCustomerNames = new Set<string>();
+      for (const p of payments) {
+        if (p.paymentDate !== todayStr) continue;
+        const pCid = p.contractId ? String(p.contractId).trim() : '';
+        if (pCid) {
+          paidTodayContractIds.add(pCid);
+        } else if (p.customerName) {
+          const pNorm = normalizeEntityName(p.customerName);
+          if (pNorm) paidTodayCustomerNames.add(pNorm);
+        }
+      }
+    }
 
     const entries: Array<{
       contract: InstallmentContract;
@@ -3308,20 +3396,18 @@ export default function App() {
 
       if (selectedListId !== 'all') {
         const matchesListId = c.listId === selectedListId;
-        const matchingListObj = customerLists.find((l) => l.id === selectedListId);
-        const matchesListName = Boolean(matchingListObj && c.listName && c.listName.trim() === matchingListObj.name.trim());
+        const matchesListName = Boolean(selectedListNameTrimmed && c.listName && c.listName.trim() === selectedListNameTrimmed);
         if (!matchesListId && !matchesListName) {
           continue;
         }
       }
 
       if (activeFilter === 'dueToday') {
-        const paidTodayForContract = payments.some((p) => {
-          if (p.paymentDate !== todayStr) return false;
-          const pCid = p.contractId ? String(p.contractId).trim() : '';
-          if (pCid) return pCid === String(c.id).trim();
-          return Boolean(p.customerName && normalizeEntityName(p.customerName) === normalizeEntityName(c.customerName));
-        });
+        const cIdTrim = String(c.id).trim();
+        const paidTodayForContract = Boolean(
+          paidTodayContractIds?.has(cIdTrim) ||
+          (c.customerName && paidTodayCustomerNames?.has(normalizeEntityName(c.customerName)))
+        );
         if (c.status === 'completed' || paidTodayForContract) {
           continue;
         }
