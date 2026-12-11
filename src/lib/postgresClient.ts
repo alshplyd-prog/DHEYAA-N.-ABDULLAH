@@ -3497,7 +3497,8 @@ export async function syncCustomerSummaryToPostgres(
 
 async function autoHealMismatchedCustomersOnServer(contractsList: any[], customersList: any[]): Promise<void> {
   if (isCustomerAutoHealRunning) return;
-  if (Date.now() - lastCustomerAutoHealAt < 30000) return;
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+  if (Date.now() - lastCustomerAutoHealAt < 10 * 60 * 1000) return;
   if (!Array.isArray(contractsList) || contractsList.length === 0) return;
 
   isCustomerAutoHealRunning = true;
@@ -3531,9 +3532,9 @@ async function autoHealMismatchedCustomersOnServer(contractsList: any[], custome
         const ePaid = Number(existing.totalPaid ?? existing.total_paid) || 0;
         const eRem = Number(existing.remainingBalance ?? existing.remaining_balance) || 0;
         if (
-          Math.abs(ePur - agg.payload.totalPurchases) > 1 ||
-          Math.abs(ePaid - agg.payload.totalPaid) > 1 ||
-          Math.abs(eRem - agg.payload.remainingBalance) > 1 ||
+          Math.abs(ePur - agg.payload.totalPurchases) > 100 ||
+          Math.abs(ePaid - agg.payload.totalPaid) > 100 ||
+          Math.abs(eRem - agg.payload.remainingBalance) > 100 ||
           agg.needsLocationPut
         ) {
           toSync.push(agg);
@@ -3543,10 +3544,11 @@ async function autoHealMismatchedCustomersOnServer(contractsList: any[], custome
 
     if (toSync.length === 0) return;
 
-    const BATCH = 5;
-    for (let i = 0; i < toSync.length; i += BATCH) {
-      const slice = toSync.slice(i, i + BATCH);
-      await Promise.allSettled(
+    const capped = toSync.slice(0, 10);
+    const BATCH = 3;
+    for (let i = 0; i < capped.length; i += BATCH) {
+      const slice = capped.slice(i, i + BATCH);
+      const results = await Promise.allSettled(
         slice.map(async ({ payload, needsLocationPut, coords }) => {
           updateLocalCacheItem('customers', payload);
           const res = await fetchWithFallback(
@@ -3556,7 +3558,7 @@ async function autoHealMismatchedCustomersOnServer(contractsList: any[], custome
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify(payload),
             },
-            12000
+            10000
           ).catch(() => null);
           if (res && res.ok && needsLocationPut && coords) {
             await fetchWithFallback(
@@ -3569,8 +3571,14 @@ async function autoHealMismatchedCustomersOnServer(contractsList: any[], custome
               8000
             ).catch(() => null);
           }
+          return Boolean(res && res.ok);
         })
       );
+      const anyOk = results.some((r) => r.status === 'fulfilled' && r.value === true);
+      if (!anyOk) {
+        // Stop healing immediately if server/upstream is unreachable
+        break;
+      }
     }
   } catch (e) {
     // ignore background heal errors

@@ -60,7 +60,7 @@ import {
   openBatteryOptimizationSettings,
   openAutoStartSettings,
 } from '../lib/offlineQueue';
-import { checkServerHealth, getHostingerServerUrl, HOSTINGER_DEFAULT_SERVER, setHostingerServerUrl } from '../lib/apiConfig';
+import { checkServerHealth, getConnectionDetailsSummary, getHostingerServerUrl, HOSTINGER_DEFAULT_SERVER, ServerHealthResult, setHostingerServerUrl } from '../lib/apiConfig';
 import { forceRefreshAllDataFromPostgres, reconcileAllLocalWithDatabase } from '../lib/postgresClient';
 
 interface PrinterSettingsModalProps {
@@ -119,7 +119,9 @@ export const PrinterSettingsModal: React.FC<PrinterSettingsModalProps> = ({
     ok: boolean;
     latencyMs?: number;
     message?: string;
+    details?: ServerHealthResult;
   } | null>(null);
+  const connSummary = getConnectionDetailsSummary();
 
   const [statusMessage, setStatusMessage] = useState<{ text: string; type: 'success' | 'error' | 'info' } | null>(null);
 
@@ -134,6 +136,7 @@ export const PrinterSettingsModal: React.FC<PrinterSettingsModalProps> = ({
           tested: true,
           ok: true,
           latencyMs: health.latencyMs,
+          details: health,
           message: isAr
             ? `تم الاتصال بالسيرفر تلقائياً بنجاح (${health.latencyMs}ms) 🟢`
             : `Server Auto-Connected (${health.latencyMs}ms)`,
@@ -144,6 +147,8 @@ export const PrinterSettingsModal: React.FC<PrinterSettingsModalProps> = ({
         setServerHealth({
           tested: true,
           ok: false,
+          latencyMs: health.latencyMs,
+          details: health,
           message: isAr ? `تنبيه الاتصال: ${health.error}` : `Connection notice: ${health.error}`,
         });
         setStatusMessage({ text: isAr ? `نتيجة الفحص التلقائي: ${health.error}` : `Auto server check: ${health.error}`, type: 'info' });
@@ -193,6 +198,7 @@ export const PrinterSettingsModal: React.FC<PrinterSettingsModalProps> = ({
         tested: true,
         ok: health.ok,
         latencyMs: health.latencyMs,
+        details: health,
         message: health.ok
           ? (isAr ? `متصل بالسيرفر بنجاح (${health.latencyMs}ms) 🟢` : `Connected (${health.latencyMs}ms)`)
           : (isAr ? `غير متصل بالسيرفر: ${health.error}` : `Disconnected: ${health.error}`),
@@ -1151,32 +1157,58 @@ export const PrinterSettingsModal: React.FC<PrinterSettingsModalProps> = ({
               </p>
             )}
 
-            {/* حالة خادم المزامنة التلقائي (مخفي الرابط) */}
-            <div className="pt-2 border-t border-indigo-100 dark:border-indigo-900/60 flex items-center justify-between gap-2 text-[11px]">
-              <span className="font-bold text-slate-600 dark:text-slate-400">
-                {isAr ? 'خادم المزامنة التلقائي:' : 'Auto Sync Server:'}
-              </span>
-              <div className="flex items-center gap-1.5">
-                <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full border ${
-                  serverHealth?.tested && !serverHealth.ok
-                    ? 'text-rose-600 dark:text-rose-400 bg-rose-50 dark:bg-rose-950/60 border-rose-200 dark:border-rose-800'
-                    : 'text-emerald-600 dark:text-emerald-400 bg-emerald-50 dark:bg-emerald-950/60 border-emerald-200 dark:border-emerald-800'
-                }`}>
-                  {serverHealth?.tested
-                    ? serverHealth.ok
-                      ? (isAr ? 'متصل تلقائياً ✓' : 'Auto Connected ✓')
-                      : (isAr ? 'السيرفر غير متاح حالياً (وضع محلي)' : 'Server Unreachable (Local Mode)')
-                    : (isAr ? 'يتم التحقق من السيرفر...' : 'Checking server...')}
+            {/* حالة خادم المزامنة وبيانات الاتصال */}
+            <div className="pt-2 border-t border-indigo-100 dark:border-indigo-900/60 space-y-2 text-[11px]">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-bold text-slate-600 dark:text-slate-400">
+                  {isAr ? 'خادم المزامنة التلقائي:' : 'Auto Sync Server:'}
                 </span>
-                <button
-                  type="button"
-                  onClick={handleTestAndSaveHostingerUrl}
-                  disabled={isTestingServer}
-                  className="px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-[10px] font-black transition-all cursor-pointer flex items-center gap-1 shrink-0 disabled:opacity-50"
-                >
-                  {isTestingServer ? <RefreshCw className="w-3 h-3 animate-spin" /> : <Globe className="w-3 h-3" />}
-                  <span>{isAr ? 'فحص الاتصال' : 'Test'}</span>
-                </button>
+                <div className="flex items-center gap-1.5">
+                  <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full border ${
+                    serverHealth?.tested && !serverHealth.ok
+                      ? 'text-rose-600 dark:text-rose-400 bg-rose-50 dark:bg-rose-950/60 border-rose-200 dark:border-rose-800'
+                      : 'text-emerald-600 dark:text-emerald-400 bg-emerald-50 dark:bg-emerald-950/60 border-emerald-200 dark:border-emerald-800'
+                  }`}>
+                    {serverHealth?.tested
+                      ? serverHealth.ok
+                        ? (isAr ? 'متصل تلقائياً ✓' : 'Auto Connected ✓')
+                        : (isAr ? 'السيرفر غير متاح حالياً (وضع محلي)' : 'Server Unreachable (Local Mode)')
+                      : (isAr ? 'يتم التحقق من السيرفر...' : 'Checking server...')}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={handleTestAndSaveHostingerUrl}
+                    disabled={isTestingServer}
+                    className="px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-[10px] font-black transition-all cursor-pointer flex items-center gap-1 shrink-0 disabled:opacity-50"
+                  >
+                    {isTestingServer ? <RefreshCw className="w-3 h-3 animate-spin" /> : <Globe className="w-3 h-3" />}
+                    <span>{isAr ? 'فحص الاتصال' : 'Test'}</span>
+                  </button>
+                </div>
+              </div>
+
+              <div className="p-2.5 rounded-xl bg-slate-50/90 dark:bg-slate-900/60 border border-slate-200/80 dark:border-slate-700/80 grid grid-cols-1 sm:grid-cols-2 gap-1.5 text-[10px]">
+                <div>
+                  <span className="text-slate-500 dark:text-slate-400 font-bold">{isAr ? 'السيرفر الرئيسي: ' : 'Main VPS: '}</span>
+                  <span className="font-mono font-bold text-slate-800 dark:text-slate-200" dir="ltr">
+                    {serverHealth?.details?.upstreamServerUrl || connSummary.hostingerServerUrl}
+                  </span>
+                </div>
+                <div>
+                  <span className="text-slate-500 dark:text-slate-400 font-bold">{isAr ? 'القاعدة: ' : 'DB: '}</span>
+                  <span className="font-mono font-bold text-slate-800 dark:text-slate-200" dir="ltr">
+                    {serverHealth?.details?.database || 'postgresql'}
+                    {serverHealth?.details?.dbConfig
+                      ? ` (${serverHealth.details.dbConfig.host}:${serverHealth.details.dbConfig.port}/${serverHealth.details.dbConfig.database})`
+                      : ''}
+                  </span>
+                </div>
+                <div className="sm:col-span-2 truncate">
+                  <span className="text-slate-500 dark:text-slate-400 font-bold">{isAr ? 'نقطة الاتصال الحالية: ' : 'Active URL: '}</span>
+                  <span className="font-mono font-bold text-slate-800 dark:text-slate-200" dir="ltr">
+                    {connSummary.activeApiUrl || serverHealth?.details?.serverUrl || '/api'}
+                  </span>
+                </div>
               </div>
             </div>
 

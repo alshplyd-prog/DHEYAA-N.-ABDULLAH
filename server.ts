@@ -76,6 +76,34 @@ function resolveUpstreamServerUrl(): string {
 
 const UPSTREAM_SERVER_URL = resolveUpstreamServerUrl();
 
+function getSanitizedDbConnectionInfo() {
+  let host = (process.env.DB_HOST || "127.0.0.1").trim();
+  let port = Number(process.env.DB_PORT || 5432) || 5432;
+  let database = (process.env.DB_NAME || "app_database").trim();
+  let user = (process.env.DB_USER || "app_user").trim();
+  const ssl = process.env.DB_SSL === "true";
+
+  const rawUrl = (process.env.DATABASE_URL || "").trim();
+  if (rawUrl && !rawUrl.toLowerCase().includes("supabase.co") && !rawUrl.includes("[password]")) {
+    try {
+      const parsed = new URL(rawUrl);
+      if (parsed.hostname) host = parsed.hostname;
+      if (parsed.port) port = Number(parsed.port) || port;
+      if (parsed.pathname && parsed.pathname !== "/") database = parsed.pathname.replace(/^\//, "");
+      if (parsed.username) user = decodeURIComponent(parsed.username);
+    } catch {}
+  }
+
+  return {
+    host,
+    port,
+    database,
+    user,
+    ssl,
+    envConfigured: hasPgEnvConfigured(),
+  };
+}
+
 function isRunningOnUpstreamHost(): boolean {
   if (!UPSTREAM_SERVER_URL) return false;
   try {
@@ -322,9 +350,11 @@ function enqueueAndForwardUpstreamMutation(method: string, url: string, body?: a
     if (!cleanUrl.startsWith("/api/")) return;
     let outbox = fileDb.get<any>(UPSTREAM_OUTBOX_KEY) || [];
     if (!Array.isArray(outbox)) outbox = [];
-    // Deduplicate redundant /api/sync/reconcile snapshots so the outbox never bloats with 1MB+ duplicates
+    // Deduplicate redundant /api/sync/reconcile snapshots and identical /api/customers writes so outbox stays compact
     if (cleanUrl.startsWith("/api/sync/reconcile")) {
       outbox = outbox.filter((e: any) => !String(e?.url || "").startsWith("/api/sync/reconcile"));
+    } else if (method === "POST" && cleanUrl === "/api/customers" && body?.id) {
+      outbox = outbox.filter((e: any) => !(e?.method === "POST" && e?.url === "/api/customers" && e?.body?.id === body.id));
     }
     outbox.push({
       id: `up_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
@@ -2453,6 +2483,8 @@ async function startServer() {
   app.get("/api/health", async (req, res) => {
     let deletedCount = 0;
     let upstreamDbType: string | null = null;
+    let upstreamHttpReachable = false;
+    let upstreamSyncReachable = upstreamConnected;
     try {
       if (!isPgConfigured() && hasPgEnvConfigured()) {
         const recovered = await probePgConnection().catch(() => false);
@@ -2466,19 +2498,37 @@ async function startServer() {
           new Promise<any[]>((resolve) => setTimeout(() => resolve([]), 2000)),
         ]);
         if (dRes && dRes[0]?.count) deletedCount = Number(dRes[0].count);
-      } else if (UPSTREAM_SERVER_URL && process.env.DISABLE_UPSTREAM_SYNC !== "true" && !isRunningOnUpstreamHost() && !isUpstreamInCooldown()) {
-        const upHealth = await fetchJsonWithTimeout(`${UPSTREAM_SERVER_URL}/api/health`, 3000);
-        if (upHealth && upHealth.status === "ok") {
-          markUpstreamHealthy();
-          upstreamDbType = upHealth.database || "postgresql";
-          if (upHealth.deletedCount !== undefined) deletedCount = Number(upHealth.deletedCount) || 0;
-          if (upHealth.syncVersion) {
-            const v = Number(upHealth.syncVersion);
-            if (!isNaN(v) && v > globalSyncVersion) globalSyncVersion = v;
+      } else if (UPSTREAM_SERVER_URL && process.env.DISABLE_UPSTREAM_SYNC !== "true" && !isRunningOnUpstreamHost()) {
+        if (!isUpstreamInCooldown()) {
+          const [upHealth, upVersion] = await Promise.all([
+            fetchJsonWithTimeout(`${UPSTREAM_SERVER_URL}/api/health`, 2500),
+            fetchJsonWithTimeout(`${UPSTREAM_SERVER_URL}/api/sync/version`, 2200),
+          ]);
+          upstreamHttpReachable = Boolean(upHealth && upHealth.status === "ok");
+          const syncOk = Boolean(upVersion && upVersion.syncVersion !== undefined);
+          if (upstreamHttpReachable) {
+            upstreamDbType = upHealth.database || "postgresql";
+            if (upHealth.deletedCount !== undefined) deletedCount = Number(upHealth.deletedCount) || 0;
+            if (upHealth.syncVersion) {
+              const v = Number(upHealth.syncVersion);
+              if (!isNaN(v) && v > globalSyncVersion) globalSyncVersion = v;
+            }
           }
-          void flushUpstreamOutbox().catch(() => 0);
+          if (upstreamHttpReachable && syncOk) {
+            markUpstreamHealthy();
+            upstreamSyncReachable = true;
+            if (upVersion.syncVersion) {
+              const v = Number(upVersion.syncVersion);
+              if (!isNaN(v) && v > globalSyncVersion) globalSyncVersion = v;
+            }
+            void flushUpstreamOutbox().catch(() => 0);
+          } else {
+            // Do not falsely clear circuit breaker if /api/health returns 200 while PostgreSQL /api/sync/version hangs
+            markUpstreamFailure(15_000);
+            upstreamSyncReachable = false;
+          }
         } else {
-          markUpstreamFailure(10_000);
+          upstreamSyncReachable = false;
         }
       }
     } catch (e) {}
@@ -2487,8 +2537,12 @@ async function startServer() {
       status: "ok",
       database: isPgConfigured() ? "postgresql" : (upstreamConnected ? "upstream-postgresql" : "filedb"),
       upstreamConnected,
+      upstreamHttpReachable,
+      upstreamSyncReachable,
       upstreamDatabase: upstreamDbType,
+      upstreamServerUrl: UPSTREAM_SERVER_URL,
       pgConfigured: isPgConfigured(),
+      dbConfig: getSanitizedDbConnectionInfo(),
       upstreamOutboxPending: (fileDb.get<any>(UPSTREAM_OUTBOX_KEY) || []).length,
       persistent: true,
       syncVersion: globalSyncVersion,
@@ -2527,7 +2581,7 @@ async function startServer() {
       }
 
       const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 7500);
+      const timer = setTimeout(() => controller.abort(), 5500);
       const upRes = await fetch(`${rawUrl}/api/health`, {
         signal: controller.signal,
         headers: { Accept: "application/json" },
@@ -2537,6 +2591,7 @@ async function startServer() {
       if (!upRes.ok) {
         return res.json({
           ok: false,
+          serverUrl: rawUrl,
           latencyMs,
           error: `HTTP ${upRes.status}: ${upRes.statusText}`,
         });
@@ -2545,28 +2600,58 @@ async function startServer() {
       if (ct.includes("text/html")) {
         return res.json({
           ok: false,
+          serverUrl: rawUrl,
           latencyMs,
           error: "الخادم أرجع صفحة HTML بدلاً من API JSON",
         });
       }
       const data = await upRes.json().catch(() => null);
       if (!data || typeof data !== "object") {
-        return res.json({ ok: false, latencyMs, error: "استجابة JSON غير صالحة من السيرفر" });
+        return res.json({ ok: false, serverUrl: rawUrl, latencyMs, error: "استجابة JSON غير صالحة من السيرفر" });
       }
+
+      // Also verify that PostgreSQL sync routes (/api/sync/version) actually respond and are not deadlocked
+      const verRes = await fetchJsonWithTimeout(`${rawUrl}/api/sync/version`, 3500);
+      const syncReachable = Boolean(verRes && verRes.syncVersion !== undefined);
+      const totalLatencyMs = Date.now() - start;
+
+      if (!syncReachable) {
+        if (rawUrl === UPSTREAM_SERVER_URL) {
+          markUpstreamFailure(15_000);
+        }
+        return res.json({
+          ok: false,
+          httpReachable: true,
+          syncReachable: false,
+          serverUrl: rawUrl,
+          status: "db-stalled",
+          database: data.database || "postgresql",
+          pgConfigured: Boolean(data.pgConfigured),
+          contractsCount: data.contractsCount,
+          latencyMs: totalLatencyMs,
+          error: `خادم الويب يعمل على (${rawUrl})، لكن مسار المزامنة وقاعدة البيانات لا يستجيب (انتهت المهلة) — يحتاج السيرفر الرئيسي لإعادة تشغيل أو فحص PostgreSQL`,
+        });
+      }
+
       if (rawUrl === UPSTREAM_SERVER_URL) {
-        upstreamConnected = true;
+        markUpstreamHealthy();
       }
       return res.json({
         ok: true,
+        httpReachable: true,
+        syncReachable: true,
+        serverUrl: rawUrl,
         status: data.status || "ok",
         database: data.database || "postgresql",
+        pgConfigured: Boolean(data.pgConfigured),
         contractsCount: data.contractsCount,
-        latencyMs,
+        syncVersion: verRes.syncVersion,
+        latencyMs: totalLatencyMs,
       });
     } catch (err: any) {
       const latencyMs = Date.now() - start;
       if (rawUrl === UPSTREAM_SERVER_URL) {
-        upstreamConnected = false;
+        markUpstreamFailure(15_000);
       }
       const tcpOpen = parsedHost ? await testTcpPort(parsedHost, parsedPort, 1200) : false;
       const errorMsg =
@@ -2577,6 +2662,9 @@ async function startServer() {
           : err?.message || "تعذر الوصول إلى السيرفر";
       return res.json({
         ok: false,
+        httpReachable: false,
+        syncReachable: false,
+        serverUrl: rawUrl,
         tcpOpen,
         latencyMs,
         error: errorMsg,

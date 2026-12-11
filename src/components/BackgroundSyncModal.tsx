@@ -47,7 +47,7 @@ import {
   auditAndRequeueUnsyncedPayments,
   verifyAndReconcileWithServer,
 } from '../lib/postgresClient';
-import { getCustomServerUrl, setCustomServerUrl, checkServerHealth } from '../lib/apiConfig';
+import { checkServerHealth, getConnectionDetailsSummary, ServerHealthResult } from '../lib/apiConfig';
 
 interface BackgroundSyncModalProps {
   isOpen: boolean;
@@ -78,10 +78,24 @@ export const BackgroundSyncModal: React.FC<BackgroundSyncModalProps> = ({
   const [pruneStatus, setPruneStatus] = useState(get5DayPruneAndPollStatus());
   const [isPruningNow, setIsPruningNow] = useState(false);
   const [confirmClear, setConfirmClear] = useState(false);
+  const [serverConnInfo, setServerConnInfo] = useState<ServerHealthResult | null>(null);
+  const [isCheckingConn, setIsCheckingConn] = useState(false);
+  const connSummary = getConnectionDetailsSummary();
 
   const showToast = (msg: string) => {
     setToastMessage(msg);
     setTimeout(() => setToastMessage(null), 3500);
+  };
+
+  const refreshServerConnectionInfo = async () => {
+    setIsCheckingConn(true);
+    try {
+      const info = await checkServerHealth();
+      setServerConnInfo(info);
+    } catch {
+    } finally {
+      setIsCheckingConn(false);
+    }
   };
 
   const loadHealthAndQueue = async () => {
@@ -101,6 +115,7 @@ export const BackgroundSyncModal: React.FC<BackgroundSyncModalProps> = ({
   useEffect(() => {
     if (isOpen) {
       loadHealthAndQueue();
+      refreshServerConnectionInfo();
       const unsub = subscribeToQueueChange(() => {
         loadHealthAndQueue();
       });
@@ -127,7 +142,10 @@ export const BackgroundSyncModal: React.FC<BackgroundSyncModalProps> = ({
     setIsTesting(true);
     setTestResult(null);
     try {
-      const res = await triggerForceBackgroundSyncTest();
+      const [res] = await Promise.all([
+        triggerForceBackgroundSyncTest(),
+        refreshServerConnectionInfo(),
+      ]);
       setTestResult(res);
       await loadHealthAndQueue();
       showToast(
@@ -335,6 +353,104 @@ export const BackgroundSyncModal: React.FC<BackgroundSyncModalProps> = ({
               </div>
             </div>
           )}
+
+          {/* Connection & Database Details Card */}
+          <div className="p-3.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/90 dark:bg-slate-800/60 space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Server className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
+                <h3 className="text-xs font-black text-slate-800 dark:text-slate-100">
+                  {isAr ? 'بيانات الاتصال بالخادم وقاعدة البيانات' : 'Server & Database Connection Details'}
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={refreshServerConnectionInfo}
+                disabled={isCheckingConn}
+                className="px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-[10px] font-black flex items-center gap-1 cursor-pointer disabled:opacity-60 transition-all"
+              >
+                <RefreshCw className={`w-3 h-3 ${isCheckingConn ? 'animate-spin' : ''}`} />
+                <span>{isAr ? 'تحديث الفحص' : 'Refresh'}</span>
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-[11px]">
+              <div className="p-2 rounded-lg bg-white dark:bg-slate-900/70 border border-slate-200/80 dark:border-slate-700/80">
+                <div className="text-[10px] text-slate-500 dark:text-slate-400 font-bold">
+                  {isAr ? 'السيرفر الرئيسي (Hostinger VPS)' : 'Main VPS Server'}
+                </div>
+                <div className="font-mono font-bold text-slate-800 dark:text-slate-200 break-all mt-0.5" dir="ltr">
+                  {serverConnInfo?.upstreamServerUrl || connSummary.hostingerServerUrl}
+                </div>
+              </div>
+
+              <div className="p-2 rounded-lg bg-white dark:bg-slate-900/70 border border-slate-200/80 dark:border-slate-700/80">
+                <div className="text-[10px] text-slate-500 dark:text-slate-400 font-bold">
+                  {isAr ? 'نقطة الاتصال النشطة' : 'Active API Endpoint'}
+                </div>
+                <div className="font-mono font-bold text-slate-800 dark:text-slate-200 break-all mt-0.5" dir="ltr">
+                  {connSummary.activeApiUrl || serverConnInfo?.serverUrl || '/api'}
+                </div>
+              </div>
+
+              <div className="p-2 rounded-lg bg-white dark:bg-slate-900/70 border border-slate-200/80 dark:border-slate-700/80">
+                <div className="text-[10px] text-slate-500 dark:text-slate-400 font-bold">
+                  {isAr ? 'وضع قاعدة البيانات' : 'Database Engine'}
+                </div>
+                <div className="font-bold text-slate-800 dark:text-slate-200 mt-0.5 flex items-center gap-1.5 flex-wrap">
+                  <span className="font-mono">
+                    {serverConnInfo?.database || (isCheckingConn ? '...' : 'unknown')}
+                  </span>
+                  {serverConnInfo?.latencyMs ? (
+                    <span className="text-[10px] font-mono px-1.5 py-0.2 rounded bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300">
+                      {serverConnInfo.latencyMs}ms
+                    </span>
+                  ) : null}
+                </div>
+              </div>
+
+              <div className="p-2 rounded-lg bg-white dark:bg-slate-900/70 border border-slate-200/80 dark:border-slate-700/80">
+                <div className="text-[10px] text-slate-500 dark:text-slate-400 font-bold">
+                  {isAr ? 'إعدادات PostgreSQL' : 'PostgreSQL Config'}
+                </div>
+                <div className="font-mono text-[10px] font-bold text-slate-800 dark:text-slate-200 mt-0.5 break-all" dir="ltr">
+                  {serverConnInfo?.dbConfig
+                    ? `${serverConnInfo.dbConfig.host}:${serverConnInfo.dbConfig.port} / ${serverConnInfo.dbConfig.database} (${serverConnInfo.dbConfig.user})`
+                    : '127.0.0.1:5432 / app_database'}
+                </div>
+              </div>
+            </div>
+
+            {serverConnInfo && !serverConnInfo.ok && (
+              <div className="p-2.5 rounded-lg bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-800 text-[11px] font-bold text-amber-900 dark:text-amber-200 flex items-start gap-2">
+                <AlertCircle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                <div>
+                  <p>{serverConnInfo.error || (isAr ? 'تعذر إتمام مزامنة السيرفر الرئيسي' : 'Main server sync unavailable')}</p>
+                  {typeof serverConnInfo.upstreamOutboxPending === 'number' && serverConnInfo.upstreamOutboxPending > 0 && (
+                    <p className="text-[10px] font-medium mt-0.5 opacity-90">
+                      {isAr
+                        ? `يوجد ${serverConnInfo.upstreamOutboxPending} عملية محفوظة بأمان في صندوق الرفع بانتظار استجابة السيرفر الرئيسي.`
+                        : `${serverConnInfo.upstreamOutboxPending} items queued safely in server outbox.`}
+                    </p>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {serverConnInfo?.ok && (
+              <div className="p-2 rounded-lg bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 text-[11px] font-bold text-emerald-800 dark:text-emerald-300 flex items-center justify-between">
+                <span className="flex items-center gap-1.5">
+                  <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
+                  {isAr ? 'اتصال قاعدة البيانات والمزامنة فعال 100%' : 'Database & Sync Connection Healthy'}
+                </span>
+                {typeof serverConnInfo.contractsCount === 'number' && (
+                  <span className="text-[10px] font-mono">
+                    {isAr ? `${serverConnInfo.contractsCount} عقد` : `${serverConnInfo.contractsCount} contracts`}
+                  </span>
+                )}
+              </div>
+            )}
+          </div>
 
           {/* 5-Layer Shield Diagnostics Grid */}
           <div>

@@ -434,7 +434,48 @@ export async function universalApiFetch(
   return fetchWithFallback(endpoint, options, 12000);
 }
 
-export async function checkServerHealth(url?: string): Promise<{ ok: boolean; status?: string; database?: string; latencyMs: number; error?: string }> {
+export interface ServerHealthResult {
+  ok: boolean;
+  status?: string;
+  database?: string;
+  latencyMs: number;
+  error?: string;
+  serverUrl?: string;
+  upstreamServerUrl?: string;
+  pgConfigured?: boolean;
+  upstreamConnected?: boolean;
+  upstreamHttpReachable?: boolean;
+  upstreamSyncReachable?: boolean;
+  upstreamOutboxPending?: number;
+  contractsCount?: number;
+  syncVersion?: number;
+  dbConfig?: {
+    host: string;
+    port: number;
+    database: string;
+    user: string;
+    ssl: boolean;
+    envConfigured: boolean;
+  };
+}
+
+export function getConnectionDetailsSummary() {
+  const activeApiUrl = getApiBaseUrl();
+  const hostingerServerUrl = getHostingerServerUrl();
+  const publicShareUrl = getPublicShareBaseUrl();
+  const isNative = isNativeOrApkEnvironment();
+  const browserOrigin =
+    typeof window !== 'undefined' && window.location?.origin ? window.location.origin : '';
+  return {
+    activeApiUrl,
+    hostingerServerUrl,
+    publicShareUrl,
+    isNative,
+    browserOrigin,
+  };
+}
+
+export async function checkServerHealth(url?: string): Promise<ServerHealthResult> {
   const start = Date.now();
   const isNative = isNativeOrApkEnvironment();
   const baseUrl = url ? url.trim().replace(/\/+$/, '') : getApiBaseUrl();
@@ -476,6 +517,7 @@ export async function checkServerHealth(url?: string): Promise<{ ok: boolean; st
       if (ct.includes('text/html') || (res.url && res.url.includes('accounts.google.com'))) {
         return {
           ok: false,
+          serverUrl: baseUrl || targetUrl,
           latencyMs,
           error: 'استجابة السيرفر غير صالحة (تم إرجاع صفحة HTML بدلاً من JSON)',
         };
@@ -484,19 +526,38 @@ export async function checkServerHealth(url?: string): Promise<{ ok: boolean; st
       if (!data || typeof data !== 'object') {
         return {
           ok: false,
+          serverUrl: baseUrl || targetUrl,
           latencyMs,
           error: 'تعذر قراءة بيانات فحص السيرفر',
         };
       }
+
+      const commonMeta = {
+        serverUrl: data.serverUrl || baseUrl || (typeof window !== 'undefined' ? window.location.origin : ''),
+        upstreamServerUrl: data.upstreamServerUrl || HOSTINGER_DEFAULT_SERVER,
+        database: data.database,
+        pgConfigured: data.pgConfigured,
+        upstreamConnected: data.upstreamConnected,
+        upstreamHttpReachable: data.upstreamHttpReachable ?? data.httpReachable,
+        upstreamSyncReachable: data.upstreamSyncReachable ?? data.syncReachable,
+        upstreamOutboxPending: data.upstreamOutboxPending,
+        contractsCount: data.contractsCount,
+        syncVersion: data.syncVersion,
+        dbConfig: data.dbConfig,
+      };
+
       if (isHttpsPageTestingHttpTarget && data.ok === false) {
         return {
+          ...commonMeta,
           ok: false,
+          status: data.status || 'error',
           latencyMs: data.latencyMs || latencyMs,
           error: data.error || 'تعذر الاتصال بالسيرفر',
         };
       }
       if (!isNative && !url && data.database === 'filedb' && data.upstreamConnected === false && data.pgConfigured === false) {
         return {
+          ...commonMeta,
           ok: false,
           status: 'local-only',
           database: 'filedb',
@@ -505,6 +566,7 @@ export async function checkServerHealth(url?: string): Promise<{ ok: boolean; st
         };
       }
       return {
+        ...commonMeta,
         ok: true,
         status: data.status || 'ok',
         database: data.database || 'postgresql',
@@ -513,6 +575,7 @@ export async function checkServerHealth(url?: string): Promise<{ ok: boolean; st
     } else {
       return {
         ok: false,
+        serverUrl: baseUrl || targetUrl,
         latencyMs,
         error: `HTTP ${res.status}: ${res.statusText}`,
       };
@@ -521,9 +584,9 @@ export async function checkServerHealth(url?: string): Promise<{ ok: boolean; st
     const latencyMs = Date.now() - start;
     return {
       ok: false,
+      serverUrl: baseUrl || targetUrl,
       latencyMs,
       error: err.name === 'AbortError' ? 'انتهت مهلة الاتصال بالخادم (Timeout)' : (err.message || 'تعذر الاتصال بالخادم'),
     };
   }
 }
-
