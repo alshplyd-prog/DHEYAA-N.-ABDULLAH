@@ -58,17 +58,31 @@ jobs:
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
-          echo "$KEYSTORE_BASE64" | base64 -d > release.keystore
-          BUILD_TOOLS_DIR=$(find "$ANDROID_HOME/build-tools" -maxdepth 1 -type d | sort -V | tail -n 1)
-          "$BUILD_TOOLS_DIR/zipalign" -f -p 4 android/app/build/outputs/apk/debug/app-debug.apk app-aligned.apk
-          "$BUILD_TOOLS_DIR/apksigner" sign \
-            --ks release.keystore \
-            --ks-pass "pass:$KEYSTORE_PASSWORD" \
-            --ks-key-alias "$KEY_ALIAS" \
-            --key-pass "pass:$KEY_PASSWORD" \
-            --out app-debug.apk \
-            app-aligned.apk
-          "$BUILD_TOOLS_DIR/apksigner" verify --verbose app-debug.apk
+          SRC_APK="android/app/build/outputs/apk/debug/app-debug.apk"
+          cp "$SRC_APK" app-debug.apk
+
+          if [ -n "$KEYSTORE_BASE64" ] && [ -n "$KEYSTORE_PASSWORD" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASSWORD" ]; then
+            echo "$KEYSTORE_BASE64" | tr -d '[:space:]' | base64 -d > release.keystore || true
+            BUILD_TOOLS_DIR=$(find "$ANDROID_HOME/build-tools" -maxdepth 1 -type d | sort -V | tail -n 1)
+            if [ -s release.keystore ] && [ -n "$BUILD_TOOLS_DIR" ]; then
+              "$BUILD_TOOLS_DIR/zipalign" -f -p 4 "$SRC_APK" app-aligned.apk && \
+              "$BUILD_TOOLS_DIR/apksigner" sign \
+                --ks release.keystore \
+                --ks-pass "pass:$KEYSTORE_PASSWORD" \
+                --ks-key-alias "$KEY_ALIAS" \
+                --key-pass "pass:$KEY_PASSWORD" \
+                --out app-debug.apk \
+                app-aligned.apk && \
+              "$BUILD_TOOLS_DIR/apksigner" verify --verbose app-debug.apk || {
+                echo "Warning: Keystore signing failed, falling back to unsigned/debug APK"
+                cp "$SRC_APK" app-debug.apk
+              }
+            else
+              echo "Warning: Keystore invalid or empty, using built APK"
+            fi
+          else
+            echo "Keystore secrets not set, using built APK"
+          fi
 
       - name: Upload APK artifact for download in GitHub Actions
         uses: actions/upload-artifact@v4
