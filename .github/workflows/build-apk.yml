@@ -17,8 +17,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: '20'
-          cache: 'npm'
+          node-version: '22'
 
       - name: Setup Java 21 with Gradle Cache
         uses: actions/setup-java@v4
@@ -29,7 +28,7 @@ jobs:
 
       - name: Install dependencies and build web assets
         run: |
-          npm ci
+          npm install --no-audit --no-fund
           npm run build
           npx cap sync android
 
