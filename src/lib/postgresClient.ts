@@ -2426,6 +2426,7 @@ async function saveToPostgres(endpoint: string, method: string = 'POST', data?: 
   let directActionId = typeof pendingActionRef === 'string' ? pendingActionRef : '';
   const rawTable = endpoint.split('/')[0].replace('-', '_');
   const docId = endpoint.split('/')[1] || data?.id;
+  let writeSucceeded = false;
 
   try {
     if (!directActionId && pendingActionRef && typeof (pendingActionRef as any).then === 'function') {
@@ -2442,9 +2443,8 @@ async function saveToPostgres(endpoint: string, method: string = 'POST', data?: 
       headers: { 'Content-Type': 'application/json' },
       body: data ? JSON.stringify(data) : undefined,
       keepalive: true,
-    }, 15000).catch(() => null);
+    }, 10000).catch(() => null);
 
-    let writeSucceeded = false;
     const ct = res?.headers?.get('content-type') || '';
     if (res && res.ok && res.status >= 200 && res.status < 300 && !ct.includes('text/html')) {
       writeSucceeded = true;
@@ -2477,6 +2477,12 @@ async function saveToPostgres(endpoint: string, method: string = 'POST', data?: 
   } finally {
     if (directActionId) {
       clearActionInFlightDirect(directActionId);
+      // If direct REST save failed while online, immediately trigger batch queue flush instead of waiting 15s
+      if (!writeSucceeded && typeof navigator !== 'undefined' && navigator.onLine !== false) {
+        setTimeout(() => {
+          flushPendingQueue().catch(() => {});
+        }, 350);
+      }
     }
   }
 }
@@ -2598,7 +2604,7 @@ export async function reconcileAllLocalWithDatabase(options?: {
     // 2. Fetch atomic full snapshot from server (unless on cooldown after a previous timeout)
     const canTrySyncAll = Date.now() >= syncAllCooldownUntil;
     const res = canTrySyncAll
-      ? await fetchWithFallback('/api/sync/all', undefined, 20000).catch(() => null)
+      ? await fetchWithFallback('/api/sync/all', undefined, 15000).catch(() => null)
       : null;
 
     if (res && res.ok) {
@@ -5215,7 +5221,7 @@ export async function forceRefreshAllDataFromPostgres(options?: { skipFlush?: bo
     // Try atomic full sync endpoint first unless in cooldown after timeout
     if (Date.now() >= syncAllCooldownUntil) {
       try {
-        const allRes = await fetchWithFallback('/api/sync/all', undefined, 20000);
+        const allRes = await fetchWithFallback('/api/sync/all', undefined, 15000);
         if (allRes && allRes.ok) {
           const data = await allRes.json();
           if (data && data.success) {
@@ -5309,12 +5315,12 @@ export async function forceRefreshAllDataFromPostgres(options?: { skipFlush?: bo
 
     let successCount = 0;
     const fetchedTables = new Set<string>();
-    const BATCH_SIZE = 3;
+    const BATCH_SIZE = 4;
     for (let i = 0; i < tableEndpoints.length; i += BATCH_SIZE) {
       const slice = tableEndpoints.slice(i, i + BATCH_SIZE);
       const batchResults = await Promise.allSettled(
         slice.map(async ({ table, endpoint }) => {
-          const res = await fetchWithFallback(`/api/${endpoint}`, undefined, 20000);
+          const res = await fetchWithFallback(`/api/${endpoint}`, undefined, 12000);
           if (res && res.ok) {
             const data = await res.json();
             if (Array.isArray(data)) {

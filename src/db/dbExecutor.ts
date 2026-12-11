@@ -143,7 +143,7 @@ class AsyncSemaphore {
   }
 }
 
-const pgSemaphore = new AsyncSemaphore(8);
+const pgSemaphore = new AsyncSemaphore(16);
 
 export async function executePgStrict(sql: string, params: any[] = []): Promise<any[]> {
   if (!isPgConfigured()) {

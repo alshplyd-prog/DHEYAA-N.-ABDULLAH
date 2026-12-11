@@ -1177,9 +1177,20 @@ async function executeActionViaRestEndpoint(action: PendingAction): Promise<bool
     if (ct.includes('text/html')) {
       return false;
     }
-    const data = await res.json().catch(() => null);
-    if (!data || data.error) {
-      return false;
+    if (res.status === 204) {
+      return true;
+    }
+    const rawText = await res.text().catch(() => '');
+    if (!rawText || !rawText.trim()) {
+      return true;
+    }
+    try {
+      const data = JSON.parse(rawText);
+      if (data && (data.error || data.success === false)) {
+        return false;
+      }
+    } catch {
+      // Non-HTML 2xx response without JSON error payload
     }
     return true;
   } catch (e) {
@@ -1189,6 +1200,8 @@ async function executeActionViaRestEndpoint(action: PendingAction): Promise<bool
 
 let isFlushing = false;
 let lastFlushStartTime = 0;
+let inFlightFlushPromise: Promise<{ flushed: number; remaining: number }> | null = null;
+let pendingFollowUpFlush = false;
 let hasHydratedIdbQueueOnce = false;
 
 async function getPendingQueueFastForUpload(): Promise<PendingAction[]> {
@@ -1226,10 +1239,9 @@ async function getPendingQueueFastForUpload(): Promise<PendingAction[]> {
     }
 
     // Only wait on IndexedDB on initial hydration or when localStorage & native are empty
-    // Avoids adding a 350ms IDB stall to every live flush
     let idbActions: PendingAction[] = [];
     if (!hasHydratedIdbQueueOnce || (localActions.length === 0 && nativeActions.length === 0)) {
-      idbActions = await withTimeout(getActionsFromIndexedDb(), 180, [] as PendingAction[]);
+      idbActions = await withTimeout(getActionsFromIndexedDb(), 160, [] as PendingAction[]);
       hasHydratedIdbQueueOnce = true;
     }
 
@@ -1275,309 +1287,338 @@ async function getPendingQueueFastForUpload(): Promise<PendingAction[]> {
  */
 export async function flushPendingQueue(): Promise<{ flushed: number; remaining: number }> {
   const now = Date.now();
-  if (isFlushing) {
-    // Watchdog check: If flushing has been active for more than 15 seconds, force-reset the lock to prevent deadlock
-    if (now - lastFlushStartTime < 15000) {
-      const q = getPendingQueueSync();
-      return { flushed: 0, remaining: q.filter((i) => i.status !== 'synced').length };
+  if (isFlushing && inFlightFlushPromise) {
+    if (now - lastFlushStartTime < 20000) {
+      pendingFollowUpFlush = true;
+      return inFlightFlushPromise;
     }
-    console.warn('[Offline Sync Engine] Previous flush lock timed out (>15s). Resetting lock to unfreeze sync.');
+    console.warn('[Offline Sync Engine] Previous flush lock timed out (>20s). Resetting lock to unfreeze sync.');
     isFlushing = false;
+    inFlightFlushPromise = null;
   }
 
-  isFlushing = true;
-  lastFlushStartTime = Date.now();
-  const verifiedSyncedIds: string[] = [];
-  let activeRemaining = 0;
+  const runFlush = async (): Promise<{ flushed: number; remaining: number }> => {
+    isFlushing = true;
+    lastFlushStartTime = Date.now();
+    const verifiedSyncedIds: string[] = [];
+    let activeRemaining = 0;
 
-  try {
-    const queue = await getPendingQueueFastForUpload();
+    try {
+      const queue = await getPendingQueueFastForUpload();
 
-    // 1. Select ALL un-synced actions, skipping ones currently being uploaded directly (< 4s old) so REST + batch don't double-send
-    const nowCheck = Date.now();
-    const actionsToSync = queue.filter((item) => {
-      if (item.status === 'synced') return false;
-      const inFlightAt = inFlightDirectActionIds.get(item.id);
-      if (inFlightAt && nowCheck - inFlightAt < 4000) {
-        return false;
-      }
-      return true;
-    });
-
-    if (actionsToSync.length === 0) {
-      isFlushing = false;
-      const actualPending = queue.filter((i) => i.status !== 'synced').length;
-      if (actualPending === 0) {
-        notifyQueueListeners(0);
-      }
-      return { flushed: 0, remaining: actualPending };
-    }
-
-    console.log(`[Offline Sync Engine] Initiating immediate upload for ${actionsToSync.length} offline actions...`);
-
-    const timestampNow = Date.now();
-    // 2. Mark candidate actions as 'syncing' and save synchronously to memory/localStorage immediately
-    for (const action of actionsToSync) {
-      action.status = 'syncing';
-      action.lastAttemptAt = timestampNow;
-    }
-    localStorage.setItem(QUEUE_KEY, JSON.stringify(queue));
-
-    // 3. Path A: Send Batch Request to /api/sync/batch in chunks of 50 immediately
-    let processedIdsFromBatch: string[] = [];
-    let lastBatchErrorMsg: string | null = null;
-    const BATCH_CHUNK = 50;
-    for (let b = 0; b < actionsToSync.length; b += BATCH_CHUNK) {
-      const batchSlice = actionsToSync.slice(b, b + BATCH_CHUNK);
-      try {
-        const response = await fetchWithFallback(
-          '/api/sync/batch',
-          {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ actions: batchSlice }),
-          },
-          20000
-        );
-
-        if (response && response.ok && response.status >= 200 && response.status < 300) {
-          if (response.url && response.url.includes('accounts.google.com')) {
-            lastBatchErrorMsg = 'تم التوجيه لصفحة تسجيل الدخول';
-            continue;
-          }
-          const ct = (response.headers?.get('content-type') || '').toLowerCase();
-          if (!ct.includes('text/html')) {
-            const data = await response.json().catch(() => null);
-            if (data && Array.isArray(data.processedIds)) {
-              processedIdsFromBatch.push(...data.processedIds);
-            } else if (data && data.success) {
-              processedIdsFromBatch.push(...batchSlice.map((a) => a.id));
-            } else if (data?.error) {
-              lastBatchErrorMsg = String(data.error);
-            }
-          } else {
-            lastBatchErrorMsg = 'استجابة HTML غير صالحة من الخادم';
-          }
-        } else if (response) {
-          lastBatchErrorMsg = `HTTP ${response.status}`;
+      // 1. Select ALL un-synced actions, skipping ones currently being uploaded directly (< 3s old) so REST + batch don't double-send
+      const nowCheck = Date.now();
+      let skippedInFlightCount = 0;
+      const actionsToSync = queue.filter((item) => {
+        if (item.status === 'synced') return false;
+        const inFlightAt = inFlightDirectActionIds.get(item.id);
+        if (inFlightAt && nowCheck - inFlightAt < 3000) {
+          skippedInFlightCount++;
+          return false;
         }
-      } catch (netErr: any) {
-        lastBatchErrorMsg = netErr?.message ? String(netErr.message) : 'تعذر الوصول إلى السيرفر';
-        console.log('[Offline Sync Engine] Batch endpoint chunk notice, falling back:', lastBatchErrorMsg);
-      }
-    }
+        return true;
+      });
 
-    const batchConfirmedSet = new Set(processedIdsFromBatch);
-    const pendingFallbackActions: PendingAction[] = [];
-
-    // 4. Collect batch confirmed items immediately
-    for (const action of actionsToSync) {
-      if (batchConfirmedSet.has(action.id)) {
-        action.status = 'synced';
-        action.syncedAt = Date.now();
-        action.error = null;
-        verifiedSyncedIds.push(action.id);
-      } else {
-        pendingFallbackActions.push(action);
-      }
-    }
-
-    // 5. Fallback path for unconfirmed actions (parallel chunks of 6)
-    if (pendingFallbackActions.length > 0) {
-      const CHUNK_SIZE = 6;
-      for (let i = 0; i < pendingFallbackActions.length; i += CHUNK_SIZE) {
-        const chunk = pendingFallbackActions.slice(i, i + CHUNK_SIZE);
-        await Promise.all(
-          chunk.map(async (action) => {
-            const executedViaRest = await executeActionViaRestEndpoint(action);
-            if (executedViaRest) {
-              action.status = 'synced';
-              action.syncedAt = Date.now();
-              action.error = null;
-              verifiedSyncedIds.push(action.id);
-              return;
+      if (actionsToSync.length === 0) {
+        const actualPending = queue.filter((i) => i.status !== 'synced').length;
+        if (actualPending === 0) {
+          notifyQueueListeners(0);
+        } else if (skippedInFlightCount > 0 && typeof navigator !== 'undefined' && navigator.onLine !== false) {
+          // Ensure if direct REST call hangs or fails, we re-check quickly instead of waiting 15s
+          setTimeout(() => {
+            if (getPendingQueueSync().length > 0 && !isFlushing) {
+              flushPendingQueue().catch(() => {});
             }
-
-            // Otherwise revert to pending for next retry with diagnostic reason
-            action.status = 'pending';
-            action.retryCount = (action.retryCount || 0) + 1;
-            action.error = lastBatchErrorMsg || 'بانتظار الاتصال بسيرفر هوستنجر';
-          })
-        );
-      }
-    }
-
-    // 5.5. Reconcile any still-unconfirmed actions against server state (/api/sync/verify-match)
-    const stillUnverified = pendingFallbackActions.filter((a) => !verifiedSyncedIds.includes(a.id));
-    if (stillUnverified.length > 0) {
-      try {
-        const contractIds: string[] = [];
-        const paymentIds: string[] = [];
-        const inventoryIds: string[] = [];
-        const repIds: string[] = [];
-        const fundIds: string[] = [];
-        const customerListIds: string[] = [];
-        const employeeIds: string[] = [];
-
-        for (const a of stillUnverified) {
-          const eid = typeof a.payload === 'string' ? a.payload : a.payload?.id;
-          if (!eid) continue;
-          const sid = String(eid);
-          if (a.type.includes('CONTRACT') || a.type.includes('SALE')) contractIds.push(sid);
-          else if (a.type.includes('PAYMENT') && !a.type.includes('CONFLICT')) paymentIds.push(sid);
-          else if (a.type.includes('INVENTORY')) inventoryIds.push(sid);
-          else if (a.type.includes('REP')) repIds.push(sid);
-          else if (a.type.includes('FUND') && !a.type.includes('TX') && !a.type.includes('TRANSACTION')) fundIds.push(sid);
-          else if (a.type.includes('CUSTOMER_LIST')) customerListIds.push(sid);
-          else if (a.type.includes('EMPLOYEE') && !a.type.includes('TX') && !a.type.includes('TRANSACTION')) employeeIds.push(sid);
+          }, 1600);
         }
-
-        const vRes = await fetchWithFallback(
-          '/api/sync/verify-match',
-          {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              contractIds,
-              paymentIds,
-              inventoryIds,
-              repIds,
-              fundIds,
-              customerListIds,
-              employeeIds,
-            }),
-          },
-          8000
-        ).catch(() => null);
-
-        if (vRes && vRes.ok) {
-          const vData = await vRes.json().catch(() => null);
-          if (vData && vData.success) {
-            const missingAll = new Set<string>([
-              ...(vData.missingContractIds || []),
-              ...(vData.missingPaymentIds || []),
-              ...(vData.missingInventoryIds || []),
-              ...(vData.missingRepIds || []),
-              ...(vData.missingFundIds || []),
-              ...(vData.missingCustomerListIds || []),
-              ...(vData.missingEmployeeIds || []),
-            ]);
-            const serverDeleted = new Set<string>(Array.isArray(vData.deletedRecordIds) ? vData.deletedRecordIds.map(String) : []);
-
-            for (const a of stillUnverified) {
-              const eid = String(typeof a.payload === 'string' ? a.payload : (a.payload?.id || ''));
-              let confirmedByServer = false;
-              if (a.type.startsWith('DELETE_') && (!eid || serverDeleted.has(eid))) {
-                confirmedByServer = true;
-              } else if (a.type.startsWith('CREATE_') || a.type === 'ADD_SALE' || a.type === 'RECORD_PAYMENT' || a.type === 'ADD_PAYMENT') {
-                const isVerifiedTable =
-                  a.type.includes('CONTRACT') ||
-                  a.type.includes('SALE') ||
-                  (a.type.includes('PAYMENT') && !a.type.includes('CONFLICT')) ||
-                  a.type.includes('INVENTORY') ||
-                  a.type.includes('REP') ||
-                  (a.type.includes('FUND') && !a.type.includes('TX') && !a.type.includes('TRANSACTION')) ||
-                  a.type.includes('CUSTOMER_LIST') ||
-                  (a.type.includes('EMPLOYEE') && !a.type.includes('TX') && !a.type.includes('TRANSACTION'));
-                if (isVerifiedTable && eid && (!missingAll.has(eid) || serverDeleted.has(eid))) {
-                  confirmedByServer = true;
-                }
-              } else if (eid && serverDeleted.has(eid)) {
-                confirmedByServer = true;
-              }
-
-              if (confirmedByServer) {
-                a.status = 'synced';
-                a.syncedAt = Date.now();
-                a.error = null;
-                verifiedSyncedIds.push(a.id);
-              }
-            }
-          }
-        }
-      } catch (verifyErr) {}
-    }
-
-    // 6. Clean up synced items synchronously in localStorage/memory WITHOUT blocking on IndexedDB/Preferences
-    const verifiedSet = new Set(verifiedSyncedIds);
-    const verifiedEntityIds = new Set<string>();
-    for (const act of actionsToSync) {
-      if (verifiedSet.has(act.id)) {
-        inMemorySyncedIds.add(act.id);
-        const eid = typeof act.payload === 'string' ? act.payload : act.payload?.id;
-        if (eid) verifiedEntityIds.add(String(eid));
+        return { flushed: 0, remaining: actualPending };
       }
-    }
-    markActionIdsAsPermanentlySynced(verifiedSyncedIds);
 
-    // Re-read synchronous localStorage queue so any items added mid-flight are preserved
-    const latestSyncList = getPendingQueueSync();
-    const permSetAfter = getPermanentlySyncedIds();
-    const mergedAfterMap = new Map<string, PendingAction>();
-    for (const item of [...queue, ...latestSyncList]) {
-      if (!item || !item.id) continue;
-      if (verifiedSet.has(item.id) || inMemorySyncedIds.has(item.id) || permSetAfter.has(item.id) || item.status === 'synced') {
-        continue;
+      console.log(`[Offline Sync Engine] Initiating immediate upload for ${actionsToSync.length} offline actions...`);
+
+      const timestampNow = Date.now();
+      // 2. Mark candidate actions as 'syncing' and save synchronously to memory/localStorage immediately
+      for (const action of actionsToSync) {
+        action.status = 'syncing';
+        action.lastAttemptAt = timestampNow;
       }
-      mergedAfterMap.set(item.id, item.status === 'syncing' ? { ...item, status: 'pending' as const } : item);
-    }
-    const remainingQueue = Array.from(mergedAfterMap.values()).sort((a, b) => Number(a.timestamp || 0) - Number(b.timestamp || 0));
-    localStorage.setItem(QUEUE_KEY, JSON.stringify(remainingQueue));
-    activeRemaining = remainingQueue.length;
-    notifyQueueListeners(activeRemaining, true);
+      localStorage.setItem(QUEUE_KEY, JSON.stringify(queue));
 
-    if (verifiedSyncedIds.length > 0) {
-      console.log(`[Offline Sync Engine] Successfully synchronized & uploaded ${verifiedSyncedIds.length} records.`);
-      // Clear _syncStatus and _unsynced flags across both sami_offline_payments and main local caches
-      const cacheKeysToClean = ['sami_offline_payments', 'sami_cache_payments', 'sami_cache_contracts', 'sami_cache_appointments'];
-      for (const cacheKey of cacheKeysToClean) {
+      // 3. Path A: Send Batch Request to /api/sync/batch in compact 25-item chunks so mobile/VPS links stay fast
+      const processedIdsFromBatch: string[] = [];
+      let lastBatchErrorMsg: string | null = null;
+      const BATCH_CHUNK = 25;
+      for (let b = 0; b < actionsToSync.length; b += BATCH_CHUNK) {
+        const batchSlice = actionsToSync.slice(b, b + BATCH_CHUNK);
         try {
-          const raw = localStorage.getItem(cacheKey);
-          if (!raw) continue;
-          const list = JSON.parse(raw);
-          if (!Array.isArray(list)) continue;
-          let changed = false;
-          for (const rec of list) {
-            if (!rec) continue;
-            const recId = String(rec.id || '');
-            const stillQueued = remainingQueue.some((r) => String(r.payload?.id || '') === recId);
-            if ((verifiedEntityIds.has(recId) || !stillQueued) && (rec._syncStatus === 'pending' || rec._unsynced === true)) {
-              rec._syncStatus = 'synced';
-              rec._unsynced = false;
-              changed = true;
+          const response = await fetchWithFallback(
+            '/api/sync/batch',
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ actions: batchSlice }),
+            },
+            15000
+          );
+
+          if (response && response.ok && response.status >= 200 && response.status < 300) {
+            if (response.url && response.url.includes('accounts.google.com')) {
+              lastBatchErrorMsg = 'تم التوجيه لصفحة تسجيل الدخول';
+              continue;
+            }
+            const ct = (response.headers?.get('content-type') || '').toLowerCase();
+            if (!ct.includes('text/html')) {
+              const data = await response.json().catch(() => null);
+              if (data && Array.isArray(data.processedIds)) {
+                processedIdsFromBatch.push(...data.processedIds);
+              } else if (data && data.success) {
+                processedIdsFromBatch.push(...batchSlice.map((a) => a.id));
+              } else if (data?.error) {
+                lastBatchErrorMsg = String(data.error);
+              }
+            } else {
+              lastBatchErrorMsg = 'استجابة HTML غير صالحة من الخادم';
+            }
+          } else if (response) {
+            lastBatchErrorMsg = `HTTP ${response.status}`;
+          }
+        } catch (netErr: any) {
+          lastBatchErrorMsg = netErr?.message ? String(netErr.message) : 'تعذر الوصول إلى السيرفر';
+          console.log('[Offline Sync Engine] Batch endpoint chunk notice, falling back:', lastBatchErrorMsg);
+        }
+      }
+
+      const batchConfirmedSet = new Set(processedIdsFromBatch);
+      const pendingFallbackActions: PendingAction[] = [];
+
+      // 4. Collect batch confirmed items immediately
+      for (const action of actionsToSync) {
+        if (batchConfirmedSet.has(action.id)) {
+          action.status = 'synced';
+          action.syncedAt = Date.now();
+          action.error = null;
+          verifiedSyncedIds.push(action.id);
+        } else {
+          pendingFallbackActions.push(action);
+        }
+      }
+
+      // 5. Fallback path for unconfirmed actions (parallel chunks of 6)
+      if (pendingFallbackActions.length > 0) {
+        const CHUNK_SIZE = 6;
+        for (let i = 0; i < pendingFallbackActions.length; i += CHUNK_SIZE) {
+          const chunk = pendingFallbackActions.slice(i, i + CHUNK_SIZE);
+          await Promise.all(
+            chunk.map(async (action) => {
+              const executedViaRest = await executeActionViaRestEndpoint(action);
+              if (executedViaRest) {
+                action.status = 'synced';
+                action.syncedAt = Date.now();
+                action.error = null;
+                verifiedSyncedIds.push(action.id);
+                return;
+              }
+
+              // Otherwise revert to pending for next retry with diagnostic reason
+              action.status = 'pending';
+              action.retryCount = (action.retryCount || 0) + 1;
+              action.error = lastBatchErrorMsg || 'بانتظار الاتصال بالسيرفر';
+            })
+          );
+        }
+      }
+
+      // 5.5. Reconcile any still-unconfirmed actions against server state (/api/sync/verify-match)
+      const stillUnverified = pendingFallbackActions.filter((a) => !verifiedSyncedIds.includes(a.id));
+      if (stillUnverified.length > 0) {
+        try {
+          const contractIds: string[] = [];
+          const paymentIds: string[] = [];
+          const inventoryIds: string[] = [];
+          const repIds: string[] = [];
+          const fundIds: string[] = [];
+          const customerListIds: string[] = [];
+          const employeeIds: string[] = [];
+
+          for (const a of stillUnverified) {
+            const eid = typeof a.payload === 'string' ? a.payload : a.payload?.id;
+            if (!eid) continue;
+            const sid = String(eid);
+            if (a.type.includes('CONTRACT') || a.type.includes('SALE')) contractIds.push(sid);
+            else if (a.type.includes('PAYMENT') && !a.type.includes('CONFLICT')) paymentIds.push(sid);
+            else if (a.type.includes('INVENTORY')) inventoryIds.push(sid);
+            else if (a.type.includes('REP')) repIds.push(sid);
+            else if (a.type.includes('FUND') && !a.type.includes('TX') && !a.type.includes('TRANSACTION')) fundIds.push(sid);
+            else if (a.type.includes('CUSTOMER_LIST')) customerListIds.push(sid);
+            else if (a.type.includes('EMPLOYEE') && !a.type.includes('TX') && !a.type.includes('TRANSACTION')) employeeIds.push(sid);
+          }
+
+          const hasVerifiableIds =
+            contractIds.length +
+              paymentIds.length +
+              inventoryIds.length +
+              repIds.length +
+              fundIds.length +
+              customerListIds.length +
+              employeeIds.length >
+            0;
+
+          if (hasVerifiableIds) {
+            const vRes = await fetchWithFallback(
+              '/api/sync/verify-match',
+              {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  contractIds,
+                  paymentIds,
+                  inventoryIds,
+                  repIds,
+                  fundIds,
+                  customerListIds,
+                  employeeIds,
+                }),
+              },
+              8000
+            ).catch(() => null);
+
+            if (vRes && vRes.ok) {
+              const vData = await vRes.json().catch(() => null);
+              if (vData && vData.success) {
+                const missingAll = new Set<string>([
+                  ...(vData.missingContractIds || []),
+                  ...(vData.missingPaymentIds || []),
+                  ...(vData.missingInventoryIds || []),
+                  ...(vData.missingRepIds || []),
+                  ...(vData.missingFundIds || []),
+                  ...(vData.missingCustomerListIds || []),
+                  ...(vData.missingEmployeeIds || []),
+                ]);
+                const serverDeleted = new Set<string>(Array.isArray(vData.deletedRecordIds) ? vData.deletedRecordIds.map(String) : []);
+
+                for (const a of stillUnverified) {
+                  const eid = String(typeof a.payload === 'string' ? a.payload : (a.payload?.id || ''));
+                  let confirmedByServer = false;
+                  if (a.type.startsWith('DELETE_') && (!eid || serverDeleted.has(eid))) {
+                    confirmedByServer = true;
+                  } else if (a.type.startsWith('CREATE_') || a.type === 'ADD_SALE' || a.type === 'RECORD_PAYMENT' || a.type === 'ADD_PAYMENT') {
+                    const isVerifiedTable =
+                      a.type.includes('CONTRACT') ||
+                      a.type.includes('SALE') ||
+                      (a.type.includes('PAYMENT') && !a.type.includes('CONFLICT')) ||
+                      a.type.includes('INVENTORY') ||
+                      a.type.includes('REP') ||
+                      (a.type.includes('FUND') && !a.type.includes('TX') && !a.type.includes('TRANSACTION')) ||
+                      a.type.includes('CUSTOMER_LIST') ||
+                      (a.type.includes('EMPLOYEE') && !a.type.includes('TX') && !a.type.includes('TRANSACTION'));
+                    if (isVerifiedTable && eid && (!missingAll.has(eid) || serverDeleted.has(eid))) {
+                      confirmedByServer = true;
+                    }
+                  } else if (eid && serverDeleted.has(eid)) {
+                    confirmedByServer = true;
+                  }
+
+                  if (confirmedByServer) {
+                    a.status = 'synced';
+                    a.syncedAt = Date.now();
+                    a.error = null;
+                    verifiedSyncedIds.push(a.id);
+                  }
+                }
+              }
             }
           }
-          if (changed) {
-            localStorage.setItem(cacheKey, JSON.stringify(list));
-          }
-        } catch (e) {}
+        } catch (verifyErr) {}
       }
-      notifySyncSuccessListeners();
+
+      // 6. Clean up synced items synchronously in localStorage/memory WITHOUT blocking on IndexedDB/Preferences
+      const verifiedSet = new Set(verifiedSyncedIds);
+      const verifiedEntityIds = new Set<string>();
+      for (const act of actionsToSync) {
+        if (verifiedSet.has(act.id)) {
+          inMemorySyncedIds.add(act.id);
+          const eid = typeof act.payload === 'string' ? act.payload : act.payload?.id;
+          if (eid) verifiedEntityIds.add(String(eid));
+        }
+      }
+      markActionIdsAsPermanentlySynced(verifiedSyncedIds);
+
+      // Re-read synchronous localStorage queue so any items added mid-flight are preserved
+      const latestSyncList = getPendingQueueSync();
+      const permSetAfter = getPermanentlySyncedIds();
+      const mergedAfterMap = new Map<string, PendingAction>();
+      for (const item of [...queue, ...latestSyncList]) {
+        if (!item || !item.id) continue;
+        if (verifiedSet.has(item.id) || inMemorySyncedIds.has(item.id) || permSetAfter.has(item.id) || item.status === 'synced') {
+          continue;
+        }
+        mergedAfterMap.set(item.id, item.status === 'syncing' ? { ...item, status: 'pending' as const } : item);
+      }
+      const remainingQueue = Array.from(mergedAfterMap.values()).sort((a, b) => Number(a.timestamp || 0) - Number(b.timestamp || 0));
+      localStorage.setItem(QUEUE_KEY, JSON.stringify(remainingQueue));
+      activeRemaining = remainingQueue.length;
+      notifyQueueListeners(activeRemaining, true);
+
+      if (verifiedSyncedIds.length > 0) {
+        console.log(`[Offline Sync Engine] Successfully synchronized & uploaded ${verifiedSyncedIds.length} records.`);
+        // Clear _syncStatus and _unsynced flags across both sami_offline_payments and main local caches
+        const cacheKeysToClean = ['sami_offline_payments', 'sami_cache_payments', 'sami_cache_contracts', 'sami_cache_appointments'];
+        for (const cacheKey of cacheKeysToClean) {
+          try {
+            const raw = localStorage.getItem(cacheKey);
+            if (!raw) continue;
+            const list = JSON.parse(raw);
+            if (!Array.isArray(list)) continue;
+            let changed = false;
+            for (const rec of list) {
+              if (!rec) continue;
+              const recId = String(rec.id || '');
+              const stillQueued = remainingQueue.some((r) => String(r.payload?.id || '') === recId);
+              if ((verifiedEntityIds.has(recId) || !stillQueued) && (rec._syncStatus === 'pending' || rec._unsynced === true)) {
+                rec._syncStatus = 'synced';
+                rec._unsynced = false;
+                changed = true;
+              }
+            }
+            if (changed) {
+              localStorage.setItem(cacheKey, JSON.stringify(list));
+            }
+          } catch (e) {}
+        }
+        notifySyncSuccessListeners();
+      }
+
+      // Mirror queue cleanup to IndexedDB & Native Android asynchronously so flush returns immediately
+      void (async () => {
+        try {
+          await syncToNativeAndroidAsync(remainingQueue, false).catch(() => {});
+          await syncQueueToIndexedDb(remainingQueue).catch(() => {});
+        } catch (e) {}
+      })();
+
+      // If there are still un-synced items and we made progress (or another caller queued new items), schedule immediate follow-up flush
+      if (remainingQueue.length > 0 && (verifiedSyncedIds.length > 0 || pendingFollowUpFlush)) {
+        pendingFollowUpFlush = false;
+        setTimeout(() => {
+          flushPendingQueue().catch(() => {});
+        }, 120);
+      } else {
+        pendingFollowUpFlush = false;
+      }
+    } catch (err) {
+      console.warn('[Offline Sync Engine] Flush queue exception:', err);
+      activeRemaining = getPendingQueueSync().filter((i) => i.status !== 'synced').length;
+      notifyQueueListeners(activeRemaining, true);
+    } finally {
+      isFlushing = false;
+      inFlightFlushPromise = null;
     }
 
-    // Mirror queue cleanup to IndexedDB & Native Android asynchronously so flush returns immediately
-    void (async () => {
-      try {
-        await syncToNativeAndroidAsync(remainingQueue, false).catch(() => {});
-        await syncQueueToIndexedDb(remainingQueue).catch(() => {});
-      } catch (e) {}
-    })();
+    return { flushed: verifiedSyncedIds.length, remaining: activeRemaining };
+  };
 
-    // If there are still un-synced items and we made progress, trigger immediate follow-up flush
-    if (remainingQueue.length > 0 && verifiedSyncedIds.length > 0) {
-      setTimeout(() => {
-        flushPendingQueue().catch(() => {});
-      }, 200);
-    }
-  } catch (err) {
-    console.warn('[Offline Sync Engine] Flush queue exception:', err);
-    activeRemaining = getPendingQueueSync().filter((i) => i.status !== 'synced').length;
-    notifyQueueListeners(activeRemaining, true);
-  } finally {
-    isFlushing = false;
-  }
-
-  return { flushed: verifiedSyncedIds.length, remaining: activeRemaining };
+  inFlightFlushPromise = runFlush();
+  return inFlightFlushPromise;
 }
 
 export const syncOfflineData = flushPendingQueue;

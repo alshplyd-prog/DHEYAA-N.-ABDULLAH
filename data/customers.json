@@ -51,7 +51,7 @@
     "location_updated_at": "2026-10-10T08:37:31.046Z"
   },
   {
-    "id": "cust-2KfYrdmF2K8gINix2KfYttmKINi52KjZitiv",
+    "id": "cust-1d88c1c9886de2fa2a18b200d8fd5a67",
     "name": "احمد  راضي عبيد",
     "phone": "07838207003",
     "address": "",
@@ -365,8 +365,8 @@
     "listName": "ماهر 1",
     "status": "active",
     "totalPurchases": 1400000,
-    "totalPaid": 190000,
-    "remainingBalance": 1210000,
+    "totalPaid": 200000,
+    "remainingBalance": 1200000,
     "sales_count": 1,
     "latitude": 31.9848139,
     "longitude": 44.937613,
@@ -493,7 +493,7 @@
     "location_updated_at": null
   },
   {
-    "id": "cust-2KjZh9in2KEg2KfZhNiv2YrZhiDZgtin2LPZhSDYrNin2LPZhQ",
+    "id": "cust-15f2a11dfd8c54581736066e3b257560",
     "name": "بهاء الدين قاسم جاسم",
     "phone": "07800099177",
     "address": "",
@@ -663,7 +663,7 @@
     "location_updated_at": "2026-12-05T18:23:45.946Z"
   },
   {
-    "id": "cust-2K3Ys9in2YUg2LnYqNiv2KfZhNmD2KfYttmFINi52KfYrNmE",
+    "id": "cust-0458cdad40a020ba1a3d34701a385e84",
     "name": "حسام عبدالكاضم عاجل",
     "phone": "07883300148",
     "address": "",
@@ -680,7 +680,7 @@
     "location_updated_at": "2026-10-17T17:29:25.172Z"
   },
   {
-    "id": "cust-2K3Ys9in2YUg2LnYqNiv2KfZhNmD2LHZitmFINi52KfYrNmEIDI",
+    "id": "cust-0865a86f04a9462c7db9a1ac71e093ce",
     "name": "حسام عبدالكريم عاجل 2",
     "phone": "07883300148",
     "address": "",
@@ -884,7 +884,7 @@
     "location_updated_at": null
   },
   {
-    "id": "cust-2K3Ys9mK2YYg2LPZhNin2YUg2YPYp9i22YU",
+    "id": "cust-030b479b401d33ebc467a004d4b2661e",
     "name": "حسين سلام كاضم",
     "phone": "07831905826",
     "address": "",
@@ -952,7 +952,7 @@
     "location_updated_at": null
   },
   {
-    "id": "cust-2K3Ys9mK2YYg2LnYqNivINit2LPZhg",
+    "id": "cust-0fb08cc690aa868082a3a6ad21aa5225",
     "name": "حسين عبد حسن",
     "phone": "07805858280",
     "address": "",
@@ -1258,7 +1258,7 @@
     "location_updated_at": null
   },
   {
-    "id": "cust-2K3Zitiv2LEg2LnZhNmKINis2YTZiNio",
+    "id": "cust-04a780f8ef7e08b96829576f2f528dcb",
     "name": "حيدر علي جلوب",
     "phone": "07800000000",
     "address": "",
@@ -1394,7 +1394,7 @@
     "location_updated_at": null
   },
   {
-    "id": "cust-2LHYp9im2K8g2LXYp9mE2K0g2K3ZhtmI",
+    "id": "cust-001a5aa3a2d50f7e53e4c85e8b8daa54",
     "name": "رائد صالح حنو",
     "phone": "07808440029",
     "address": "حي الزهراء شارع المشتل",
@@ -1419,8 +1419,8 @@
     "listName": "ماهر 1",
     "status": "active",
     "totalPurchases": 1400000,
-    "totalPaid": 700000,
-    "remainingBalance": 700000,
+    "totalPaid": 710000,
+    "remainingBalance": 690000,
     "sales_count": 1,
     "latitude": 31.9846803,
     "longitude": 44.9375007,
@@ -1513,7 +1513,7 @@
     "location_updated_at": null
   },
   {
-    "id": "cust-2LLZh9ix2KfYoSDYrNmB2KfYqiDYrNmI2KfYrw",
+    "id": "cust-1ba205d46039918ae3308979faf4a478",
     "name": "زهراء جفات جواد",
     "phone": "07750001126",
     "address": "",
@@ -1564,7 +1564,7 @@
     "location_updated_at": null
   },
   {
-    "id": "cust-2LLZh9ix2Ycg2LnYqNivINmH2KfZhtmKINis2KjZitix",
+    "id": "cust-1076491e349e1951fdccdc3255c5cedb",
     "name": "زهره عبد هاني جبير",
     "phone": "07718591501",
     "address": "",
@@ -1572,8 +1572,8 @@
     "listName": "كربلاء الاولى",
     "status": "active",
     "totalPurchases": 2720000,
-    "totalPaid": 2666000,
-    "remainingBalance": 54000,
+    "totalPaid": 2642000,
+    "remainingBalance": 78000,
     "sales_count": 1,
     "latitude": 32.6046483,
     "longitude": 43.9858626,
@@ -1598,7 +1598,7 @@
     "location_updated_at": null
   },
   {
-    "id": "cust-2LLZitin2K8g2LnYp9mK2K8g2YPYp9i22YU",
+    "id": "cust-1c3a3fb81e4357fa46d53141eed76250",
     "name": "زياد عايد كاضم",
     "phone": "07883902030",
     "address": "",
@@ -1776,8 +1776,8 @@
     "listName": "ماهر 1",
     "status": "active",
     "totalPurchases": 653000,
-    "totalPaid": 628000,
-    "remainingBalance": 25000,
+    "totalPaid": 633000,
+    "remainingBalance": 20000,
     "sales_count": 1,
     "latitude": 31.984805,
     "longitude": 44.9375886,
@@ -1802,7 +1802,7 @@
     "location_updated_at": "2026-10-14T06:54:43.644Z"
   },
   {
-    "id": "cust-2LPZitmBINiq2LHZg9mKINmF2LnZhtmHIDE",
+    "id": "cust-04c21d33a20f49907c568f15ab6a91a2",
     "name": "سيف تركي معنه 1",
     "phone": "07855031992",
     "address": "",
@@ -1870,7 +1870,7 @@
     "location_updated_at": null
   },
   {
-    "id": "cust-2LXZhNin2K0g2K3Ys9mGINi52KjYr9in2YTZhNmH",
+    "id": "cust-2179f9276ea31155798ddc463831bbe4",
     "name": "صلاح حسن عبدالله",
     "phone": "07714382377",
     "address": "",
@@ -2099,8 +2099,8 @@
     "listName": "ماهر 1",
     "status": "active",
     "totalPurchases": 1400000,
-    "totalPaid": 140000,
-    "remainingBalance": 1260000,
+    "totalPaid": 150000,
+    "remainingBalance": 1250000,
     "sales_count": 1,
     "latitude": 31.9848122,
     "longitude": 44.9376127,
@@ -2329,7 +2329,7 @@
     "location_updated_at": null
   },
   {
-    "id": "cust-2LnZgtmK2YQg2LnYp9mF2LEg2LnYqNiv2KfZhNmD2KfYttmF",
+    "id": "cust-144d7784ff4c2fc560291adb8a8c1a74",
     "name": "عقيل عامر عبدالكاضم",
     "phone": "07802801073",
     "address": "",
@@ -2907,7 +2907,7 @@
     "location_updated_at": null
   },
   {
-    "id": "cust-2YHYsdin2LMg2KzZhNmK2YQg2YHYsdit2KfZhg",
+    "id": "cust-0776cc8e8f6d716373281a34e4517695",
     "name": "فراس جليل فرحان",
     "phone": "07815139441",
     "address": "",
@@ -3306,8 +3306,8 @@
     "listName": "ماهر 1",
     "status": "active",
     "totalPurchases": 1050000,
-    "totalPaid": 546000,
-    "remainingBalance": 504000,
+    "totalPaid": 552000,
+    "remainingBalance": 498000,
     "sales_count": 1,
     "latitude": 31.9848123,
     "longitude": 44.9375978,
@@ -3408,8 +3408,8 @@
     "listName": "ماهر 1",
     "status": "active",
     "totalPurchases": 700000,
-    "totalPaid": 454000,
-    "remainingBalance": 246000,
+    "totalPaid": 460000,
+    "remainingBalance": 240000,
     "sales_count": 1,
     "latitude": 31.9848133,
     "longitude": 44.9375953,
@@ -3468,7 +3468,7 @@
     "location_updated_at": null
   },
   {
-    "id": "cust-2YXYrdmF2K8g2LnYqNiv2KfZhNmD2KfYttmFINi52KfYrNmEIDE",
+    "id": "cust-1fac17c70e12cb9a681086043d3a7f68",
     "name": "محمد عبدالكاضم عاجل 1",
     "phone": "07811880743",
     "address": "",
@@ -3612,8 +3612,8 @@
     "listName": "كربلاء الاولى",
     "status": "active",
     "totalPurchases": 2720000,
-    "totalPaid": 1569000,
-    "remainingBalance": 1151000,
+    "totalPaid": 1593000,
+    "remainingBalance": 1127000,
     "sales_count": 1,
     "latitude": 31.9636216,
     "longitude": 44.6099115,

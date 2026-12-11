@@ -956,6 +956,114 @@ async function recalculateAllFundBalancesInPg(options?: { allowZeroWhenEmpty?: b
   }
 }
 
+// Fast targeted fund balance recalculation for only the affected fund IDs (1 SQL query + FileDB update)
+async function recalculateFundBalancesForIds(fundIds: string[], options?: { allowZeroWhenEmpty?: boolean }) {
+  try {
+    const uniqueIds = Array.from(new Set((fundIds || []).map((id) => String(id || '').trim()).filter(Boolean)));
+    if (uniqueIds.length === 0) return;
+    const allowZeroWhenEmpty = Boolean(options?.allowZeroWhenEmpty);
+
+    if (isPgConfigured()) {
+      const updatedRows = await executePg(
+        `WITH calc AS (
+           SELECT
+             cf.id AS fund_id,
+             COUNT(ft.id)::int AS tx_count,
+             COALESCE(SUM(
+               CASE
+                 WHEN ft.type IN ('deposit', 'installment', 'transfer_in', 'employee_repay', 'manual_adjustment', 'initial') AND ft.fund_id = cf.id THEN COALESCE(ft.amount, 0)
+                 WHEN ft.type = 'transfer' AND ft.target_fund_id = cf.id THEN COALESCE(ft.amount, 0)
+                 WHEN ft.type IN ('withdraw', 'transfer_out', 'transfer', 'expense', 'employee_loan') AND ft.fund_id = cf.id THEN -COALESCE(ft.amount, 0)
+                 ELSE 0
+               END
+             ), 0) AS total
+           FROM cash_funds cf
+           LEFT JOIN fund_transactions ft
+             ON (ft.fund_id = cf.id OR ft.target_fund_id = cf.id)
+            AND NOT EXISTS (SELECT 1 FROM deleted_records dr WHERE dr.record_id = ft.id)
+           WHERE cf.id = ANY($1)
+             AND NOT EXISTS (SELECT 1 FROM deleted_records dr WHERE dr.record_id = cf.id)
+           GROUP BY cf.id
+         )
+         UPDATE cash_funds cf
+         SET balance = CASE
+           WHEN c.tx_count > 0 OR $2::boolean THEN GREATEST(0, c.total)
+           ELSE cf.balance
+         END
+         FROM calc c
+         WHERE cf.id = c.fund_id
+         RETURNING cf.id, cf.balance`,
+        [uniqueIds, allowZeroWhenEmpty]
+      ).catch(() => null);
+
+      if (Array.isArray(updatedRows) && updatedRows.length > 0) {
+        const balanceById = new Map<string, number>();
+        for (const r of updatedRows) {
+          if (r?.id) balanceById.set(String(r.id), Math.max(0, Number(r.balance) || 0));
+        }
+        for (const key of ["cash_funds", "funds"]) {
+          const curFunds = fileDb.get<any>(key) || [];
+          let changed = false;
+          const nextFunds = curFunds.map((f: any) => {
+            const b = f?.id ? balanceById.get(String(f.id)) : undefined;
+            if (b !== undefined && Number(f.balance) !== b) {
+              changed = true;
+              return { ...f, balance: b };
+            }
+            return f;
+          });
+          if (changed) fileDb.setAll(key, nextFunds);
+        }
+        return;
+      }
+    }
+
+    // FileDB fallback for affected funds only
+    const targetSet = new Set(uniqueIds);
+    const updatedTxs = fileDb.get<any>("fund_transactions") || [];
+    for (const key of ["cash_funds", "funds"]) {
+      const curFunds = fileDb.get<any>(key) || [];
+      let changed = false;
+      const nextFunds = curFunds.map((fund: any) => {
+        if (!fund?.id || !targetSet.has(String(fund.id))) return fund;
+        const fundTxs = updatedTxs.filter((tx: any) => tx.fundId === fund.id || tx.targetFundId === fund.id);
+        if (fundTxs.length === 0 && !allowZeroWhenEmpty && Number(fund.balance || 0) > 0) {
+          return fund;
+        }
+        const total = fundTxs.reduce((sum: number, tx: any) => {
+          const amt = Number(tx.amount) || 0;
+          if (tx.fundId === fund.id) {
+            if (
+              tx.type === 'deposit' ||
+              tx.type === 'installment' ||
+              tx.type === 'transfer_in' ||
+              tx.type === 'employee_repay' ||
+              tx.type === 'manual_adjustment' ||
+              tx.type === 'initial'
+            ) {
+              return sum + amt;
+            } else if (tx.type === 'withdraw' || tx.type === 'transfer_out' || tx.type === 'transfer' || tx.type === 'expense' || tx.type === 'employee_loan') {
+              return sum - amt;
+            }
+          } else if (tx.targetFundId === fund.id && tx.type === 'transfer') {
+            return sum + amt;
+          }
+          return sum;
+        }, 0);
+        const nextBalance = Math.max(0, total);
+        if (Number(fund.balance) !== nextBalance) {
+          changed = true;
+          return { ...fund, balance: nextBalance };
+        }
+        return fund;
+      });
+      if (changed) fileDb.setAll(key, nextFunds);
+    }
+  } catch (err) {
+    console.warn("recalculateFundBalancesForIds error:", err);
+  }
+}
+
 // Helper to resolve the correct fund ID for a payment (resolving via customer list if needed)
 async function resolveFundIdForPayment(fundId?: string | null, contractId?: string | null, customerName?: string | null): Promise<string | null> {
   try {
@@ -1062,7 +1170,8 @@ async function recordPaymentFundAdjustment(
   customerName: string,
   repName: string,
   paymentDate: string,
-  isReversal = false
+  isReversal = false,
+  skipBalanceRecalc = false
 ) {
   if (!fundId || amount === 0) return;
   const ftId = `ft_pay_${paymentId}`;
@@ -1079,23 +1188,6 @@ async function recordPaymentFundAdjustment(
   paymentAdjustmentMutex.set(ftId, lockPromise);
 
   try {
-    // 2. Check if fund transaction ft_pay_${paymentId} already exists in DB or fileDb
-    let existingFt: any = (fileDb.get<any>("fund_transactions") || []).find((f: any) => f.id === ftId);
-    if (!existingFt && isPgConfigured()) {
-      const rows = await executePg("SELECT * FROM fund_transactions WHERE id = $1 LIMIT 1", [ftId]).catch(() => []);
-      if (rows && rows.length > 0) {
-        existingFt = {
-          id: rows[0].id,
-          fundId: rows[0].fund_id ?? rows[0].fundId,
-          amount: Number(rows[0].amount) || 0,
-          type: rows[0].type,
-          note: rows[0].note,
-          repName: rows[0].rep_name ?? rows[0].repName,
-          createdAt: rows[0].created_at ?? rows[0].createdAt,
-        };
-      }
-    }
-
     if (isReversal) {
       if (isPgConfigured()) {
         await executePg("DELETE FROM fund_transactions WHERE id = $1", [ftId]).catch(() => {});
@@ -1130,8 +1222,10 @@ async function recordPaymentFundAdjustment(
       });
     }
 
-    // Always recalculate fund balances from fund_transactions to guarantee 100% accuracy and consistency
-    await recalculateAllFundBalancesInPg();
+    // Targeted balance update for just the affected fund (instantaneous instead of whole-DB sweep)
+    if (!skipBalanceRecalc) {
+      await recalculateFundBalancesForIds([fundId]);
+    }
   } finally {
     paymentAdjustmentMutex.delete(ftId);
     resolveLock();
@@ -2033,7 +2127,11 @@ async function startServer() {
     try {
       const pendingOutbox = fileDb.get<any>(UPSTREAM_OUTBOX_KEY) || [];
       if (Array.isArray(pendingOutbox) && pendingOutbox.length > 0) {
-        await flushUpstreamOutbox().catch(() => 0);
+        if (req.path === "/api/sync/all") {
+          await flushUpstreamOutbox().catch(() => 0);
+        } else {
+          void flushUpstreamOutbox().catch(() => 0);
+        }
       }
 
       const isHeavyRoute =
@@ -3603,6 +3701,178 @@ async function startServer() {
     }
   };
 
+  // Targeted contract balance recalculation ONLY for specific contract IDs (zero global deletes/customer sweeps)
+  const updateSpecificContractBalancesOnly = async (specificContractIds: string[]) => {
+    const targetIds = Array.from(new Set((specificContractIds || []).map((id) => String(id || '').trim()).filter(Boolean)));
+    if (targetIds.length === 0) return;
+
+    if (isPgConfigured()) {
+      try {
+        const updatedRows = await executePg(`
+          WITH active_payments AS (
+            SELECT p.contract_id,
+                   ${pgNormName('p.customer_name')} AS norm_name,
+                   ${pgPaymentAmtExpr('p')}::float AS amt,
+                   p.payment_date
+            FROM payments p
+            WHERE ${pgActivePaymentsWhere('p')}
+              AND (TRIM(COALESCE(p.contract_id, '')) = ANY($1) OR TRIM(COALESCE(p.contract_id, '')) = '')
+          ),
+          by_contract AS (
+            SELECT TRIM(contract_id) AS contract_id, COUNT(*)::int AS cnt, SUM(amt)::float AS sum_paid, MAX(payment_date) AS max_date
+            FROM active_payments
+            WHERE TRIM(COALESCE(contract_id, '')) = ANY($1)
+            GROUP BY TRIM(contract_id)
+          ),
+          first_sale_by_name AS (
+            SELECT DISTINCT ON (${pgNormName('s2.customer_name')})
+              TRIM(s2.id) AS contract_id,
+              ${pgNormName('s2.customer_name')} AS norm_name
+            FROM sales s2
+            WHERE ${pgActiveSalesWhere('s2')}
+            ORDER BY ${pgNormName('s2.customer_name')}, s2.created_at ASC, s2.id ASC
+          ),
+          by_name AS (
+            SELECT fs.contract_id, COUNT(*)::int AS cnt, SUM(ap.amt)::float AS sum_paid, MAX(ap.payment_date) AS max_date
+            FROM active_payments ap
+            JOIN first_sale_by_name fs ON fs.norm_name = ap.norm_name
+            WHERE TRIM(COALESCE(ap.contract_id, '')) = '' AND ap.norm_name != '' AND fs.contract_id = ANY($1)
+            GROUP BY fs.contract_id
+          )
+          UPDATE sales c
+          SET
+            total_paid = CASE
+              WHEN GREATEST(0, COALESCE(c.total_price, 0) - COALESCE(c.advance_payment, 0)) > 0
+              THEN LEAST(GREATEST(0, COALESCE(c.total_price, 0) - COALESCE(c.advance_payment, 0)), COALESCE(bc.sum_paid, 0) + COALESCE(bn.sum_paid, 0))
+              ELSE (COALESCE(bc.sum_paid, 0) + COALESCE(bn.sum_paid, 0))
+            END,
+            remaining_balance = GREATEST(0, GREATEST(0, COALESCE(c.total_price, 0) - COALESCE(c.advance_payment, 0)) - (COALESCE(bc.sum_paid, 0) + COALESCE(bn.sum_paid, 0))),
+            last_payment_date = CASE
+              WHEN bc.max_date IS NULL THEN bn.max_date
+              WHEN bn.max_date IS NULL THEN bc.max_date
+              WHEN bc.max_date >= bn.max_date THEN bc.max_date
+              ELSE bn.max_date
+            END,
+            status = CASE
+              WHEN GREATEST(0, GREATEST(0, COALESCE(c.total_price, 0) - COALESCE(c.advance_payment, 0)) - (COALESCE(bc.sum_paid, 0) + COALESCE(bn.sum_paid, 0))) = 0
+                AND ((COALESCE(bc.sum_paid, 0) + COALESCE(bn.sum_paid, 0)) > 0 OR GREATEST(0, COALESCE(c.total_price, 0) - COALESCE(c.advance_payment, 0)) = 0)
+              THEN 'completed'
+              ELSE 'active'
+            END,
+            completed_at = CASE
+              WHEN GREATEST(0, GREATEST(0, COALESCE(c.total_price, 0) - COALESCE(c.advance_payment, 0)) - (COALESCE(bc.sum_paid, 0) + COALESCE(bn.sum_paid, 0))) = 0
+                AND ((COALESCE(bc.sum_paid, 0) + COALESCE(bn.sum_paid, 0)) > 0 OR GREATEST(0, COALESCE(c.total_price, 0) - COALESCE(c.advance_payment, 0)) = 0)
+              THEN COALESCE(NULLIF(c.completed_at, ''), NOW()::text)
+              ELSE NULL
+            END
+          FROM (SELECT unnest($1::text[]) AS id) agg
+          LEFT JOIN by_contract bc ON bc.contract_id = TRIM(agg.id)
+          LEFT JOIN by_name bn ON bn.contract_id = TRIM(agg.id)
+          WHERE c.id = agg.id
+          RETURNING c.*,
+            COALESCE(bc.cnt, 0) + COALESCE(bn.cnt, 0) AS payment_count,
+            COALESCE(bc.sum_paid, 0) + COALESCE(bn.sum_paid, 0) AS actual_total_paid,
+            CASE
+              WHEN bc.max_date IS NULL THEN bn.max_date
+              WHEN bn.max_date IS NULL THEN bc.max_date
+              WHEN bc.max_date >= bn.max_date THEN bc.max_date
+              ELSE bn.max_date
+            END AS actual_last_payment_date
+        `, [targetIds]).catch(() => null);
+
+        if (Array.isArray(updatedRows) && updatedRows.length > 0) {
+          fileDb.upsertMany("contracts", updatedRows.map(mapContractRow));
+        }
+      } catch (err) {
+        console.warn("updateSpecificContractBalancesOnly PG notice:", err);
+      }
+      return;
+    }
+
+    // FileDB fallback for affected contracts only
+    try {
+      const targetSet = new Set(targetIds);
+      const allContracts = fileDb.get<any>("contracts") || [];
+      const allPayments = fileDb.get<any>("payments") || [];
+      const changedContracts: any[] = [];
+      for (const c of allContracts) {
+        const cIdTrim = String(c?.id || '').trim();
+        if (!cIdTrim || !targetSet.has(cIdTrim)) continue;
+        const cNameNorm = normalizeEntityName(c.customerName);
+        const cPayments = allPayments.filter((p: any) => {
+          const pCid = p?.contractId ? String(p.contractId).trim() : '';
+          return pCid ? pCid === cIdTrim : Boolean(p?.customerName && cNameNorm && normalizeEntityName(p.customerName) === cNameNorm);
+        });
+        const paymentsSum = cPayments.reduce((sum: number, p: any) => sum + (Number(p?.amountPaid) || Number(p?.amount_paid) || Number(p?.amount) || 0), 0);
+        const net = Math.max(0, (Number(c.totalPrice) || 0) - (Number(c.advancePayment) || 0));
+        const totalPaid = net > 0 ? Math.min(net, paymentsSum) : paymentsSum;
+        const remainingBalance = Math.max(0, net - paymentsSum);
+        const status = (remainingBalance === 0 && (net === 0 || paymentsSum > 0)) ? 'completed' : 'active';
+        const sorted = [...cPayments].sort((a: any, b: any) => new Date(b.createdAt || b.paymentDate || 0).getTime() - new Date(a.createdAt || a.paymentDate || 0).getTime());
+        const lastPaymentDate = sorted[0]?.paymentDate || null;
+        const completedAt = status === 'completed'
+          ? (c.completedAt || c.completed_at || sorted[0]?.createdAt || (lastPaymentDate ? `${String(lastPaymentDate).split('T')[0]}T12:00:00.000Z` : null) || c.createdAt || new Date().toISOString())
+          : null;
+        changedContracts.push({
+          ...c,
+          totalPaid,
+          excessAmount: Math.max(0, paymentsSum - net),
+          rawTotalPaid: paymentsSum,
+          remainingBalance,
+          status,
+          completedAt,
+          lastPaymentDate,
+        });
+      }
+      if (changedContracts.length > 0) {
+        fileDb.upsertMany("contracts", changedContracts);
+      }
+    } catch {}
+  };
+
+  let housekeepingTimer: ReturnType<typeof setTimeout> | null = null;
+  let housekeepingInFlight = false;
+  const housekeepingPending = {
+    syncCustomers: false,
+    resequence: false,
+    cleanupDupes: false,
+  };
+
+  const scheduleBackgroundHousekeeping = (opts: { syncCustomers?: boolean; resequence?: boolean; cleanupDupes?: boolean }) => {
+    if (opts.syncCustomers) housekeepingPending.syncCustomers = true;
+    if (opts.resequence) housekeepingPending.resequence = true;
+    if (opts.cleanupDupes) housekeepingPending.cleanupDupes = true;
+    if (housekeepingTimer) return;
+    housekeepingTimer = setTimeout(async () => {
+      housekeepingTimer = null;
+      if (housekeepingInFlight) {
+        scheduleBackgroundHousekeeping({});
+        return;
+      }
+      housekeepingInFlight = true;
+      const runCustomers = housekeepingPending.syncCustomers;
+      const runReseq = housekeepingPending.resequence;
+      const runDupes = housekeepingPending.cleanupDupes;
+      housekeepingPending.syncCustomers = false;
+      housekeepingPending.resequence = false;
+      housekeepingPending.cleanupDupes = false;
+      try {
+        if (runDupes) await cleanupDuplicateEntities().catch(() => {});
+        if (runCustomers) await syncCustomersTableInPg().catch(() => {});
+        if (runReseq) await resequenceRecordNumbersInPgAndFileDb().catch(() => {});
+        if (runCustomers || runReseq || runDupes) {
+          bumpSyncVersion();
+        }
+      } catch {
+      } finally {
+        housekeepingInFlight = false;
+        if (housekeepingPending.syncCustomers || housekeepingPending.resequence || housekeepingPending.cleanupDupes) {
+          scheduleBackgroundHousekeeping({});
+        }
+      }
+    }, 1200);
+  };
+
   app.get(["/api/contracts", "/api/sales"], async (req, res) => {
     try {
       if (isPgConfigured()) {
@@ -3811,7 +4081,7 @@ async function startServer() {
       await executePg(sql1, vals);
       await executePg("DELETE FROM deleted_records WHERE record_id = $1", [id]).catch(() => {});
       await upsertCustomerFromSaleInPg(saved).catch(() => {});
-      await resequenceRecordNumbersInPgAndFileDb();
+      scheduleBackgroundHousekeeping({ resequence: true });
       const updatedSaved = (fileDb.get<any>("contracts") || []).find((x: any) => x.id === id) || saved;
       console.log(`[POST /api/contracts] Inserted ${id} into PostgreSQL successfully.`);
 
@@ -4271,7 +4541,7 @@ async function startServer() {
         updates.createdAt !== undefined ||
         updates.created_at !== undefined
       ) {
-        await resequenceRecordNumbersInPgAndFileDb();
+        scheduleBackgroundHousekeeping({ resequence: true });
       }
 
       bumpSyncVersion();
@@ -4712,7 +4982,12 @@ async function startServer() {
         await recordPaymentFundAdjustment(id, resolvedFundId, amountVal, customerName, repName, paymentDate, false);
       }
 
-      await syncContractBalancesInPgAndFileDb(contractId ? [contractId] : undefined);
+      if (contractId) {
+        await updateSpecificContractBalancesOnly([contractId]);
+        scheduleBackgroundHousekeeping({ syncCustomers: true });
+      } else {
+        await syncContractBalancesInPgAndFileDb(undefined);
+      }
 
       bumpSyncVersion();
 
@@ -4809,7 +5084,12 @@ async function startServer() {
         await executePg("DELETE FROM deleted_records WHERE record_id = $1", [id]).catch(() => {});
       }
 
-      await syncContractBalancesInPgAndFileDb(contractId ? [contractId] : undefined);
+      if (contractId) {
+        await updateSpecificContractBalancesOnly([contractId]);
+        scheduleBackgroundHousekeeping({ syncCustomers: true });
+      } else {
+        await syncContractBalancesInPgAndFileDb(undefined);
+      }
       bumpSyncVersion();
       res.json({ success: true });
     } catch (err: any) {
@@ -8057,8 +8337,8 @@ async function startServer() {
                location_cleared_at=CASE WHEN EXCLUDED.latitude IS NOT NULL THEN NULL WHEN EXCLUDED.location_cleared_at IS NOT NULL THEN EXCLUDED.location_cleared_at ELSE sales.location_cleared_at END`,
             vals
           ).catch((err) => console.warn("Error upserting contract in sync:", err));
-          await upsertCustomerFromSaleInPg(contractObj).catch(() => {});
           if (!skipBalanceRecalc) {
+            await upsertCustomerFromSaleInPg(contractObj).catch(() => {});
             await resequenceRecordNumbersInPgAndFileDb();
           }
           if (!alreadyExistedContract) {
@@ -8243,9 +8523,11 @@ async function startServer() {
                 if (pChanged) fileDb.setAll("payments", allP);
               }
             }
-            const updatedRow = Array.isArray(updRows) && updRows[0] ? mapContractRow(updRows[0]) : (fileDb.get<any>("contracts") || []).find((c: any) => c.id === payload.id);
-            if (updatedRow) {
-              await upsertCustomerFromSaleInPg(updatedRow).catch(() => {});
+            if (!skipBalanceRecalc) {
+              const updatedRow = Array.isArray(updRows) && updRows[0] ? mapContractRow(updRows[0]) : (fileDb.get<any>("contracts") || []).find((c: any) => c.id === payload.id);
+              if (updatedRow) {
+                await upsertCustomerFromSaleInPg(updatedRow).catch(() => {});
+              }
             }
           }
           if (
@@ -8470,12 +8752,13 @@ async function startServer() {
           }
 
           if (resolvedFundId && amt > 0) {
-            await recordPaymentFundAdjustment(saved.id, resolvedFundId, amt, cName, rName, pDate, false);
+            await recordPaymentFundAdjustment(saved.id, resolvedFundId, amt, cName, rName, pDate, false, skipBalanceRecalc);
           }
 
           // Update contract remaining balance and total paid in PostgreSQL when payment is added
           if (cId && !skipBalanceRecalc) {
-            await syncContractBalancesInPgAndFileDb([cId]);
+            await updateSpecificContractBalancesOnly([cId]);
+            scheduleBackgroundHousekeeping({ syncCustomers: true });
           }
 
           return true;
@@ -8499,7 +8782,7 @@ async function startServer() {
             const cName = payload.customerName || payload.customer_name || existingPayment?.customerName || '';
             const rName = payload.repName || payload.rep_name || existingPayment?.repName || '';
             const pDate = payload.paymentDate || payload.payment_date || existingPayment?.paymentDate || '';
-            await recordPaymentFundAdjustment(payload.id, resolvedFundId, amt, cName, rName, pDate, false);
+            await recordPaymentFundAdjustment(payload.id, resolvedFundId, amt, cName, rName, pDate, false, false);
           }
 
           const pDate = payload.paymentDate ?? payload.payment_date ?? null;
@@ -8542,7 +8825,8 @@ async function startServer() {
             ]
           ).catch((err) => console.warn("Error updating payment in sync:", err));
           if (cId && !skipBalanceRecalc) {
-            await syncContractBalancesInPgAndFileDb([cId]).catch(() => {});
+            await updateSpecificContractBalancesOnly([cId]).catch(() => {});
+            scheduleBackgroundHousekeeping({ syncCustomers: true });
           }
           return true;
         }
@@ -9540,13 +9824,14 @@ async function startServer() {
       if (pgOk && isPgConfigured()) {
         const forceAudit = req.query.audit === 'true' || req.query.force_recalc === 'true';
         const nowMs = Date.now();
-        if (forceAudit || nowMs - lastSyncAllMaintenanceAt > 10 * 60 * 1000) {
+        if (forceAudit) {
           lastSyncAllMaintenanceAt = nowMs;
           await cleanupDuplicateEntities().catch(() => {});
           await syncCustomersTableInPg().catch(() => {});
-        }
-        if (forceAudit) {
           await syncContractBalancesInPgAndFileDb().catch(() => {});
+        } else if (nowMs - lastSyncAllMaintenanceAt > 10 * 60 * 1000) {
+          lastSyncAllMaintenanceAt = nowMs;
+          scheduleBackgroundHousekeeping({ cleanupDupes: true, syncCustomers: true });
         }
 
         // Ensure rep-1 exists on boot without running 2 extra write queries on every sync poll
@@ -9874,6 +10159,30 @@ async function startServer() {
 
       // 2. High-Performance Bulk Upsert for Payments (jsonb_to_recordset in 1 single SQL statement)
       if (paymentActions.length > 0) {
+        const cachedLists = fileDb.get<any>("customer_lists") || [];
+        const cachedFunds = fileDb.get<any>("cash_funds") || fileDb.get<any>("funds") || [];
+        const cachedContracts = fileDb.get<any>("contracts") || [];
+        const validFundIds = new Set<string>(cachedFunds.map((f: any) => String(f?.id || '')).filter(Boolean));
+        const listFundById = new Map<string, string>();
+        const listFundByNorm = new Map<string, string>();
+        for (const l of cachedLists) {
+          const lf = l?.fundId || l?.fund_id;
+          if (lf && l?.id) listFundById.set(String(l.id), String(lf));
+          if (lf && l?.name) listFundByNorm.set(normalizeEntityName(l.name), String(lf));
+        }
+        const contractListById = new Map<string, string>();
+        const contractListByNormName = new Map<string, string>();
+        for (const c of cachedContracts) {
+          const lId = c?.listId || c?.list_id;
+          const lName = c?.listName || c?.list_name;
+          const resolvedFromList = (lId && listFundById.get(String(lId))) || (lName && listFundByNorm.get(normalizeEntityName(lName))) || '';
+          if (resolvedFromList && c?.id) contractListById.set(String(c.id), resolvedFromList);
+          if (resolvedFromList && c?.customerName) contractListByNormName.set(normalizeEntityName(c.customerName), resolvedFromList);
+        }
+        const defaultFundId = cachedFunds.length > 0 ? String(cachedFunds[0].id) : null;
+
+        const missingContractIds = new Set<string>();
+        const paymentFileBatch: any[] = [];
         const paymentRows = paymentActions.map((act) => {
           const p = act.payload || {};
           const amt = Number(p.amount ?? p.amountPaid ?? p.amount_paid) || 0;
@@ -9883,27 +10192,37 @@ async function startServer() {
           const pDate = p.paymentDate ?? p.payment_date ?? new Date().toISOString().split('T')[0];
           const pNote = p.note ?? p.notes ?? '';
           const rName = p.repName ?? p.rep_name ?? '';
-          const fId = p.fundId ?? p.fund_id ?? null;
+          const rawFId = p.fundId ?? p.fund_id ?? null;
+          let resolvedFId: string | null = null;
+          if (rawFId && validFundIds.has(String(rawFId))) {
+            resolvedFId = String(rawFId);
+          } else if (rawFId && listFundById.has(String(rawFId))) {
+            resolvedFId = listFundById.get(String(rawFId))!;
+          } else if (cId && contractListById.has(String(cId))) {
+            resolvedFId = contractListById.get(String(cId))!;
+          } else if (cName && contractListByNormName.has(normalizeEntityName(cName))) {
+            resolvedFId = contractListByNormName.get(normalizeEntityName(cName))!;
+          } else if (cId) {
+            missingContractIds.add(String(cId));
+          }
           const cAt = p.createdAt ?? p.created_at ?? new Date().toISOString();
           const isEd = Boolean(p.isEdited ?? p.is_edited);
 
           if (cId) affectedContractIds.add(cId);
 
-          try {
-            fileDb.upsert("payments", {
-              id: p.id,
-              contractId: cId,
-              customerName: cName,
-              amount: amt,
-              amountPaid: amt,
-              paymentDate: pDate,
-              note: pNote,
-              repName: rName,
-              fundId: fId,
-              createdAt: cAt,
-              isEdited: isEd,
-            });
-          } catch (e) {}
+          paymentFileBatch.push({
+            id: p.id,
+            contractId: cId,
+            customerName: cName,
+            amount: amt,
+            amountPaid: amt,
+            paymentDate: pDate,
+            note: pNote,
+            repName: rName,
+            fundId: resolvedFId || rawFId || defaultFundId,
+            createdAt: cAt,
+            isEdited: isEd,
+          });
 
           return {
             id: String(p.id),
@@ -9914,11 +10233,53 @@ async function startServer() {
             payment_date: String(pDate),
             note: String(pNote),
             rep_name: String(rName),
-            fund_id: fId ? String(fId) : null,
+            fund_id: resolvedFId || (rawFId ? String(rawFId) : null),
             created_at: String(cAt),
             is_edited: isEd,
           };
         }).filter((r): r is NonNullable<typeof r> => Boolean(r && r.id));
+
+        // Batch resolve any missing contract -> fund_id in a single PG query
+        if (missingContractIds.size > 0 && isPgConfigured()) {
+          const pgResolved = await executePg(
+            `SELECT s.id, cl.fund_id
+             FROM sales s
+             JOIN customer_lists cl ON (s.list_id = cl.id OR LOWER(TRIM(s.list_name)) = LOWER(TRIM(cl.name)))
+             WHERE s.id = ANY($1) AND cl.fund_id IS NOT NULL AND cl.fund_id != ''`,
+            [Array.from(missingContractIds)]
+          ).catch(() => []);
+          const pgFundMap = new Map<string, string>();
+          if (Array.isArray(pgResolved)) {
+            for (const row of pgResolved) {
+              if (row?.id && row?.fund_id) pgFundMap.set(String(row.id), String(row.fund_id));
+            }
+          }
+          for (const row of paymentRows) {
+            if (!row.fund_id && row.contract_id && pgFundMap.has(row.contract_id)) {
+              row.fund_id = pgFundMap.get(row.contract_id)!;
+            }
+            if (!row.fund_id && defaultFundId) {
+              row.fund_id = defaultFundId;
+            }
+          }
+          for (const fRow of paymentFileBatch) {
+            if ((!fRow.fundId || !validFundIds.has(String(fRow.fundId))) && fRow.contractId && pgFundMap.has(String(fRow.contractId))) {
+              fRow.fundId = pgFundMap.get(String(fRow.contractId))!;
+            } else if (!fRow.fundId && defaultFundId) {
+              fRow.fundId = defaultFundId;
+            }
+          }
+        } else {
+          for (const row of paymentRows) {
+            if (!row.fund_id && defaultFundId) row.fund_id = defaultFundId;
+          }
+        }
+
+        if (paymentFileBatch.length > 0) {
+          try {
+            fileDb.upsertMany("payments", paymentFileBatch);
+          } catch {}
+        }
 
         const uniquePaymentRowsMap = new Map<string, any>();
         for (const row of paymentRows) {
@@ -9976,21 +10337,67 @@ async function startServer() {
                 is_edited = EXCLUDED.is_edited
             `, [JSON.stringify(dedupedPaymentRows)]);
 
+            // Clear any mistaken tombstones on re-uploaded payments in 1 query
+            await executePg(
+              `DELETE FROM deleted_records WHERE record_id = ANY($1)`,
+              [dedupedPaymentRows.map((r) => r.id)]
+            ).catch(() => {});
+
+            // Bulk upsert corresponding fund_transactions in 1 single SQL query + 1 fileDb batch
+            const touchedFundIds = new Set<string>();
+            const fundTxRows: any[] = [];
+            const fundTxFileRows: any[] = [];
             for (const row of dedupedPaymentRows) {
-              if (row.amount > 0) {
-                const targetFundId = await resolveFundIdForPayment(row.fund_id, row.contract_id);
-                if (targetFundId) {
-                  await recordPaymentFundAdjustment(
-                    row.id,
-                    targetFundId,
-                    row.amount,
-                    row.customer_name || '',
-                    row.rep_name || '',
-                    row.payment_date || '',
-                    false
-                  ).catch(() => {});
-                }
+              const targetFundId = row.fund_id || defaultFundId;
+              if (row.amount > 0 && targetFundId) {
+                touchedFundIds.add(targetFundId);
+                const ftId = `ft_pay_${row.id}`;
+                const note = `تسديد قسط زبون: ${row.customer_name || ''}`;
+                let createdIso = new Date().toISOString();
+                try {
+                  if (row.payment_date) {
+                    const parsed = new Date(row.payment_date);
+                    if (!isNaN(parsed.getTime())) createdIso = parsed.toISOString();
+                  }
+                } catch {}
+                fundTxRows.push({
+                  id: ftId,
+                  fund_id: targetFundId,
+                  amount: row.amount,
+                  note,
+                  rep_name: row.rep_name || '',
+                  created_at: createdIso,
+                });
+                fundTxFileRows.push({
+                  id: ftId,
+                  fundId: targetFundId,
+                  type: 'installment',
+                  amount: row.amount,
+                  note,
+                  repName: row.rep_name || '',
+                  createdAt: createdIso,
+                });
               }
+            }
+
+            if (fundTxRows.length > 0) {
+              await executePg(`
+                INSERT INTO fund_transactions (id, fund_id, type, amount, note, rep_name, created_at)
+                SELECT x.id, x.fund_id, 'installment', x.amount, x.note, x.rep_name, x.created_at
+                FROM jsonb_to_recordset($1::jsonb) AS x(
+                  id text, fund_id text, amount double precision, note text, rep_name text, created_at text
+                )
+                ON CONFLICT (id) DO UPDATE SET
+                  amount = EXCLUDED.amount,
+                  fund_id = EXCLUDED.fund_id,
+                  note = EXCLUDED.note,
+                  rep_name = EXCLUDED.rep_name,
+                  created_at = EXCLUDED.created_at
+              `, [JSON.stringify(fundTxRows)]).catch(() => {});
+              try {
+                fileDb.upsertMany("fund_transactions", fundTxFileRows);
+              } catch {}
+              await recalculateFundBalancesForIds(Array.from(touchedFundIds)).catch(() => {});
             }
 
             for (const act of paymentActions) {
@@ -10016,6 +10423,7 @@ async function startServer() {
             .filter((c: any) => c && c.id)
             .map((c: any) => ({ id: String(c.id), preferred: c.recordNumber ?? c.record_number }))
         );
+        const contractFileBatch: any[] = [];
         const contractRows = contractActions.map((act) => {
           const c = act.payload || {};
           if (c.id && (String(c.id).startsWith('pay_') || String(c.id).startsWith('ft_') || String(c.id).startsWith('emptx_') || String(c.id).startsWith('conflict_'))) {
@@ -10031,18 +10439,16 @@ async function startServer() {
 
           if (c.id) affectedContractIds.add(c.id);
 
-          try {
-            fileDb.upsert("contracts", {
-              ...c,
-              recordNumber: recNum,
-              totalPrice,
-              advancePayment: adv,
-              totalPaid: paid,
-              remainingBalance: rem,
-              dailyInstallment: daily,
-              status: stat,
-            });
-          } catch (e) {}
+          contractFileBatch.push({
+            ...c,
+            recordNumber: recNum,
+            totalPrice,
+            advancePayment: adv,
+            totalPaid: paid,
+            remainingBalance: rem,
+            dailyInstallment: daily,
+            status: stat,
+          });
 
           return {
             id: String(c.id),
@@ -10072,6 +10478,12 @@ async function startServer() {
             is_edited: Boolean(c.isEdited ?? c.is_edited),
           };
         }).filter((r): r is NonNullable<typeof r> => Boolean(r && r.id));
+
+        if (contractFileBatch.length > 0) {
+          try {
+            fileDb.upsertMany("contracts", contractFileBatch);
+          } catch {}
+        }
 
         const uniqueContractRowsMap = new Map<string, any>();
         for (const row of contractRows) {
@@ -10175,6 +10587,7 @@ async function startServer() {
 
       // 4. Process any remaining non-payment/non-contract actions (inventory, reps, deletes, funds, etc.)
       if (otherActions.length > 0) {
+        const deletedOtherFundIds = new Set<string>();
         for (const act of otherActions) {
           try {
             if (act?.type === 'DELETE_PAYMENT') {
@@ -10185,63 +10598,36 @@ async function startServer() {
             if (ok && act?.id) {
               processedIds.push(act.id);
             }
+            if (act?.type === 'UPDATE_PAYMENT' || act?.type === 'DELETE_PAYMENT') {
+              const fId = act.payload?.fundId || act.payload?.fund_id;
+              if (fId) deletedOtherFundIds.add(String(fId));
+            }
           } catch (actErr) {
             console.warn('[Batch Sync] Other action error:', act?.id, actErr);
           }
         }
+        if (deletedOtherFundIds.size > 0) {
+          await recalculateFundBalancesForIds(Array.from(deletedOtherFundIds)).catch(() => {});
+        }
       }
 
-      // 5. Batch recalculate contract balances once for all touched contracts
+      // 5. Fast targeted contract balance update ONLY for touched contracts + deferred housekeeping
       if (affectedContractIds.size > 0) {
         const cIds = Array.from(affectedContractIds).filter(Boolean);
-        try {
-          await executePg(`
-            UPDATE sales c
-            SET
-              total_paid = LEAST(GREATEST(0, c.total_price - c.advance_payment), COALESCE(p.sum_paid, 0)),
-              remaining_balance = GREATEST(0, c.total_price - c.advance_payment - COALESCE(p.sum_paid, 0)),
-              status = CASE
-                WHEN (c.total_price - c.advance_payment - COALESCE(p.sum_paid, 0)) <= 0 THEN 'completed'
-                ELSE 'active'
-              END
-            FROM (
-              SELECT TRIM(contract_id) AS contract_id, SUM(${pgPaymentAmtExpr('payments')}) as sum_paid
-              FROM payments
-              WHERE TRIM(COALESCE(contract_id, '')) = ANY($1)
-                AND ${pgPaymentAmtExpr('payments')} > 0
-                AND NOT EXISTS (SELECT 1 FROM deleted_records dr WHERE dr.record_id = payments.id AND (dr.table_name IN ('payments', 'unknown') OR dr.table_name IS NULL))
-              GROUP BY TRIM(contract_id)
-            ) p
-            WHERE TRIM(c.id) = p.contract_id AND c.id = ANY($1)
-          `, [cIds]).catch(() => {});
+        await updateSpecificContractBalancesOnly(cIds).catch(() => {});
+      }
 
-          await executePg(`
-            UPDATE sales c
-            SET
-              total_paid = 0,
-              remaining_balance = GREATEST(0, c.total_price - c.advance_payment),
-              status = CASE WHEN (c.total_price - c.advance_payment) <= 0 THEN 'completed' ELSE 'active' END
-            WHERE c.id = ANY($1) AND NOT EXISTS (
-              SELECT 1 FROM payments p 
-              WHERE p.contract_id = c.id OR ((p.contract_id IS NULL OR p.contract_id = '') AND p.customer_name = c.customer_name)
-            )
-          `, [cIds]).catch(() => {});
-        } catch (balErr) {
-          console.warn('Batch balance recalc notice:', balErr);
-        }
-        await syncContractBalancesInPgAndFileDb(cIds).catch(() => {});
-      }
-      if (affectedContractIds.size > 0 || otherActions.some((a: any) => String(a?.type || '').includes('CONTRACT') || String(a?.type || '').includes('CUSTOMER'))) {
-        await syncCustomersTableInPg().catch(() => {});
-      }
-      if (
+      const needsCustomerSync =
+        affectedContractIds.size > 0 ||
+        otherActions.some((a: any) => String(a?.type || '').includes('CONTRACT') || String(a?.type || '').includes('CUSTOMER'));
+      const needsResequence =
         contractActions.length > 0 ||
         otherActions.some((a: any) => {
           const t = String(a?.type || '');
           return t.includes('CONTRACT') || t.includes('CUSTOMER_LIST');
-        })
-      ) {
-        await resequenceRecordNumbersInPgAndFileDb();
+        });
+      if (needsCustomerSync || needsResequence) {
+        scheduleBackgroundHousekeeping({ syncCustomers: needsCustomerSync, resequence: needsResequence });
       }
 
       bumpSyncVersion();

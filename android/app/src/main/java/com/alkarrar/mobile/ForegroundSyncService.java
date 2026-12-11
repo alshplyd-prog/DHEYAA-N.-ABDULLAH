@@ -407,13 +407,20 @@ public class ForegroundSyncService extends Service {
 
         // 2. Native Direct HTTP Push & Pull in Background Thread
         final boolean isUploadOnly = "UploadOnly".equals(reason);
+        final boolean isForegroundUiWithWebView =
+            isAppUiForeground && activeActivityWebView != null && activeActivityWebView.get() != null;
+        final boolean skipPushForActiveUi =
+            isForegroundUiWithWebView && !isUploadOnly && reason != null &&
+            (reason.contains("Periodic") || reason.contains("onStartCommand"));
         executorService.execute(new Runnable() {
             @Override
             public void run() {
                 int syncedCount = 0;
                 int pullStatus = 0;
                 try {
-                    syncedCount = performNativeStorageSync(ForegroundSyncService.this);
+                    if (!skipPushForActiveUi) {
+                        syncedCount = performNativeStorageSync(ForegroundSyncService.this);
+                    }
                     boolean skipPullForForegroundBoot = isAppUiForeground && reason != null &&
                         (reason.contains("onStartCommand") || reason.contains("Periodic"));
                     if (!isUploadOnly && !skipPullForForegroundBoot) {
@@ -836,8 +843,8 @@ public class ForegroundSyncService extends Service {
                                 sConn.setRequestMethod(httpMethod);
                                 sConn.setRequestProperty("Content-Type", "application/json; charset=UTF-8");
                                 sConn.setRequestProperty("Accept", "application/json");
-                                sConn.setConnectTimeout(15000);
-                                sConn.setReadTimeout(25000);
+                                sConn.setConnectTimeout(8000);
+                                sConn.setReadTimeout(12000);
 
                                 if (!isDelete) {
                                     sConn.setDoOutput(true);

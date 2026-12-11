@@ -288,26 +288,20 @@ export async function fetchWithFallback(
       }
     }
   } else {
-    // 1. If in browser / web mode, try relative and origin URLs first
-    if (typeof window !== 'undefined' && window.location.origin && (window.location.origin.startsWith('http://') || window.location.origin.startsWith('https://'))) {
-      if (!urlsToTry.includes(cleanEndpoint)) {
-        urlsToTry.push(cleanEndpoint);
-      }
-      const originUrl = `${window.location.origin}${cleanEndpoint}`;
-      if (!urlsToTry.includes(originUrl)) {
-        urlsToTry.push(originUrl);
-      }
-    } else {
-      if (!urlsToTry.includes(cleanEndpoint)) {
-        urlsToTry.push(cleanEndpoint);
-      }
-    }
+    // 1. If in browser / web mode, try relative same-origin URL once (avoid adding duplicate originUrl)
+    const origin =
+      typeof window !== 'undefined' && window.location?.origin
+        ? window.location.origin.replace(/\/+$/, '')
+        : '';
+    const isHttpOrigin = origin.startsWith('http://') || origin.startsWith('https://');
+    urlsToTry.push(cleanEndpoint);
 
-    // 2. Add configured URL and candidate servers (skip raw http:// when browser is on https:// to avoid Mixed Content)
+    // 2. Add configured URL and candidate servers only when distinct from current browser origin
     const isHttpsPage = typeof window !== 'undefined' && window.location?.protocol === 'https:';
     const addWebCandidate = (candidate: string) => {
       if (!candidate) return;
       if (isHttpsPage && candidate.startsWith('http://')) return;
+      if (isHttpOrigin && candidate === `${origin}${cleanEndpoint}`) return;
       if (!urlsToTry.includes(candidate)) urlsToTry.push(candidate);
     };
     if (activeWorkingServer) {
@@ -324,13 +318,15 @@ export async function fetchWithFallback(
   const method = ((options?.method || 'GET') as string).toUpperCase();
 
   for (const url of urlsToTry) {
-    const perUrlTimeout = isNative ? Math.max(timeoutMs || 15000, 15000) : Math.max(timeoutMs || 12000, 10000);
+    const perUrlTimeout = Math.max(timeoutMs || 10000, 6000);
 
-    // On Android/iOS APK, try direct native CapacitorHttp.request first (immune to CORS & Mixed Content & proxy bugs)
+    // On Android/iOS APK, try direct native CapacitorHttp.request (immune to CORS & Mixed Content & proxy bugs)
     if (isNative) {
+      let handledByNativeHttp = false;
       try {
         const nativeRes = await executeNativeCapacitorHttp(url, options, perUrlTimeout);
         if (nativeRes) {
+          handledByNativeHttp = true;
           if (nativeRes.ok) {
             const contentType = (nativeRes.headers.get('content-type') || '').toLowerCase();
             if (!contentType.includes('text/html') && !(nativeRes.url && nativeRes.url.includes('accounts.google.com'))) {
@@ -351,17 +347,25 @@ export async function fetchWithFallback(
             if (!contentType.includes('text/html')) {
               return nativeRes;
             }
+          } else {
+            lastError = new Error(`HTTP ${nativeRes.status}`);
           }
         }
       } catch (nativeErr: any) {
+        handledByNativeHttp = true;
         lastError = nativeErr;
+      }
+      // Avoid waiting a second full timeout via WebView fetch against the exact same URL if CapacitorHttp already ran
+      if (handledByNativeHttp) {
+        continue;
       }
     }
 
-    // Fallback (and primary in Web browser): standard fetch
+    // Standard fetch (Web browser, or native only when CapacitorHttp plugin is unavailable)
+    let timer: any = null;
     try {
       const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), perUrlTimeout);
+      timer = setTimeout(() => controller.abort(), perUrlTimeout);
       const fetchHeaders: Record<string, string> = {
         'Accept': 'application/json, text/plain, */*',
       };
@@ -387,7 +391,6 @@ export async function fetchWithFallback(
         signal: controller.signal,
         headers: fetchHeaders,
       });
-      clearTimeout(timer);
 
       if (res.ok) {
         // Verify that it is not an HTML fallback page or Google Auth redirect for an API route
@@ -413,8 +416,11 @@ export async function fetchWithFallback(
           return res;
         }
       }
+      lastError = new Error(`HTTP ${res.status}`);
     } catch (err: any) {
       lastError = err;
+    } finally {
+      if (timer) clearTimeout(timer);
     }
   }
 

@@ -20,18 +20,65 @@ function getFilePath(tableName: string) {
   return `${tableName}.json`;
 }
 
+const memoryCache = new Map<string, any[]>();
+const dirtyTables = new Set<string>();
+let flushTimer: ReturnType<typeof setTimeout> | null = null;
+let exitHandlersRegistered = false;
+
+function scheduleDiskFlush(tableName: string) {
+  if (!isNode || !fs.promises) return;
+  dirtyTables.add(tableName);
+  if (!exitHandlersRegistered && typeof process !== 'undefined' && typeof process.on === 'function') {
+    exitHandlersRegistered = true;
+    const syncFlushAll = () => {
+      for (const tbl of Array.from(dirtyTables)) {
+        try {
+          const rows = memoryCache.get(tbl);
+          if (rows && fs.writeFileSync) {
+            fs.writeFileSync(getFilePath(tbl), JSON.stringify(rows), 'utf-8');
+          }
+          dirtyTables.delete(tbl);
+        } catch {}
+      }
+    };
+    process.once('beforeExit', syncFlushAll);
+  }
+  if (flushTimer) return;
+  flushTimer = setTimeout(() => {
+    flushTimer = null;
+    const toFlush = Array.from(dirtyTables);
+    dirtyTables.clear();
+    for (const tbl of toFlush) {
+      const rows = memoryCache.get(tbl);
+      if (!rows) continue;
+      fs.promises.writeFile(getFilePath(tbl), JSON.stringify(rows), 'utf-8').catch((e) => {
+        console.error(`Error flushing table ${tbl}:`, e);
+      });
+    }
+  }, 80);
+}
+
 function loadTable<T = any>(tableName: string): T[] {
+  if (memoryCache.has(tableName)) {
+    return memoryCache.get(tableName) as T[];
+  }
   try {
     if (isNode && fs.existsSync) {
       const file = getFilePath(tableName);
       if (!fs.existsSync(file)) {
+        memoryCache.set(tableName, []);
         return [];
       }
       const content = fs.readFileSync(file, 'utf-8');
-      return JSON.parse(content) || [];
+      const parsed = JSON.parse(content) || [];
+      const arr = Array.isArray(parsed) ? parsed : [];
+      memoryCache.set(tableName, arr);
+      return arr;
     } else if (typeof localStorage !== 'undefined') {
       const stored = localStorage.getItem(`filedb_${tableName}`);
-      return stored ? JSON.parse(stored) : [];
+      const arr = stored ? JSON.parse(stored) : [];
+      memoryCache.set(tableName, Array.isArray(arr) ? arr : []);
+      return memoryCache.get(tableName) as T[];
     }
   } catch {
     return [];
@@ -40,12 +87,13 @@ function loadTable<T = any>(tableName: string): T[] {
 }
 
 function saveTable<T = any>(tableName: string, data: T[]) {
+  const arr = Array.isArray(data) ? data : [];
+  memoryCache.set(tableName, arr);
   try {
-    if (isNode && fs.writeFileSync) {
-      const file = getFilePath(tableName);
-      fs.writeFileSync(file, JSON.stringify(data, null, 2), 'utf-8');
+    if (isNode) {
+      scheduleDiskFlush(tableName);
     } else if (typeof localStorage !== 'undefined') {
-      localStorage.setItem(`filedb_${tableName}`, JSON.stringify(data));
+      localStorage.setItem(`filedb_${tableName}`, JSON.stringify(arr));
     }
   } catch (e) {
     console.error(`Error saving table ${tableName}:`, e);
@@ -58,7 +106,7 @@ export const fileDb = {
   },
 
   upsert: <T extends { id: string }>(tableName: string, record: T): T => {
-    const records = loadTable<T>(tableName);
+    const records = [...loadTable<T>(tableName)];
     const index = records.findIndex((r) => r.id === record.id);
     if (index >= 0) {
       records[index] = { ...records[index], ...record };
@@ -69,8 +117,28 @@ export const fileDb = {
     return record;
   },
 
+  upsertMany: <T extends { id: string }>(tableName: string, incoming: T[]): void => {
+    if (!Array.isArray(incoming) || incoming.length === 0) return;
+    const records = [...loadTable<T>(tableName)];
+    const idxById = new Map<string, number>();
+    for (let i = 0; i < records.length; i++) {
+      if (records[i]?.id) idxById.set(String(records[i].id), i);
+    }
+    for (const rec of incoming) {
+      if (!rec?.id) continue;
+      const idx = idxById.get(String(rec.id));
+      if (idx !== undefined) {
+        records[idx] = { ...records[idx], ...rec };
+      } else {
+        idxById.set(String(rec.id), records.length);
+        records.push(rec);
+      }
+    }
+    saveTable(tableName, records);
+  },
+
   update: <T extends { id: string }>(tableName: string, id: string, updates: Partial<T>): boolean => {
-    const records = loadTable<T>(tableName);
+    const records = [...loadTable<T>(tableName)];
     const index = records.findIndex((r) => r.id === id);
     if (index >= 0) {
       records[index] = { ...records[index], ...updates };
@@ -83,7 +151,9 @@ export const fileDb = {
   delete: (tableName: string, id: string): boolean => {
     const records = loadTable<{ id: string }>(tableName);
     const filtered = records.filter((r) => r.id !== id);
-    saveTable(tableName, filtered);
+    if (filtered.length !== records.length) {
+      saveTable(tableName, filtered);
+    }
     return true;
   },
 
