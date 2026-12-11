@@ -1,6 +1,104 @@
-- name: Upload APK artifact
+name: build-and-deploy
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+jobs:
+  build-and-deploy:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+
+      - name: Setup Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build web app and sync Capacitor Android
+        run: |
+          npm run build
+          npx cap sync android
+
+      - name: Grant execute permission to gradlew
+        run: chmod +x android/gradlew
+
+      - name: Build Debug APK
+        working-directory: android
+        run: ./gradlew assembleDebug
+
+      - name: Verify APK exists
+        run: ls -lh android/app/build/outputs/apk/debug/app-debug.apk
+
+      - name: Upload APK artifact for download in GitHub Actions
         uses: actions/upload-artifact@v4
         with:
           name: app-debug-apk
           path: android/app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
+
+      - name: Ensure updates directory exists on VPS
+        uses: appleboy/ssh-action@v1.1.0
+        with:
+          host: 72.62.158.128
+          username: root
+          key: ${{ secrets.VPS_SSH_KEY }}
+          script: |
+            mkdir -p /var/www/alkarrar-app/updates
+
+      - name: Copy APK to VPS
+        uses: appleboy/scp-action@v0.1.7
+        with:
+          host: 72.62.158.128
+          username: root
+          key: ${{ secrets.VPS_SSH_KEY }}
+          source: "android/app/build/outputs/apk/debug/app-debug.apk"
+          target: "/var/www/alkarrar-app/updates/"
+          strip_components: 6
+
+      - name: Update latest.json with sequential buildSequence
+        uses: appleboy/ssh-action@v1.1.0
+        with:
+          host: 72.62.158.128
+          username: root
+          key: ${{ secrets.VPS_SSH_KEY }}
+          script: |
+            node -e '
+              const fs = require("fs");
+              const path = "/var/www/alkarrar-app/updates/latest.json";
+              let data = {
+                hasUpdate: true,
+                forceUpdate: true,
+                buildSequence: 1,
+                version: "1.0.2",
+                downloadUrl: "/updates/app-debug.apk",
+                notes: "تحديث إجباري جديد للتطبيق",
+                updatedAt: new Date().toISOString()
+              };
+              if (fs.existsSync(path)) {
+                try {
+                  const current = JSON.parse(fs.readFileSync(path, "utf8"));
+                  data.buildSequence = (Number(current.buildSequence) || 0) + 1;
+                  if (current.version) data.version = current.version;
+                } catch (e) {}
+              }
+              data.hasUpdate = true;
+              data.forceUpdate = true;
+              data.downloadUrl = "/updates/app-debug.apk";
+              data.updatedAt = new Date().toISOString();
+              fs.writeFileSync(path, JSON.stringify(data, null, 2));
+            '
