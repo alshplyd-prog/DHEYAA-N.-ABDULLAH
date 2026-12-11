@@ -35,8 +35,17 @@ jobs:
       - name: Prepare Gradle Wrapper
         working-directory: android
         run: |
+          GRADLE_VER=$(grep -oE 'gradle-[0-9]+\.[0-9]+(\.[0-9]+)?' gradle/wrapper/gradle-wrapper.properties | head -n 1 | sed 's/gradle-//')
+          GRADLE_VER=${GRADLE_VER:-8.11.1}
+          ZIP_NAME="gradle-${GRADLE_VER}-bin.zip"
+          curl -fsSL "https://services.gradle.org/distributions/${ZIP_NAME}" -o "/tmp/${ZIP_NAME}"
+          mkdir -p /tmp/gradle-extract
+          unzip -q "/tmp/${ZIP_NAME}" -d /tmp/gradle-extract
+          GRADLE_BIN="/tmp/gradle-extract/gradle-${GRADLE_VER}/bin/gradle"
+          chmod +x "$GRADLE_BIN"
+          "$GRADLE_BIN" wrapper --gradle-version "$GRADLE_VER" --no-daemon
           chmod +x gradlew
-          ./gradlew --version
+          ./gradlew --version --no-daemon
 
       - name: Build Debug APK
         working-directory: android
