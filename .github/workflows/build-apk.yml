@@ -42,7 +42,8 @@ jobs:
           GRADLE_VER=${GRADLE_VER:-8.11.1}
           curl -fsSL "https://services.gradle.org/distributions/gradle-${GRADLE_VER}-bin.zip" -o /tmp/gradle.zip
           unzip -qo /tmp/gradle.zip -d /tmp/gradle-extracted
-          cp /tmp/gradle-extracted/gradle-${GRADLE_VER}/lib/plugins/gradle-wrapper-*.jar gradle/wrapper/gradle-wrapper.jar
+          /tmp/gradle-extracted/gradle-${GRADLE_VER}/bin/gradle wrapper --gradle-version "${GRADLE_VER}" --distribution-type bin
+          chmod +x gradlew
           ls -lh gradle/wrapper/gradle-wrapper.jar
 
       - name: Build Debug APK
