@@ -38,11 +38,15 @@ jobs:
         working-directory: android
         run: |
           set -e
-          mkdir -p gradle/wrapper
-          curl -fsSL -L "https://github.com/gradle/gradle/raw/v8.11.1/gradle/wrapper/gradle-wrapper.jar" -o gradle/wrapper/gradle-wrapper.jar
-          test -s gradle/wrapper/gradle-wrapper.jar
+          rm -rf gradle/wrapper/gradle-wrapper.jar /tmp/gradle.zip /tmp/gradle-home
+          mkdir -p gradle/wrapper /tmp/gradle-home
+          curl -fsSL "https://services.gradle.org/distributions/gradle-8.11.1-bin.zip" -o /tmp/gradle.zip
+          unzip -tq /tmp/gradle.zip
+          unzip -q /tmp/gradle.zip -d /tmp/gradle-home
+          /tmp/gradle-home/gradle-8.11.1/bin/gradle wrapper --gradle-version 8.11.1 --distribution-type bin --no-daemon
           chmod +x gradlew
           ls -lh gradle/wrapper/gradle-wrapper.jar
+          unzip -l gradle/wrapper/gradle-wrapper.jar | grep -i "GradleWrapperMain"
 
       - name: Build Debug APK
         working-directory: android
