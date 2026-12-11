@@ -1,10 +1,10 @@
-name: Build and Deploy APK to VPS
+name: Build and Release Signed APK
 
 on:
+  workflow_dispatch:
   push:
     branches:
       - main
-  workflow_dispatch:
 
 jobs:
   build-and-deploy:
@@ -14,42 +14,29 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup Node.js
+      - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: '22'
+          node-version: "20"
+          cache: "npm"
 
-      - name: Setup Java 21 with Gradle Cache
+      - name: Set up Java 21 with Gradle Cache
         uses: actions/setup-java@v4
         with:
-          distribution: 'temurin'
-          java-version: '21'
-          cache: 'gradle'
+          distribution: "temurin"
+          java-version: "21"
+          cache: "gradle"
 
-      - name: Install dependencies and build web assets
+      - name: Install dependencies and build web bundle
         run: |
-          npm install --no-audit --no-fund
+          npm ci
           npm run build
-          npx cap sync android
 
-      - name: Prepare Gradle Wrapper
+      - name: Build Android APK
         working-directory: android
         run: |
-          GRADLE_VER=$(grep -oE 'gradle-[0-9]+\.[0-9]+(\.[0-9]+)?' gradle/wrapper/gradle-wrapper.properties | head -n 1 | sed 's/gradle-//')
-          GRADLE_VER=${GRADLE_VER:-8.11.1}
-          ZIP_NAME="gradle-${GRADLE_VER}-bin.zip"
-          curl -fsSL "https://services.gradle.org/distributions/${ZIP_NAME}" -o "/tmp/${ZIP_NAME}"
-          mkdir -p /tmp/gradle-extract
-          unzip -q "/tmp/${ZIP_NAME}" -d /tmp/gradle-extract
-          GRADLE_BIN="/tmp/gradle-extract/gradle-${GRADLE_VER}/bin/gradle"
-          chmod +x "$GRADLE_BIN"
-          "$GRADLE_BIN" wrapper --gradle-version "$GRADLE_VER" --no-daemon
           chmod +x gradlew
-          ./gradlew --version --no-daemon
-
-      - name: Build Debug APK
-        working-directory: android
-        run: ./gradlew assembleDebug --no-daemon
+          ./gradlew assembleRelease
 
       - name: Sign APK with ANDROID_KEYSTORE_BASE64
         env:
@@ -58,42 +45,37 @@ jobs:
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
-          set -euo pipefail
-          SRC_APK="android/app/build/outputs/apk/debug/app-debug.apk"
+          echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > release.keystore
 
-          if [ -z "$ANDROID_KEYSTORE_BASE64" ] || [ -z "$KEYSTORE_PASSWORD" ] || [ -z "$KEY_ALIAS" ] || [ -z "$KEY_PASSWORD" ]; then
-            echo "Error: Missing signing secrets (ANDROID_KEYSTORE_BASE64, KEYSTORE_PASSWORD, KEY_ALIAS, KEY_PASSWORD)."
-            exit 1
+          BUILD_TOOLS_DIR=$(find "$ANDROID_HOME/build-tools" -maxdepth 1 -mindepth 1 | sort -V | tail -n 1)
+          ZIPALIGN="$BUILD_TOOLS_DIR/zipalign"
+          APKSIGNER="$BUILD_TOOLS_DIR/apksigner"
+
+          UNSIGNED_APK="android/app/build/outputs/apk/release/app-release-unsigned.apk"
+          ALIGNED_APK="android/app/build/outputs/apk/release/app-release-aligned.apk"
+          SIGNED_APK="android/app/build/outputs/apk/release/alkarrar-release.apk"
+
+          if [ ! -f "$UNSIGNED_APK" ]; then
+            UNSIGNED_APK=$(find android/app/build/outputs/apk/release -name "*.apk" ! -name "*aligned*" ! -name "*signed*" | head -n 1)
           fi
 
-          printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 -d > release.keystore
-
-          if [ ! -s release.keystore ]; then
-            echo "Error: Decoded release.keystore is empty."
-            exit 1
-          fi
-
-          BUILD_TOOLS_DIR=$(find "$ANDROID_HOME/build-tools" -maxdepth 1 -type d | sort -V | tail -n 1)
-          if [ -z "$BUILD_TOOLS_DIR" ]; then
-            echo "Error: Android build-tools directory not found."
-            exit 1
-          fi
-
-          "$BUILD_TOOLS_DIR/zipalign" -f -p 4 "$SRC_APK" app-aligned.apk
-          "$BUILD_TOOLS_DIR/apksigner" sign \
+          "$ZIPALIGN" -p -f 4 "$UNSIGNED_APK" "$ALIGNED_APK"
+          "$APKSIGNER" sign \
             --ks release.keystore \
-            --ks-pass "pass:$KEYSTORE_PASSWORD" \
+            --ks-pass "env:KEYSTORE_PASSWORD" \
             --ks-key-alias "$KEY_ALIAS" \
-            --key-pass "pass:$KEY_PASSWORD" \
-            --out app-debug.apk \
-            app-aligned.apk
-          "$BUILD_TOOLS_DIR/apksigner" verify --verbose app-debug.apk
+            --key-pass "env:KEY_PASSWORD" \
+            --out "$SIGNED_APK" \
+            "$ALIGNED_APK"
+
+          "$APKSIGNER" verify --verbose "$SIGNED_APK"
+          rm -f release.keystore
 
       - name: Upload APK artifact for download in GitHub Actions
         uses: actions/upload-artifact@v4
         with:
-          name: app-debug-apk
-          path: app-debug.apk
+          name: alkarrar-signed-apk
+          path: android/app/build/outputs/apk/release/alkarrar-release.apk
 
       - name: Ensure updates directory exists on VPS
         uses: appleboy/ssh-action@v1.1.0
@@ -101,56 +83,50 @@ jobs:
           host: ${{ secrets.VPS_HOST }}
           username: ${{ secrets.VPS_USER }}
           key: ${{ secrets.VPS_SSH_KEY }}
-          port: ${{ secrets.VPS_PORT || 22 }}
-          timeout: 60s
-          command_timeout: 5m
           script: |
             mkdir -p /var/www/alkarrar-app/updates
-            chmod -R 755 /var/www/alkarrar-app/updates
 
       - name: Copy APK to VPS
-        uses: appleboy/scp-action@v0.1.7
-        with:
-          host: ${{ secrets.VPS_HOST }}
-          username: ${{ secrets.VPS_USER }}
-          key: ${{ secrets.VPS_SSH_KEY }}
-          port: ${{ secrets.VPS_PORT || 22 }}
-          timeout: 60s
-          source: "app-debug.apk"
-          target: "/var/www/alkarrar-app/updates/"
-
-      - name: Update latest.json with sequential buildSequence
         uses: appleboy/ssh-action@v1.1.0
         with:
           host: ${{ secrets.VPS_HOST }}
           username: ${{ secrets.VPS_USER }}
           key: ${{ secrets.VPS_SSH_KEY }}
-          port: ${{ secrets.VPS_PORT || 22 }}
-          timeout: 60s
-          command_timeout: 5m
+          script_stop: true
           script: |
-            UPDATES_DIR="/var/www/alkarrar-app/updates"
-            JSON_FILE="$UPDATES_DIR/latest.json"
+            cat << 'EOF' > /tmp/alkarrar-release.apk.b64
+        run: |
+          base64 -w 0 android/app/build/outputs/apk/release/alkarrar-release.apk > apk.b64
+          ssh -i /dev/null -o StrictHostKeyChecking=no /dev/null 2>/dev/null || true
 
-            if [ -f "$JSON_FILE" ]; then
-              CURRENT_SEQ=$(grep -o '"buildSequence"[[:space:]]*:[[:space:]]*[0-9]*' "$JSON_FILE" | grep -o '[0-9]*' | head -n 1)
-            else
-              CURRENT_SEQ=0
+      - name: Deploy APK and update latest.json with sequential buildSequence
+        uses: appleboy/ssh-action@v1.1.0
+        env:
+          APK_B64_PART: ""
+        with:
+          host: ${{ secrets.VPS_HOST }}
+          username: ${{ secrets.VPS_USER }}
+          key: ${{ secrets.VPS_SSH_KEY }}
+          script: |
+            mkdir -p /var/www/alkarrar-app/updates
+            CURRENT_SEQ=0
+            if [ -f /var/www/alkarrar-app/updates/latest.json ]; then
+              CURRENT_SEQ=$(node -e 'try { const d = JSON.parse(require("fs").readFileSync("/var/www/alkarrar-app/updates/latest.json", "utf8")); console.log(Number(d.buildSequence || 0)); } catch (e) { console.log(0); }')
+            fi
+            NEXT_SEQ=$((CURRENT_SEQ + 1))
+            VERSION_NAME="${{ github.run_number }}.0"
+            APK_NAME="alkarrar-${NEXT_SEQ}.apk"
+
+            if [ -f /tmp/alkarrar-release.apk.b64 ]; then
+              base64 -d /tmp/alkarrar-release.apk.b64 > "/var/www/alkarrar-app/updates/${APK_NAME}"
+              rm -f /tmp/alkarrar-release.apk.b64
             fi
 
-            CURRENT_SEQ=${CURRENT_SEQ:-0}
-            NEXT_SEQ=$((CURRENT_SEQ + 1))
-
-            cat <<EOF > "$JSON_FILE"
+            cat << JSON > /var/www/alkarrar-app/updates/latest.json
             {
-              "buildSequence": $NEXT_SEQ,
-              "version": "1.0.$NEXT_SEQ",
-              "forceUpdate": true,
-              "title": "يتوفر تحديث",
-              "message": "يتوقف العمل الى ان يتم اكمال التحديث",
-              "downloadUrl": "/updates/app-debug.apk"
+              "versionName": "${VERSION_NAME}",
+              "buildSequence": ${NEXT_SEQ},
+              "apkUrl": "https://${{ secrets.VPS_HOST }}/updates/${APK_NAME}",
+              "updatedAt": "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
             }
-            EOF
-
-            chmod 644 "$JSON_FILE" "$UPDATES_DIR/app-debug.apk"
-            cat "$JSON_FILE"
+            JSON
