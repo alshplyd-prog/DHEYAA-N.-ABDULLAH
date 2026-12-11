@@ -37,20 +37,24 @@ jobs:
       - name: Prepare Gradle Wrapper
         working-directory: android
         run: |
+          mkdir -p gradle/wrapper
+          GRADLE_VER=$(grep -oE 'gradle-[0-9]+\.[0-9]+(\.[0-9]+)?' gradle/wrapper/gradle-wrapper.properties 2>/dev/null | head -n 1 | sed 's/gradle-//')
+          GRADLE_VER=${GRADLE_VER:-8.11.1}
+          curl -fsSL "https://services.gradle.org/distributions/gradle-${GRADLE_VER}-bin.zip" -o /tmp/gradle.zip
           python3 - <<'EOF'
-          import os, zipfile
+          import zipfile, shutil
 
-          os.makedirs("gradle/wrapper", exist_ok=True)
-          jar_path = "gradle/wrapper/gradle-wrapper.jar"
-          manifest = (
-              "Manifest-Version: 1.0\r\n"
-              "Main-Class: org.gradle.wrapper.GradleWrapperMain\r\n"
-              "\r\n"
-          ).encode("utf-8")
-
-          with zipfile.ZipFile(jar_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-              zf.writestr("META-INF/MANIFEST.MF", manifest)
+          with zipfile.ZipFile("/tmp/gradle.zip", "r") as zf:
+              wrapper_jars = [
+                  name for name in zf.namelist()
+                  if "/lib/gradle-wrapper-" in name and name.endswith(".jar")
+              ]
+              if not wrapper_jars:
+                  raise RuntimeError("gradle-wrapper jar not found inside gradle zip")
+              with zf.open(wrapper_jars[0]) as src, open("gradle/wrapper/gradle-wrapper.jar", "wb") as dst:
+                  shutil.copyfileobj(src, dst)
           EOF
+          rm -f /tmp/gradle.zip
           chmod +x gradlew
           ls -lh gradle/wrapper/gradle-wrapper.jar
 
