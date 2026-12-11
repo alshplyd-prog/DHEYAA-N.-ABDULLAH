@@ -26,6 +26,9 @@ jobs:
           distribution: 'temurin'
           java-version: '21'
 
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
       - name: Install dependencies
         run: npm install
 
@@ -34,8 +37,19 @@ jobs:
           npm run build
           npx cap sync android
 
-      - name: Grant execute permission to gradlew
-        run: chmod +x android/gradlew
+      - name: Fix gradle-wrapper.jar if missing or corrupt
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          if [ ! -s gradle/wrapper/gradle-wrapper.jar ] || ! unzip -t gradle/wrapper/gradle-wrapper.jar >/dev/null 2>&1; then
+            GRADLE_VER=$(grep -oE 'gradle-[0-9]+\.[0-9]+(\.[0-9]+)?' gradle/wrapper/gradle-wrapper.properties | head -n 1 | sed 's/gradle-//')
+            GRADLE_VER=${GRADLE_VER:-8.11.1}
+            curl -fsSL "https://raw.githubusercontent.com/gradle/gradle/v${GRADLE_VER}/gradle/wrapper/gradle-wrapper.jar" -o gradle/wrapper/gradle-wrapper.jar || \
+            curl -fsSL "https://services.gradle.org/distributions/gradle-${GRADLE_VER}-bin.zip" -o /tmp/gradle.zip && \
+            unzip -qo /tmp/gradle.zip -d /tmp/gradle-extracted && \
+            cp /tmp/gradle-extracted/gradle-${GRADLE_VER}/lib/plugins/gradle-wrapper-*.jar gradle/wrapper/gradle-wrapper.jar
+          fi
+          ls -lh gradle/wrapper/gradle-wrapper.jar
 
       - name: Build Debug APK
         working-directory: android
