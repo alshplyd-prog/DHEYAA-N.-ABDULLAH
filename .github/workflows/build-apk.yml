@@ -46,19 +46,15 @@ jobs:
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
           echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > release.keystore
-
           BUILD_TOOLS_DIR=$(find "$ANDROID_HOME/build-tools" -maxdepth 1 -mindepth 1 | sort -V | tail -n 1)
           ZIPALIGN="$BUILD_TOOLS_DIR/zipalign"
           APKSIGNER="$BUILD_TOOLS_DIR/apksigner"
-
           UNSIGNED_APK="android/app/build/outputs/apk/release/app-release-unsigned.apk"
           ALIGNED_APK="android/app/build/outputs/apk/release/app-release-aligned.apk"
           SIGNED_APK="android/app/build/outputs/apk/release/alkarrar-release.apk"
-
           if [ ! -f "$UNSIGNED_APK" ]; then
             UNSIGNED_APK=$(find android/app/build/outputs/apk/release -name "*.apk" ! -name "*aligned*" ! -name "*signed*" | head -n 1)
           fi
-
           "$ZIPALIGN" -p -f 4 "$UNSIGNED_APK" "$ALIGNED_APK"
           "$APKSIGNER" sign \
             --ks release.keystore \
@@ -67,11 +63,10 @@ jobs:
             --key-pass "env:KEY_PASSWORD" \
             --out "$SIGNED_APK" \
             "$ALIGNED_APK"
-
           "$APKSIGNER" verify --verbose "$SIGNED_APK"
           rm -f release.keystore
 
-      - name: Upload APK artifact for download in GitHub Actions
+      - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: alkarrar-signed-apk
@@ -85,48 +80,3 @@ jobs:
           key: ${{ secrets.VPS_SSH_KEY }}
           script: |
             mkdir -p /var/www/alkarrar-app/updates
-
-      - name: Copy APK to VPS
-        uses: appleboy/ssh-action@v1.1.0
-        with:
-          host: ${{ secrets.VPS_HOST }}
-          username: ${{ secrets.VPS_USER }}
-          key: ${{ secrets.VPS_SSH_KEY }}
-          script_stop: true
-          script: |
-            cat << 'EOF' > /tmp/alkarrar-release.apk.b64
-        run: |
-          base64 -w 0 android/app/build/outputs/apk/release/alkarrar-release.apk > apk.b64
-          ssh -i /dev/null -o StrictHostKeyChecking=no /dev/null 2>/dev/null || true
-
-      - name: Deploy APK and update latest.json with sequential buildSequence
-        uses: appleboy/ssh-action@v1.1.0
-        env:
-          APK_B64_PART: ""
-        with:
-          host: ${{ secrets.VPS_HOST }}
-          username: ${{ secrets.VPS_USER }}
-          key: ${{ secrets.VPS_SSH_KEY }}
-          script: |
-            mkdir -p /var/www/alkarrar-app/updates
-            CURRENT_SEQ=0
-            if [ -f /var/www/alkarrar-app/updates/latest.json ]; then
-              CURRENT_SEQ=$(node -e 'try { const d = JSON.parse(require("fs").readFileSync("/var/www/alkarrar-app/updates/latest.json", "utf8")); console.log(Number(d.buildSequence || 0)); } catch (e) { console.log(0); }')
-            fi
-            NEXT_SEQ=$((CURRENT_SEQ + 1))
-            VERSION_NAME="${{ github.run_number }}.0"
-            APK_NAME="alkarrar-${NEXT_SEQ}.apk"
-
-            if [ -f /tmp/alkarrar-release.apk.b64 ]; then
-              base64 -d /tmp/alkarrar-release.apk.b64 > "/var/www/alkarrar-app/updates/${APK_NAME}"
-              rm -f /tmp/alkarrar-release.apk.b64
-            fi
-
-            cat << JSON > /var/www/alkarrar-app/updates/latest.json
-            {
-              "versionName": "${VERSION_NAME}",
-              "buildSequence": ${NEXT_SEQ},
-              "apkUrl": "https://${{ secrets.VPS_HOST }}/updates/${APK_NAME}",
-              "updatedAt": "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-            }
-            JSON
