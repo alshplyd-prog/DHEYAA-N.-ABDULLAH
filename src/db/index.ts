@@ -112,10 +112,11 @@ export const createPool = (forceLocalhost = false): Pool | null => {
   const newPool = new Pool({
     connectionString: dbUrl,
     ssl: useSsl ? { rejectUnauthorized: false } : false,
-    max: 10,
-    idleTimeoutMillis: 10000,
-    connectionTimeoutMillis: 3000,
-    statement_timeout: 15000,
+    max: 18,
+    idleTimeoutMillis: 15000,
+    connectionTimeoutMillis: 4000,
+    statement_timeout: 12000,
+    query_timeout: 12000,
     keepAlive: true,
     keepAliveInitialDelayMillis: 5000,
   });

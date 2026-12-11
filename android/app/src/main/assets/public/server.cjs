@@ -56,12 +56,16 @@ function getFilePath(tableName) {
   return `${tableName}.json`;
 }
 var memoryCache = /* @__PURE__ */ new Map();
+var lastSerializedCache = /* @__PURE__ */ new Map();
 var dirtyTables = /* @__PURE__ */ new Set();
 var flushTimer = null;
 var exitHandlersRegistered = false;
-function scheduleDiskFlush(tableName) {
+function scheduleDiskFlush(tableName, serializedJson) {
   if (!isNode || !import_fs.default.promises) return;
   dirtyTables.add(tableName);
+  if (serializedJson !== void 0) {
+    lastSerializedCache.set(tableName, serializedJson);
+  }
   if (!exitHandlersRegistered && typeof process !== "undefined" && typeof process.on === "function") {
     exitHandlersRegistered = true;
     const syncFlushAll = () => {
@@ -69,7 +73,9 @@ function scheduleDiskFlush(tableName) {
         try {
           const rows = memoryCache.get(tbl);
           if (rows && import_fs.default.writeFileSync) {
-            import_fs.default.writeFileSync(getFilePath(tbl), JSON.stringify(rows), "utf-8");
+            const payload = JSON.stringify(rows);
+            lastSerializedCache.set(tbl, payload);
+            import_fs.default.writeFileSync(getFilePath(tbl), payload, "utf-8");
           }
           dirtyTables.delete(tbl);
         } catch {
@@ -86,11 +92,13 @@ function scheduleDiskFlush(tableName) {
     for (const tbl of toFlush) {
       const rows = memoryCache.get(tbl);
       if (!rows) continue;
-      import_fs.default.promises.writeFile(getFilePath(tbl), JSON.stringify(rows), "utf-8").catch((e) => {
+      const payload = JSON.stringify(rows);
+      lastSerializedCache.set(tbl, payload);
+      import_fs.default.promises.writeFile(getFilePath(tbl), payload, "utf-8").catch((e) => {
         console.error(`Error flushing table ${tbl}:`, e);
       });
     }
-  }, 80);
+  }, 150);
 }
 function loadTable(tableName) {
   if (memoryCache.has(tableName)) {
@@ -107,6 +115,7 @@ function loadTable(tableName) {
       const parsed = JSON.parse(content) || [];
       const arr = Array.isArray(parsed) ? parsed : [];
       memoryCache.set(tableName, arr);
+      lastSerializedCache.set(tableName, content);
       return arr;
     } else if (typeof localStorage !== "undefined") {
       const stored = localStorage.getItem(`filedb_${tableName}`);
@@ -124,7 +133,11 @@ function saveTable(tableName, data) {
   memoryCache.set(tableName, arr);
   try {
     if (isNode) {
-      scheduleDiskFlush(tableName);
+      const serialized = JSON.stringify(arr);
+      if (lastSerializedCache.get(tableName) === serialized) {
+        return;
+      }
+      scheduleDiskFlush(tableName, serialized);
     } else if (typeof localStorage !== "undefined") {
       localStorage.setItem(`filedb_${tableName}`, JSON.stringify(arr));
     }
@@ -492,10 +505,11 @@ var createPool = (forceLocalhost = false) => {
   const newPool = new import_pg.Pool({
     connectionString: dbUrl,
     ssl: useSsl ? { rejectUnauthorized: false } : false,
-    max: 10,
-    idleTimeoutMillis: 1e4,
-    connectionTimeoutMillis: 3e3,
-    statement_timeout: 15e3,
+    max: 18,
+    idleTimeoutMillis: 15e3,
+    connectionTimeoutMillis: 4e3,
+    statement_timeout: 12e3,
+    query_timeout: 12e3,
     keepAlive: true,
     keepAliveInitialDelayMillis: 5e3
   });
@@ -512,9 +526,11 @@ var db = pool ? (0, import_node_postgres.drizzle)(pool, { schema: schema_exports
 // src/db/dbExecutor.ts
 var pgReachable = null;
 var lastPgFailureAt = 0;
+var lastPgProbeOkAt = 0;
 var lastFailureCooldownMs = 6e4;
 var activeProbePromise = null;
 var PG_RETRY_COOLDOWN_MS = 6e4;
+var PG_PROBE_CACHE_TTL_MS = 1e4;
 var PG_AUTH_RETRY_COOLDOWN_MS = 30 * 6e4;
 function isAuthOrAclError(err) {
   const msg = String(err?.message || err || "").toLowerCase();
@@ -544,8 +560,11 @@ var hasPgEnvConfigured = () => {
 var isPgConfigured = () => {
   return pgReachable === true;
 };
-async function probePgConnection() {
-  if (pgReachable === false && Date.now() - lastPgFailureAt < lastFailureCooldownMs) {
+async function probePgConnection(force = false) {
+  if (!force && pgReachable === true && Date.now() - lastPgProbeOkAt < PG_PROBE_CACHE_TTL_MS) {
+    return true;
+  }
+  if (!force && pgReachable === false && Date.now() - lastPgFailureAt < lastFailureCooldownMs) {
     return false;
   }
   if (activeProbePromise) return activeProbePromise;
@@ -561,6 +580,7 @@ async function probePgConnection() {
         new Promise((_, reject) => setTimeout(() => reject(new Error("PG probe timeout")), 2500))
       ]);
       pgReachable = true;
+      lastPgProbeOkAt = Date.now();
       return true;
     } catch (err) {
       resetPool();
@@ -572,6 +592,7 @@ async function probePgConnection() {
             new Promise((_, reject) => setTimeout(() => reject(new Error("PG local probe timeout")), 1500))
           ]);
           pgReachable = true;
+          lastPgProbeOkAt = Date.now();
           return true;
         }
       } catch (_localErr) {
@@ -593,28 +614,50 @@ var AsyncSemaphore = class {
     this.count = 0;
     this.max = max;
   }
-  async acquire() {
+  async acquire(timeoutMs = 9e3) {
     if (this.count < this.max) {
       this.count++;
-      return;
+      return true;
     }
-    await new Promise((resolve) => this.tasks.push(resolve));
-    this.count++;
+    return new Promise((resolve) => {
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        const idx = this.tasks.indexOf(wake);
+        if (idx >= 0) this.tasks.splice(idx, 1);
+        resolve(false);
+      }, timeoutMs);
+      const wake = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        this.count++;
+        resolve(true);
+      };
+      this.tasks.push(wake);
+    });
   }
   release() {
-    this.count--;
-    if (this.tasks.length > 0) {
+    this.count = Math.max(0, this.count - 1);
+    while (this.tasks.length > 0 && this.count < this.max) {
       const next = this.tasks.shift();
-      if (next) next();
+      if (next) {
+        next();
+        break;
+      }
     }
   }
 };
-var pgSemaphore = new AsyncSemaphore(16);
+var pgSemaphore = new AsyncSemaphore(12);
 async function executePgStrict(sql, params = []) {
   if (!isPgConfigured()) {
     throw new Error("PostgreSQL unavailable - using local fileDb");
   }
-  await pgSemaphore.acquire();
+  const acquired = await pgSemaphore.acquire(9e3);
+  if (!acquired) {
+    throw new Error("PostgreSQL pool busy timeout");
+  }
   try {
     const currentPool = createPool();
     if (!currentPool) {
@@ -622,6 +665,7 @@ async function executePgStrict(sql, params = []) {
     }
     const res = await currentPool.query(sql, params);
     pgReachable = true;
+    lastPgProbeOkAt = Date.now();
     return res.rows || [];
   } catch (e) {
     if (isConnectionLevelError(e)) {
@@ -639,7 +683,10 @@ async function executePg(sql, params = []) {
   if (!isPgConfigured()) {
     return [];
   }
-  await pgSemaphore.acquire();
+  const acquired = await pgSemaphore.acquire(9e3);
+  if (!acquired) {
+    return [];
+  }
   try {
     const currentPool = createPool();
     if (!currentPool) {
@@ -647,6 +694,7 @@ async function executePg(sql, params = []) {
     }
     const res = await currentPool.query(sql, params);
     pgReachable = true;
+    lastPgProbeOkAt = Date.now();
     return res.rows || [];
   } catch (e) {
     if (isConnectionLevelError(e)) {
@@ -2642,6 +2690,8 @@ var import_crypto3 = __toESM(require("crypto"), 1);
 var import_web_push = __toESM(require("web-push"), 1);
 import_dotenv2.default.config({ override: true });
 var globalSyncVersion = Date.now();
+var lastPgSyncVersionReadAt = 0;
+var pgSyncVersionReadInFlight = false;
 function bumpSyncVersion() {
   globalSyncVersion = Date.now();
   try {
@@ -2655,6 +2705,27 @@ function bumpSyncVersion() {
     }
   } catch (e) {
   }
+}
+function refreshSyncVersionFromPgThrottled() {
+  if (!isPgConfigured() || pgSyncVersionReadInFlight) return;
+  const now = Date.now();
+  if (now - lastPgSyncVersionReadAt < 1e4) return;
+  lastPgSyncVersionReadAt = now;
+  pgSyncVersionReadInFlight = true;
+  Promise.race([
+    executePg("SELECT value FROM system_settings WHERE key = 'sync_version' LIMIT 1").catch(() => []),
+    new Promise((resolve) => setTimeout(() => resolve([]), 1200))
+  ]).then((rows) => {
+    if (Array.isArray(rows) && rows[0]?.value) {
+      const v = Number(rows[0].value);
+      if (!isNaN(v) && v > globalSyncVersion) {
+        globalSyncVersion = v;
+      }
+    }
+  }).catch(() => {
+  }).finally(() => {
+    pgSyncVersionReadInFlight = false;
+  });
 }
 var SERVER_INSTANCE_ID = `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
 function resolveUpstreamServerUrl() {
@@ -2715,7 +2786,19 @@ function testTcpPort(host, port, timeoutMs = 1200) {
 var lastUpstreamCheckAt = 0;
 var lastUpstreamSyncVersion = null;
 var upstreamConnected = false;
+var upstreamCooldownUntil = 0;
 var inFlightUpstreamSync = null;
+function isUpstreamInCooldown() {
+  return Date.now() < upstreamCooldownUntil;
+}
+function markUpstreamFailure(cooldownMs = 15e3) {
+  upstreamConnected = false;
+  upstreamCooldownUntil = Date.now() + cooldownMs;
+}
+function markUpstreamHealthy() {
+  upstreamConnected = true;
+  upstreamCooldownUntil = 0;
+}
 function buildCustomersFromContracts(contractsList, existingCustomers = []) {
   const existingByName = /* @__PURE__ */ new Map();
   const existingById = /* @__PURE__ */ new Map();
@@ -2794,9 +2877,10 @@ function isRequestMatchingUpstream(req) {
 }
 async function sendMutationToUpstream(item) {
   if (!UPSTREAM_SERVER_URL || process.env.DISABLE_UPSTREAM_SYNC === "true" || isRunningOnUpstreamHost()) return { ok: false };
+  if (isUpstreamInCooldown()) return { ok: false };
   const cleanUrl = item.url.startsWith("/") ? item.url : `/${item.url}`;
   const isHeavySync = cleanUrl.startsWith("/api/sync/reconcile") || cleanUrl.startsWith("/api/sync/batch") || cleanUrl.startsWith("/api/sync/beacon");
-  const timeoutMs = isHeavySync ? 28e3 : 18e3;
+  const timeoutMs = isHeavySync ? 14e3 : 1e4;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
@@ -2814,12 +2898,18 @@ async function sendMutationToUpstream(item) {
     });
     if (!res.ok) {
       const permanent = res.status >= 400 && res.status < 500 && res.status !== 408 && res.status !== 429;
+      if (res.status >= 500) markUpstreamFailure(12e3);
       return { ok: false, permanent };
     }
     const ct = (res.headers.get("content-type") || "").toLowerCase();
-    if (ct.includes("text/html")) return { ok: false };
+    if (ct.includes("text/html")) {
+      markUpstreamFailure(12e3);
+      return { ok: false };
+    }
+    markUpstreamHealthy();
     return { ok: true };
   } catch {
+    markUpstreamFailure(12e3);
     return { ok: false };
   } finally {
     clearTimeout(timer);
@@ -2827,7 +2917,7 @@ async function sendMutationToUpstream(item) {
 }
 async function flushUpstreamOutbox() {
   if (isPgConfigured() || !UPSTREAM_SERVER_URL || process.env.DISABLE_UPSTREAM_SYNC === "true" || isRunningOnUpstreamHost()) return 0;
-  if (isFlushingUpstreamOutbox) return 0;
+  if (isFlushingUpstreamOutbox || isUpstreamInCooldown()) return 0;
   isFlushingUpstreamOutbox = true;
   let flushed = 0;
   try {
@@ -2897,6 +2987,7 @@ function enqueueAndForwardUpstreamMutation(method, url, body) {
 async function syncFromUpstreamServer(force = false) {
   if (!UPSTREAM_SERVER_URL || process.env.DISABLE_UPSTREAM_SYNC === "true" || isRunningOnUpstreamHost()) return false;
   if (isPgConfigured()) return false;
+  if (!force && isUpstreamInCooldown()) return false;
   const currentContracts = fileDb.get("contracts") || [];
   const needsUrgentSeed = currentContracts.length <= 2;
   if (!force && !needsUrgentSeed && Date.now() - lastUpstreamCheckAt < 1e4) {
@@ -2908,12 +2999,12 @@ async function syncFromUpstreamServer(force = false) {
   inFlightUpstreamSync = (async () => {
     try {
       lastUpstreamCheckAt = Date.now();
-      const verRes = await fetchJsonWithTimeout(`${UPSTREAM_SERVER_URL}/api/sync/version`, 8500);
+      const verRes = await fetchJsonWithTimeout(`${UPSTREAM_SERVER_URL}/api/sync/version`, 3500);
       if (!verRes || verRes.syncVersion === void 0) {
-        upstreamConnected = false;
+        markUpstreamFailure(15e3);
         return false;
       }
-      upstreamConnected = true;
+      markUpstreamHealthy();
       await flushUpstreamOutbox().catch(() => 0);
       const pendingOutbox = fileDb.get(UPSTREAM_OUTBOX_KEY) || [];
       const hasFreshNonReconcileWrites = Array.isArray(pendingOutbox) && pendingOutbox.some(
@@ -2925,30 +3016,20 @@ async function syncFromUpstreamServer(force = false) {
       if (!force && !needsUrgentSeed && lastUpstreamSyncVersion !== null && String(verRes.syncVersion) === String(lastUpstreamSyncVersion)) {
         return true;
       }
-      const [
-        contracts,
-        payments2,
-        customerLists2,
-        funds,
-        inventory,
-        reps2,
-        employees2,
-        appointments,
-        fundTransactions2,
-        employeeTransactions2,
-        paymentConflicts2
-      ] = await Promise.all([
-        fetchJsonWithTimeout(`${UPSTREAM_SERVER_URL}/api/contracts`, 18e3),
-        fetchJsonWithTimeout(`${UPSTREAM_SERVER_URL}/api/payments`, 18e3),
-        fetchJsonWithTimeout(`${UPSTREAM_SERVER_URL}/api/customer-lists`, 12e3),
-        fetchJsonWithTimeout(`${UPSTREAM_SERVER_URL}/api/funds`, 12e3),
-        fetchJsonWithTimeout(`${UPSTREAM_SERVER_URL}/api/inventory`, 12e3),
-        fetchJsonWithTimeout(`${UPSTREAM_SERVER_URL}/api/reps`, 12e3),
-        fetchJsonWithTimeout(`${UPSTREAM_SERVER_URL}/api/employees`, 12e3),
-        fetchJsonWithTimeout(`${UPSTREAM_SERVER_URL}/api/appointments`, 12e3),
-        fetchJsonWithTimeout(`${UPSTREAM_SERVER_URL}/api/fund-transactions`, 18e3),
-        fetchJsonWithTimeout(`${UPSTREAM_SERVER_URL}/api/employee-transactions`, 12e3),
-        fetchJsonWithTimeout(`${UPSTREAM_SERVER_URL}/api/payment-conflicts`, 12e3)
+      const [contracts, payments2, customerLists2, funds, inventory, reps2] = await Promise.all([
+        fetchJsonWithTimeout(`${UPSTREAM_SERVER_URL}/api/contracts`, 1e4),
+        fetchJsonWithTimeout(`${UPSTREAM_SERVER_URL}/api/payments`, 1e4),
+        fetchJsonWithTimeout(`${UPSTREAM_SERVER_URL}/api/customer-lists`, 8e3),
+        fetchJsonWithTimeout(`${UPSTREAM_SERVER_URL}/api/funds`, 8e3),
+        fetchJsonWithTimeout(`${UPSTREAM_SERVER_URL}/api/inventory`, 8e3),
+        fetchJsonWithTimeout(`${UPSTREAM_SERVER_URL}/api/reps`, 8e3)
+      ]);
+      const [employees2, appointments, fundTransactions2, employeeTransactions2, paymentConflicts2] = await Promise.all([
+        fetchJsonWithTimeout(`${UPSTREAM_SERVER_URL}/api/employees`, 8e3),
+        fetchJsonWithTimeout(`${UPSTREAM_SERVER_URL}/api/appointments`, 8e3),
+        fetchJsonWithTimeout(`${UPSTREAM_SERVER_URL}/api/fund-transactions`, 1e4),
+        fetchJsonWithTimeout(`${UPSTREAM_SERVER_URL}/api/employee-transactions`, 8e3),
+        fetchJsonWithTimeout(`${UPSTREAM_SERVER_URL}/api/payment-conflicts`, 8e3)
       ]);
       let updatedAny = false;
       if (Array.isArray(contracts) && (contracts.length > 2 || currentContracts.length <= 2)) {
@@ -2998,7 +3079,7 @@ async function syncFromUpstreamServer(force = false) {
       }
       return true;
     } catch (e) {
-      upstreamConnected = false;
+      markUpstreamFailure(15e3);
       return false;
     } finally {
       inFlightUpstreamSync = null;
@@ -3327,43 +3408,35 @@ async function recalculateAllFundBalancesInPg(options) {
             rep_name = EXCLUDED.rep_name
       `).catch(() => {
       });
-      const totalFtRows = await executePg(
-        "SELECT COUNT(*)::int AS cnt FROM fund_transactions WHERE NOT EXISTS (SELECT 1 FROM deleted_records dr WHERE dr.record_id = fund_transactions.id)"
-      ).catch(() => null);
-      const dbFunds = await executePg(
-        "SELECT id, balance FROM cash_funds WHERE NOT EXISTS (SELECT 1 FROM deleted_records dr WHERE dr.record_id = cash_funds.id)"
-      ).catch(() => null);
-      if (Array.isArray(totalFtRows) && Array.isArray(dbFunds)) {
-        const totalFtCount = Number(totalFtRows[0]?.cnt || 0);
-        if (totalFtCount > 0 || allowZeroWhenEmpty) {
-          for (const f of dbFunds) {
-            const fundId = f.id;
-            const txRes = await executePg(`
-              SELECT
-                COUNT(*)::int AS tx_count,
-                COALESCE(SUM(
-                  CASE 
-                    WHEN type IN ('deposit', 'installment', 'transfer_in', 'employee_repay', 'manual_adjustment', 'initial') AND fund_id = $1 THEN amount
-                    WHEN type = 'transfer' AND target_fund_id = $1 THEN amount
-                    WHEN type IN ('withdraw', 'transfer_out', 'transfer', 'expense', 'employee_loan') AND fund_id = $1 THEN -amount
-                    ELSE 0 
-                  END
-                ), 0) as total
-              FROM fund_transactions
-              WHERE (fund_id = $1 OR target_fund_id = $1)
-                AND NOT EXISTS (SELECT 1 FROM deleted_records dr WHERE dr.record_id = fund_transactions.id)
-            `, [fundId]).catch(() => null);
-            if (!Array.isArray(txRes) || txRes.length === 0) continue;
-            const fundTxCount = Number(txRes[0]?.tx_count || 0);
-            if (fundTxCount === 0 && !allowZeroWhenEmpty && Number(f.balance || 0) > 0) {
-              continue;
-            }
-            const calculatedBalance = Math.max(0, Number(txRes[0]?.total) || 0);
-            await executePg(`UPDATE cash_funds SET balance = $1 WHERE id = $2`, [calculatedBalance, fundId]).catch(() => {
-            });
-          }
-        }
-      }
+      await executePg(`
+        WITH calc AS (
+          SELECT
+            cf.id AS fund_id,
+            COUNT(ft.id)::int AS tx_count,
+            COALESCE(SUM(
+              CASE
+                WHEN ft.type IN ('deposit', 'installment', 'transfer_in', 'employee_repay', 'manual_adjustment', 'initial') AND ft.fund_id = cf.id THEN COALESCE(ft.amount, 0)
+                WHEN ft.type = 'transfer' AND ft.target_fund_id = cf.id THEN COALESCE(ft.amount, 0)
+                WHEN ft.type IN ('withdraw', 'transfer_out', 'transfer', 'expense', 'employee_loan') AND ft.fund_id = cf.id THEN -COALESCE(ft.amount, 0)
+                ELSE 0
+              END
+            ), 0) AS total
+          FROM cash_funds cf
+          LEFT JOIN fund_transactions ft
+            ON (ft.fund_id = cf.id OR ft.target_fund_id = cf.id)
+           AND NOT EXISTS (SELECT 1 FROM deleted_records dr WHERE dr.record_id = ft.id)
+          WHERE NOT EXISTS (SELECT 1 FROM deleted_records dr WHERE dr.record_id = cf.id)
+          GROUP BY cf.id
+        )
+        UPDATE cash_funds cf
+        SET balance = CASE
+          WHEN c.tx_count > 0 OR $1::boolean THEN GREATEST(0, c.total)
+          ELSE cf.balance
+        END
+        FROM calc c
+        WHERE cf.id = c.fund_id
+      `, [allowZeroWhenEmpty]).catch(() => {
+      });
     }
     const filePayments = fileDb.get("payments") || [];
     const fileFundTxs = fileDb.get("fund_transactions") || [];
@@ -4185,8 +4258,10 @@ async function startServer() {
       if (isPgConfigured()) {
         await executePg(`
           CREATE INDEX IF NOT EXISTS idx_payments_contract_id ON payments (contract_id);
+          CREATE INDEX IF NOT EXISTS idx_payments_trim_contract_id ON payments (TRIM(contract_id));
           CREATE INDEX IF NOT EXISTS idx_payments_customer_name ON payments (customer_name);
           CREATE INDEX IF NOT EXISTS idx_payments_payment_date ON payments (payment_date);
+          CREATE INDEX IF NOT EXISTS idx_sales_trim_id ON sales (TRIM(id));
           CREATE INDEX IF NOT EXISTS idx_sales_customer_name ON sales (customer_name);
           CREATE INDEX IF NOT EXISTS idx_sales_list_id ON sales (list_id);
           CREATE INDEX IF NOT EXISTS idx_sales_status ON sales (status);
@@ -4224,6 +4299,7 @@ async function startServer() {
       await cleanupDuplicateEntities().catch((e) => console.warn("Deduplication cleanup notice:", e));
       await initVapidKeys().catch((e) => console.warn("Vapid init notice:", e));
       await initPushSubscriptionsTable().catch((e) => console.warn("Push subs table notice:", e));
+      refreshSyncVersionFromPgThrottled();
       let didPgAutoSeed = false;
       if (isPgConfigured()) {
         try {
@@ -4295,8 +4371,10 @@ async function startServer() {
             return;
           }
         }
-        flushUpstreamOutbox().catch(() => 0);
-        syncFromUpstreamServer(false).catch(() => false);
+        if (!isUpstreamInCooldown()) {
+          flushUpstreamOutbox().catch(() => 0);
+          syncFromUpstreamServer(false).catch(() => false);
+        }
       }
     }, 15e3);
   } else {
@@ -4457,17 +4535,22 @@ async function startServer() {
         return res.status(403).json({ error: "Access restricted to administrator only" });
       }
     }
+    if (isUpstreamInCooldown()) {
+      res.locals.upstreamAttempted = true;
+      return next();
+    }
     try {
       const pendingOutbox = fileDb.get(UPSTREAM_OUTBOX_KEY) || [];
-      if (Array.isArray(pendingOutbox) && pendingOutbox.length > 0) {
+      if (Array.isArray(pendingOutbox) && pendingOutbox.length > 0 && !isUpstreamInCooldown()) {
         if (req.path === "/api/sync/all") {
           await flushUpstreamOutbox().catch(() => 0);
         } else {
           void flushUpstreamOutbox().catch(() => 0);
         }
       }
+      const isVersionCheck = req.path === "/api/sync/version";
       const isHeavyRoute = req.path.startsWith("/api/sync/batch") || req.path.startsWith("/api/sync/reconcile") || req.path.startsWith("/api/sync/all") || req.path.startsWith("/api/sync/verify-match") || req.path.startsWith("/api/sync/beacon");
-      const timeoutMs = isHeavyRoute ? 28e3 : 15e3;
+      const timeoutMs = isVersionCheck ? 3e3 : isHeavyRoute ? 14e3 : 8500;
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), timeoutMs);
       const method = (req.method || "GET").toUpperCase();
@@ -4496,7 +4579,8 @@ async function startServer() {
       }).finally(() => clearTimeout(timer));
       const ct = (upRes.headers.get("content-type") || "").toLowerCase();
       if (ct.includes("text/html") || upRes.status >= 500) {
-        upstreamConnected = false;
+        markUpstreamFailure(12e3);
+        res.locals.upstreamAttempted = true;
         return next();
       }
       const rawText = await upRes.text();
@@ -4504,10 +4588,11 @@ async function startServer() {
       try {
         parsedJson = rawText ? JSON.parse(rawText) : {};
       } catch {
-        upstreamConnected = false;
+        markUpstreamFailure(12e3);
+        res.locals.upstreamAttempted = true;
         return next();
       }
-      upstreamConnected = true;
+      markUpstreamHealthy();
       res.locals.upstreamSynced = true;
       if (upRes.ok && method === "GET" && req.path === "/api/sync/all" && parsedJson && (!Array.isArray(parsedJson.contracts) || parsedJson.contracts.length === 0) && (!Array.isArray(parsedJson.payments) || parsedJson.payments.length === 0)) {
         const [
@@ -4660,7 +4745,8 @@ async function startServer() {
       }
       return res.status(upRes.status).json(parsedJson);
     } catch {
-      upstreamConnected = false;
+      markUpstreamFailure(req.path === "/api/sync/version" ? 15e3 : 1e4);
+      res.locals.upstreamAttempted = true;
       return next();
     }
   });
@@ -4690,10 +4776,10 @@ async function startServer() {
           new Promise((resolve) => setTimeout(() => resolve([]), 2e3))
         ]);
         if (dRes && dRes[0]?.count) deletedCount = Number(dRes[0].count);
-      } else if (UPSTREAM_SERVER_URL && process.env.DISABLE_UPSTREAM_SYNC !== "true" && !isRunningOnUpstreamHost()) {
-        const upHealth = await fetchJsonWithTimeout(`${UPSTREAM_SERVER_URL}/api/health`, 5500);
+      } else if (UPSTREAM_SERVER_URL && process.env.DISABLE_UPSTREAM_SYNC !== "true" && !isRunningOnUpstreamHost() && !isUpstreamInCooldown()) {
+        const upHealth = await fetchJsonWithTimeout(`${UPSTREAM_SERVER_URL}/api/health`, 3e3);
         if (upHealth && upHealth.status === "ok") {
-          upstreamConnected = true;
+          markUpstreamHealthy();
           upstreamDbType = upHealth.database || "postgresql";
           if (upHealth.deletedCount !== void 0) deletedCount = Number(upHealth.deletedCount) || 0;
           if (upHealth.syncVersion) {
@@ -4702,7 +4788,7 @@ async function startServer() {
           }
           void flushUpstreamOutbox().catch(() => 0);
         } else {
-          upstreamConnected = false;
+          markUpstreamFailure(1e4);
         }
       }
     } catch (e) {
@@ -6111,7 +6197,7 @@ async function startServer() {
           }
         }
       }
-      if (!isPgConfigured()) {
+      if (!isPgConfigured() && !res.locals?.upstreamAttempted && !isUpstreamInCooldown()) {
         await syncFromUpstreamServer(false).catch(() => {
         });
       }
@@ -8235,11 +8321,17 @@ async function startServer() {
       if (isPgConfigured()) {
         try {
           await ensureRep1OnceInPg();
-          let rows = await executePgStrict("SELECT * FROM reps r WHERE NOT EXISTS (SELECT 1 FROM deleted_records dr WHERE dr.record_id = r.id AND dr.record_id != 'rep-1' AND (dr.table_name = 'reps' OR dr.table_name = 'unknown')) ORDER BY r.name ASC");
+          let rows = await Promise.race([
+            executePgStrict("SELECT * FROM reps r WHERE NOT EXISTS (SELECT 1 FROM deleted_records dr WHERE dr.record_id = r.id AND dr.record_id != 'rep-1' AND (dr.table_name = 'reps' OR dr.table_name = 'unknown')) ORDER BY r.name ASC"),
+            new Promise((_, reject) => setTimeout(() => reject(new Error("PG reps timeout")), 5e3))
+          ]);
           if (rows && !rows.some((r) => r.id === "rep-1")) {
             rep1VerifiedInPg = false;
             await ensureRep1OnceInPg();
-            rows = await executePgStrict("SELECT * FROM reps r WHERE NOT EXISTS (SELECT 1 FROM deleted_records dr WHERE dr.record_id = r.id AND dr.record_id != 'rep-1' AND (dr.table_name = 'reps' OR dr.table_name = 'unknown')) ORDER BY r.name ASC");
+            rows = await Promise.race([
+              executePgStrict("SELECT * FROM reps r WHERE NOT EXISTS (SELECT 1 FROM deleted_records dr WHERE dr.record_id = r.id AND dr.record_id != 'rep-1' AND (dr.table_name = 'reps' OR dr.table_name = 'unknown')) ORDER BY r.name ASC"),
+              new Promise((_, reject) => setTimeout(() => reject(new Error("PG reps timeout")), 5e3))
+            ]);
           }
           if (rows && rows.length > 0) {
             const reps3 = rows.map(mapRepRow);
@@ -11706,15 +11798,7 @@ async function startServer() {
           customersRows,
           paymentsRows,
           inventoryRows,
-          repsRows,
-          fundsRows,
-          customerListsRows,
-          employeesRows,
-          fundTxRows,
-          employeeTxRows,
-          conflictsRows,
-          appointmentsRows,
-          deletedRows
+          repsRows
         ] = await Promise.all([
           executePg(`
             WITH active_payments AS (
@@ -11789,7 +11873,14 @@ async function startServer() {
             SELECT * FROM reps
             WHERE NOT EXISTS (SELECT 1 FROM deleted_records dr WHERE dr.record_id = id AND dr.record_id != 'rep-1' AND (dr.table_name = 'reps'))
             ORDER BY name ASC
-          `).catch(() => []),
+          `).catch(() => [])
+        ]);
+        const [
+          fundsRows,
+          customerListsRows,
+          employeesRows,
+          fundTxRows
+        ] = await Promise.all([
           executePg(`
             SELECT * FROM cash_funds
             WHERE NOT EXISTS (SELECT 1 FROM deleted_records dr WHERE dr.record_id = id AND (dr.table_name = 'cash_funds' OR dr.table_name = 'funds'))
@@ -11813,7 +11904,14 @@ async function startServer() {
             SELECT * FROM fund_transactions
             WHERE NOT EXISTS (SELECT 1 FROM deleted_records dr WHERE dr.record_id = id AND (dr.table_name = 'fund_transactions'))
             ORDER BY created_at DESC
-          `).catch(() => []),
+          `).catch(() => [])
+        ]);
+        const [
+          employeeTxRows,
+          conflictsRows,
+          appointmentsRows,
+          deletedRows
+        ] = await Promise.all([
           executePg(`
             SELECT * FROM employee_transactions
             WHERE NOT EXISTS (SELECT 1 FROM deleted_records dr WHERE dr.record_id = id AND (dr.table_name = 'employee_transactions'))
@@ -11933,7 +12031,7 @@ async function startServer() {
         }
         console.warn("[Sync/All] PostgreSQL returned 0 contracts & 0 payments while FileDB has data; serving FileDB fallback.");
       }
-      if (!isPgConfigured()) {
+      if (!isPgConfigured() && !res.locals?.upstreamAttempted && !isUpstreamInCooldown()) {
         await syncFromUpstreamServer(false).catch(() => {
         });
       }
@@ -12763,15 +12861,9 @@ async function startServer() {
   app.get("/api/sync/version", async (req, res) => {
     try {
       if (isPgConfigured()) {
-        const rows = await executePg("SELECT value FROM system_settings WHERE key = 'sync_version' LIMIT 1").catch(() => []);
-        if (rows && rows.length > 0 && rows[0].value) {
-          const v = Number(rows[0].value);
-          if (v > globalSyncVersion) {
-            globalSyncVersion = v;
-          }
-        }
-      } else {
-        await syncFromUpstreamServer(false).catch(() => {
+        refreshSyncVersionFromPgThrottled();
+      } else if (!res.locals?.upstreamAttempted && !isUpstreamInCooldown()) {
+        void syncFromUpstreamServer(false).catch(() => {
         });
       }
     } catch (e) {

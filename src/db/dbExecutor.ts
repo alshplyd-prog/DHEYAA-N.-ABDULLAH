@@ -3,9 +3,11 @@ import { fileDb } from './fileDb.ts';
 
 let pgReachable: boolean | null = null;
 let lastPgFailureAt = 0;
+let lastPgProbeOkAt = 0;
 let lastFailureCooldownMs = 60_000;
 let activeProbePromise: Promise<boolean> | null = null;
 const PG_RETRY_COOLDOWN_MS = 60_000;
+const PG_PROBE_CACHE_TTL_MS = 10_000;
 const PG_AUTH_RETRY_COOLDOWN_MS = 30 * 60_000;
 
 function isAuthOrAclError(err: any): boolean {
@@ -70,8 +72,11 @@ export const isPgConfigured = (): boolean => {
   return pgReachable === true;
 };
 
-export async function probePgConnection(): Promise<boolean> {
-  if (pgReachable === false && Date.now() - lastPgFailureAt < lastFailureCooldownMs) {
+export async function probePgConnection(force = false): Promise<boolean> {
+  if (!force && pgReachable === true && Date.now() - lastPgProbeOkAt < PG_PROBE_CACHE_TTL_MS) {
+    return true;
+  }
+  if (!force && pgReachable === false && Date.now() - lastPgFailureAt < lastFailureCooldownMs) {
     return false;
   }
   if (activeProbePromise) return activeProbePromise;
@@ -88,6 +93,7 @@ export async function probePgConnection(): Promise<boolean> {
         new Promise((_, reject) => setTimeout(() => reject(new Error('PG probe timeout')), 2500)),
       ]);
       pgReachable = true;
+      lastPgProbeOkAt = Date.now();
       return true;
     } catch (err: any) {
       resetPool();
@@ -100,6 +106,7 @@ export async function probePgConnection(): Promise<boolean> {
             new Promise((_, reject) => setTimeout(() => reject(new Error('PG local probe timeout')), 1500)),
           ]);
           pgReachable = true;
+          lastPgProbeOkAt = Date.now();
           return true;
         }
       } catch (_localErr) {
@@ -125,31 +132,53 @@ class AsyncSemaphore {
     this.max = max;
   }
 
-  async acquire(): Promise<void> {
+  async acquire(timeoutMs = 9000): Promise<boolean> {
     if (this.count < this.max) {
       this.count++;
-      return;
+      return true;
     }
-    await new Promise<void>((resolve) => this.tasks.push(resolve));
-    this.count++;
+    return new Promise<boolean>((resolve) => {
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        const idx = this.tasks.indexOf(wake);
+        if (idx >= 0) this.tasks.splice(idx, 1);
+        resolve(false);
+      }, timeoutMs);
+      const wake = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        this.count++;
+        resolve(true);
+      };
+      this.tasks.push(wake);
+    });
   }
 
   release(): void {
-    this.count--;
-    if (this.tasks.length > 0) {
+    this.count = Math.max(0, this.count - 1);
+    while (this.tasks.length > 0 && this.count < this.max) {
       const next = this.tasks.shift();
-      if (next) next();
+      if (next) {
+        next();
+        break;
+      }
     }
   }
 }
 
-const pgSemaphore = new AsyncSemaphore(16);
+const pgSemaphore = new AsyncSemaphore(12);
 
 export async function executePgStrict(sql: string, params: any[] = []): Promise<any[]> {
   if (!isPgConfigured()) {
     throw new Error('PostgreSQL unavailable - using local fileDb');
   }
-  await pgSemaphore.acquire();
+  const acquired = await pgSemaphore.acquire(9000);
+  if (!acquired) {
+    throw new Error('PostgreSQL pool busy timeout');
+  }
   try {
     const currentPool = createPool();
     if (!currentPool) {
@@ -157,6 +186,7 @@ export async function executePgStrict(sql: string, params: any[] = []): Promise<
     }
     const res = await currentPool.query(sql, params);
     pgReachable = true;
+    lastPgProbeOkAt = Date.now();
     return res.rows || [];
   } catch (e: any) {
     if (isConnectionLevelError(e)) {
@@ -175,7 +205,10 @@ export async function executePg(sql: string, params: any[] = []): Promise<any[]>
   if (!isPgConfigured()) {
     return [];
   }
-  await pgSemaphore.acquire();
+  const acquired = await pgSemaphore.acquire(9000);
+  if (!acquired) {
+    return [];
+  }
   try {
     const currentPool = createPool();
     if (!currentPool) {
@@ -183,6 +216,7 @@ export async function executePg(sql: string, params: any[] = []): Promise<any[]>
     }
     const res = await currentPool.query(sql, params);
     pgReachable = true;
+    lastPgProbeOkAt = Date.now();
     return res.rows || [];
   } catch (e: any) {
     if (isConnectionLevelError(e)) {

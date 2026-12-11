@@ -772,7 +772,7 @@ export default function App() {
       const queue = getPendingQueueSync();
       const hasUnsynced = queue.some((i) => i.status !== 'synced');
 
-      if (hasUnsynced && !isSyncingRef.current) {
+      if (hasUnsynced) {
         try {
           const res = await flushPendingQueue();
           if (res && typeof res.remaining === 'number') {
@@ -785,6 +785,8 @@ export default function App() {
         } catch (e) {
           setSyncError(true);
         }
+      } else {
+        setPendingCount((prev) => (prev === 0 ? prev : 0));
       }
 
       // Skip incoming UI cache refresh only while user is actively typing/composing
@@ -794,10 +796,9 @@ export default function App() {
 
       // Quick lightweight version verification (unified for Web & APK)
       try {
-        const res = await fetchWithFallback('/api/sync/version', { method: 'GET', cache: 'no-store' }, 8000).catch(() => null);
+        const res = await fetchWithFallback('/api/sync/version', { method: 'GET', cache: 'no-store' }, 5000).catch(() => null);
         if (res && res.ok) {
           setSyncError(false);
-          setIsSyncing(false);
           const data = await res.json().catch(() => null);
           if (data && data.syncVersion) {
             const lastKnownVersion = localStorage.getItem('sami_last_sync_version');
@@ -815,6 +816,10 @@ export default function App() {
         }
       } catch (e) {
         // ignore transient health check
+      } finally {
+        if (!isOnlinePullInFlightRef.current) {
+          setIsSyncing(false);
+        }
       }
     }, 15000);
 
@@ -911,7 +916,7 @@ export default function App() {
         enableForegroundService().catch(() => {});
         // Start immediate upload & cached background pull concurrently with single authoritative pull
         const [flushRes] = await Promise.all([
-          flushPendingQueue().catch(() => ({ flushed: 0, remaining: 0 })),
+          flushPendingQueue().catch(() => ({ flushed: 0, remaining: getPendingQueueSync().filter((i) => i.status !== 'synced').length })),
           checkNativeBackgroundPulledSnapshot(false).catch(() => false),
         ]);
         if (flushRes && typeof flushRes.remaining === 'number') {
@@ -920,10 +925,11 @@ export default function App() {
         const syncRes = await reconcileAllLocalWithDatabase({ force: true, skipFlush: true });
         if (syncRes?.success) {
           setSyncError(false);
-          setIsSyncing(false);
         }
       } catch (err) {
         console.warn('Initial boot sync from PostgreSQL warning:', err);
+      } finally {
+        setIsSyncing(false);
       }
     };
     bootSync();

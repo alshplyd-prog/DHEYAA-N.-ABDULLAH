@@ -12,6 +12,8 @@ import { assignListOrderedRecordNumbers } from "./src/lib/recordNumbers.ts";
 import { DEFAULT_REPS, INITIAL_FUNDS, INITIAL_EMPLOYEES } from "./src/data/initialContracts.ts";
 import { registerUpdatesRoutes } from "./src/server/updates.ts";
 let globalSyncVersion: number = Date.now();
+let lastPgSyncVersionReadAt = 0;
+let pgSyncVersionReadInFlight = false;
 export function bumpSyncVersion() {
   globalSyncVersion = Date.now();
   try {
@@ -23,6 +25,30 @@ export function bumpSyncVersion() {
       ).catch(() => {});
     }
   } catch (e) {}
+}
+
+function refreshSyncVersionFromPgThrottled() {
+  if (!isPgConfigured() || pgSyncVersionReadInFlight) return;
+  const now = Date.now();
+  if (now - lastPgSyncVersionReadAt < 10_000) return;
+  lastPgSyncVersionReadAt = now;
+  pgSyncVersionReadInFlight = true;
+  Promise.race([
+    executePg("SELECT value FROM system_settings WHERE key = 'sync_version' LIMIT 1").catch(() => []),
+    new Promise<any[]>((resolve) => setTimeout(() => resolve([]), 1200)),
+  ])
+    .then((rows) => {
+      if (Array.isArray(rows) && rows[0]?.value) {
+        const v = Number(rows[0].value);
+        if (!isNaN(v) && v > globalSyncVersion) {
+          globalSyncVersion = v;
+        }
+      }
+    })
+    .catch(() => {})
+    .finally(() => {
+      pgSyncVersionReadInFlight = false;
+    });
 }
 import fs from "fs";
 import os from "os";
@@ -99,7 +125,22 @@ function testTcpPort(host: string, port: number, timeoutMs = 1200): Promise<bool
 let lastUpstreamCheckAt = 0;
 let lastUpstreamSyncVersion: string | number | null = null;
 let upstreamConnected = false;
+let upstreamCooldownUntil = 0;
 let inFlightUpstreamSync: Promise<boolean> | null = null;
+
+function isUpstreamInCooldown(): boolean {
+  return Date.now() < upstreamCooldownUntil;
+}
+
+function markUpstreamFailure(cooldownMs = 15_000) {
+  upstreamConnected = false;
+  upstreamCooldownUntil = Date.now() + cooldownMs;
+}
+
+function markUpstreamHealthy() {
+  upstreamConnected = true;
+  upstreamCooldownUntil = 0;
+}
 
 function buildCustomersFromContracts(contractsList: any[], existingCustomers: any[] = []): any[] {
   const existingByName = new Map<string, any>();
@@ -184,9 +225,10 @@ function isRequestMatchingUpstream(req: express.Request): boolean {
 
 async function sendMutationToUpstream(item: { method: string; url: string; body?: any }): Promise<{ ok: boolean; permanent?: boolean }> {
   if (!UPSTREAM_SERVER_URL || process.env.DISABLE_UPSTREAM_SYNC === "true" || isRunningOnUpstreamHost()) return { ok: false };
+  if (isUpstreamInCooldown()) return { ok: false };
   const cleanUrl = item.url.startsWith("/") ? item.url : `/${item.url}`;
   const isHeavySync = cleanUrl.startsWith("/api/sync/reconcile") || cleanUrl.startsWith("/api/sync/batch") || cleanUrl.startsWith("/api/sync/beacon");
-  const timeoutMs = isHeavySync ? 28000 : 18000;
+  const timeoutMs = isHeavySync ? 14000 : 10000;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
@@ -204,12 +246,18 @@ async function sendMutationToUpstream(item: { method: string; url: string; body?
     });
     if (!res.ok) {
       const permanent = res.status >= 400 && res.status < 500 && res.status !== 408 && res.status !== 429;
+      if (res.status >= 500) markUpstreamFailure(12_000);
       return { ok: false, permanent };
     }
     const ct = (res.headers.get("content-type") || "").toLowerCase();
-    if (ct.includes("text/html")) return { ok: false };
+    if (ct.includes("text/html")) {
+      markUpstreamFailure(12_000);
+      return { ok: false };
+    }
+    markUpstreamHealthy();
     return { ok: true };
   } catch {
+    markUpstreamFailure(12_000);
     return { ok: false };
   } finally {
     clearTimeout(timer);
@@ -218,7 +266,7 @@ async function sendMutationToUpstream(item: { method: string; url: string; body?
 
 async function flushUpstreamOutbox(): Promise<number> {
   if (isPgConfigured() || !UPSTREAM_SERVER_URL || process.env.DISABLE_UPSTREAM_SYNC === "true" || isRunningOnUpstreamHost()) return 0;
-  if (isFlushingUpstreamOutbox) return 0;
+  if (isFlushingUpstreamOutbox || isUpstreamInCooldown()) return 0;
   isFlushingUpstreamOutbox = true;
   let flushed = 0;
   try {
@@ -294,6 +342,7 @@ function enqueueAndForwardUpstreamMutation(method: string, url: string, body?: a
 async function syncFromUpstreamServer(force = false): Promise<boolean> {
   if (!UPSTREAM_SERVER_URL || process.env.DISABLE_UPSTREAM_SYNC === "true" || isRunningOnUpstreamHost()) return false;
   if (isPgConfigured()) return false;
+  if (!force && isUpstreamInCooldown()) return false;
 
   const currentContracts = fileDb.get<any>("contracts") || [];
   const needsUrgentSeed = currentContracts.length <= 2;
@@ -308,12 +357,12 @@ async function syncFromUpstreamServer(force = false): Promise<boolean> {
   inFlightUpstreamSync = (async () => {
     try {
       lastUpstreamCheckAt = Date.now();
-      const verRes = await fetchJsonWithTimeout(`${UPSTREAM_SERVER_URL}/api/sync/version`, 8500);
+      const verRes = await fetchJsonWithTimeout(`${UPSTREAM_SERVER_URL}/api/sync/version`, 3500);
       if (!verRes || verRes.syncVersion === undefined) {
-        upstreamConnected = false;
+        markUpstreamFailure(15_000);
         return false;
       }
-      upstreamConnected = true;
+      markUpstreamHealthy();
 
       // Flush queued local writes to upstream BEFORE pulling updates
       await flushUpstreamOutbox().catch(() => 0);
@@ -330,30 +379,20 @@ async function syncFromUpstreamServer(force = false): Promise<boolean> {
         return true;
       }
 
-      const [
-        contracts,
-        payments,
-        customerLists,
-        funds,
-        inventory,
-        reps,
-        employees,
-        appointments,
-        fundTransactions,
-        employeeTransactions,
-        paymentConflicts,
-      ] = await Promise.all([
-        fetchJsonWithTimeout(`${UPSTREAM_SERVER_URL}/api/contracts`, 18000),
-        fetchJsonWithTimeout(`${UPSTREAM_SERVER_URL}/api/payments`, 18000),
-        fetchJsonWithTimeout(`${UPSTREAM_SERVER_URL}/api/customer-lists`, 12000),
-        fetchJsonWithTimeout(`${UPSTREAM_SERVER_URL}/api/funds`, 12000),
-        fetchJsonWithTimeout(`${UPSTREAM_SERVER_URL}/api/inventory`, 12000),
-        fetchJsonWithTimeout(`${UPSTREAM_SERVER_URL}/api/reps`, 12000),
-        fetchJsonWithTimeout(`${UPSTREAM_SERVER_URL}/api/employees`, 12000),
-        fetchJsonWithTimeout(`${UPSTREAM_SERVER_URL}/api/appointments`, 12000),
-        fetchJsonWithTimeout(`${UPSTREAM_SERVER_URL}/api/fund-transactions`, 18000),
-        fetchJsonWithTimeout(`${UPSTREAM_SERVER_URL}/api/employee-transactions`, 12000),
-        fetchJsonWithTimeout(`${UPSTREAM_SERVER_URL}/api/payment-conflicts`, 12000),
+      const [contracts, payments, customerLists, funds, inventory, reps] = await Promise.all([
+        fetchJsonWithTimeout(`${UPSTREAM_SERVER_URL}/api/contracts`, 10000),
+        fetchJsonWithTimeout(`${UPSTREAM_SERVER_URL}/api/payments`, 10000),
+        fetchJsonWithTimeout(`${UPSTREAM_SERVER_URL}/api/customer-lists`, 8000),
+        fetchJsonWithTimeout(`${UPSTREAM_SERVER_URL}/api/funds`, 8000),
+        fetchJsonWithTimeout(`${UPSTREAM_SERVER_URL}/api/inventory`, 8000),
+        fetchJsonWithTimeout(`${UPSTREAM_SERVER_URL}/api/reps`, 8000),
+      ]);
+      const [employees, appointments, fundTransactions, employeeTransactions, paymentConflicts] = await Promise.all([
+        fetchJsonWithTimeout(`${UPSTREAM_SERVER_URL}/api/employees`, 8000),
+        fetchJsonWithTimeout(`${UPSTREAM_SERVER_URL}/api/appointments`, 8000),
+        fetchJsonWithTimeout(`${UPSTREAM_SERVER_URL}/api/fund-transactions`, 10000),
+        fetchJsonWithTimeout(`${UPSTREAM_SERVER_URL}/api/employee-transactions`, 8000),
+        fetchJsonWithTimeout(`${UPSTREAM_SERVER_URL}/api/payment-conflicts`, 8000),
       ]);
 
       let updatedAny = false;
@@ -405,7 +444,7 @@ async function syncFromUpstreamServer(force = false): Promise<boolean> {
       }
       return true;
     } catch (e) {
-      upstreamConnected = false;
+      markUpstreamFailure(15_000);
       return false;
     } finally {
       inFlightUpstreamSync = null;
@@ -781,44 +820,35 @@ async function recalculateAllFundBalancesInPg(options?: { allowZeroWhenEmpty?: b
             rep_name = EXCLUDED.rep_name
       `).catch(() => {});
 
-      // 4. Compute accurate fund balances based on all fund transactions (never zero out on query error or empty initial seed)
-      const totalFtRows = await executePg(
-        "SELECT COUNT(*)::int AS cnt FROM fund_transactions WHERE NOT EXISTS (SELECT 1 FROM deleted_records dr WHERE dr.record_id = fund_transactions.id)"
-      ).catch(() => null);
-      const dbFunds = await executePg(
-        "SELECT id, balance FROM cash_funds WHERE NOT EXISTS (SELECT 1 FROM deleted_records dr WHERE dr.record_id = cash_funds.id)"
-      ).catch(() => null);
-
-      if (Array.isArray(totalFtRows) && Array.isArray(dbFunds)) {
-        const totalFtCount = Number(totalFtRows[0]?.cnt || 0);
-        if (totalFtCount > 0 || allowZeroWhenEmpty) {
-          for (const f of dbFunds) {
-            const fundId = f.id;
-            const txRes = await executePg(`
-              SELECT
-                COUNT(*)::int AS tx_count,
-                COALESCE(SUM(
-                  CASE 
-                    WHEN type IN ('deposit', 'installment', 'transfer_in', 'employee_repay', 'manual_adjustment', 'initial') AND fund_id = $1 THEN amount
-                    WHEN type = 'transfer' AND target_fund_id = $1 THEN amount
-                    WHEN type IN ('withdraw', 'transfer_out', 'transfer', 'expense', 'employee_loan') AND fund_id = $1 THEN -amount
-                    ELSE 0 
-                  END
-                ), 0) as total
-              FROM fund_transactions
-              WHERE (fund_id = $1 OR target_fund_id = $1)
-                AND NOT EXISTS (SELECT 1 FROM deleted_records dr WHERE dr.record_id = fund_transactions.id)
-            `, [fundId]).catch(() => null);
-            if (!Array.isArray(txRes) || txRes.length === 0) continue;
-            const fundTxCount = Number(txRes[0]?.tx_count || 0);
-            if (fundTxCount === 0 && !allowZeroWhenEmpty && Number(f.balance || 0) > 0) {
-              continue;
-            }
-            const calculatedBalance = Math.max(0, Number(txRes[0]?.total) || 0);
-            await executePg(`UPDATE cash_funds SET balance = $1 WHERE id = $2`, [calculatedBalance, fundId]).catch(() => {});
-          }
-        }
-      }
+      // 4. Compute accurate fund balances in ONE set-based query (never zero out on query error or empty initial seed)
+      await executePg(`
+        WITH calc AS (
+          SELECT
+            cf.id AS fund_id,
+            COUNT(ft.id)::int AS tx_count,
+            COALESCE(SUM(
+              CASE
+                WHEN ft.type IN ('deposit', 'installment', 'transfer_in', 'employee_repay', 'manual_adjustment', 'initial') AND ft.fund_id = cf.id THEN COALESCE(ft.amount, 0)
+                WHEN ft.type = 'transfer' AND ft.target_fund_id = cf.id THEN COALESCE(ft.amount, 0)
+                WHEN ft.type IN ('withdraw', 'transfer_out', 'transfer', 'expense', 'employee_loan') AND ft.fund_id = cf.id THEN -COALESCE(ft.amount, 0)
+                ELSE 0
+              END
+            ), 0) AS total
+          FROM cash_funds cf
+          LEFT JOIN fund_transactions ft
+            ON (ft.fund_id = cf.id OR ft.target_fund_id = cf.id)
+           AND NOT EXISTS (SELECT 1 FROM deleted_records dr WHERE dr.record_id = ft.id)
+          WHERE NOT EXISTS (SELECT 1 FROM deleted_records dr WHERE dr.record_id = cf.id)
+          GROUP BY cf.id
+        )
+        UPDATE cash_funds cf
+        SET balance = CASE
+          WHEN c.tx_count > 0 OR $1::boolean THEN GREATEST(0, c.total)
+          ELSE cf.balance
+        END
+        FROM calc c
+        WHERE cf.id = c.fund_id
+      `, [allowZeroWhenEmpty]).catch(() => {});
     }
 
     // Also update fileDb funds & transactions
@@ -1786,8 +1816,10 @@ async function startServer() {
       if (isPgConfigured()) {
         await executePg(`
           CREATE INDEX IF NOT EXISTS idx_payments_contract_id ON payments (contract_id);
+          CREATE INDEX IF NOT EXISTS idx_payments_trim_contract_id ON payments (TRIM(contract_id));
           CREATE INDEX IF NOT EXISTS idx_payments_customer_name ON payments (customer_name);
           CREATE INDEX IF NOT EXISTS idx_payments_payment_date ON payments (payment_date);
+          CREATE INDEX IF NOT EXISTS idx_sales_trim_id ON sales (TRIM(id));
           CREATE INDEX IF NOT EXISTS idx_sales_customer_name ON sales (customer_name);
           CREATE INDEX IF NOT EXISTS idx_sales_list_id ON sales (list_id);
           CREATE INDEX IF NOT EXISTS idx_sales_status ON sales (status);
@@ -1824,6 +1856,7 @@ async function startServer() {
       await cleanupDuplicateEntities().catch((e) => console.warn("Deduplication cleanup notice:", e));
       await initVapidKeys().catch((e) => console.warn("Vapid init notice:", e));
       await initPushSubscriptionsTable().catch((e) => console.warn("Push subs table notice:", e));
+      refreshSyncVersionFromPgThrottled();
 
       // If PostgreSQL tables are empty on a freshly connected database (e.g., app_database), seed from FileDB
       let didPgAutoSeed = false;
@@ -1898,8 +1931,10 @@ async function startServer() {
             return;
           }
         }
-        flushUpstreamOutbox().catch(() => 0);
-        syncFromUpstreamServer(false).catch(() => false);
+        if (!isUpstreamInCooldown()) {
+          flushUpstreamOutbox().catch(() => 0);
+          syncFromUpstreamServer(false).catch(() => false);
+        }
       }
     }, 15000);
   } else {
@@ -2124,9 +2159,14 @@ async function startServer() {
       }
     }
 
+    if (isUpstreamInCooldown()) {
+      res.locals.upstreamAttempted = true;
+      return next();
+    }
+
     try {
       const pendingOutbox = fileDb.get<any>(UPSTREAM_OUTBOX_KEY) || [];
-      if (Array.isArray(pendingOutbox) && pendingOutbox.length > 0) {
+      if (Array.isArray(pendingOutbox) && pendingOutbox.length > 0 && !isUpstreamInCooldown()) {
         if (req.path === "/api/sync/all") {
           await flushUpstreamOutbox().catch(() => 0);
         } else {
@@ -2134,13 +2174,14 @@ async function startServer() {
         }
       }
 
+      const isVersionCheck = req.path === "/api/sync/version";
       const isHeavyRoute =
         req.path.startsWith("/api/sync/batch") ||
         req.path.startsWith("/api/sync/reconcile") ||
         req.path.startsWith("/api/sync/all") ||
         req.path.startsWith("/api/sync/verify-match") ||
         req.path.startsWith("/api/sync/beacon");
-      const timeoutMs = isHeavyRoute ? 28000 : 15000;
+      const timeoutMs = isVersionCheck ? 3000 : (isHeavyRoute ? 14000 : 8500);
 
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -2177,7 +2218,8 @@ async function startServer() {
 
       const ct = (upRes.headers.get("content-type") || "").toLowerCase();
       if (ct.includes("text/html") || upRes.status >= 500) {
-        upstreamConnected = false;
+        markUpstreamFailure(12_000);
+        res.locals.upstreamAttempted = true;
         return next();
       }
 
@@ -2187,11 +2229,12 @@ async function startServer() {
         parsedJson = rawText ? JSON.parse(rawText) : {};
       } catch {
         // Non-JSON response from upstream API: fallback to local handler
-        upstreamConnected = false;
+        markUpstreamFailure(12_000);
+        res.locals.upstreamAttempted = true;
         return next();
       }
 
-      upstreamConnected = true;
+      markUpstreamHealthy();
       res.locals.upstreamSynced = true;
 
       // If upstream /api/sync/all returned empty contracts & payments, assemble live data from upstream individual endpoints
@@ -2373,7 +2416,8 @@ async function startServer() {
 
       return res.status(upRes.status).json(parsedJson);
     } catch {
-      upstreamConnected = false;
+      markUpstreamFailure(req.path === "/api/sync/version" ? 15_000 : 10_000);
+      res.locals.upstreamAttempted = true;
       return next();
     }
   });
@@ -2422,10 +2466,10 @@ async function startServer() {
           new Promise<any[]>((resolve) => setTimeout(() => resolve([]), 2000)),
         ]);
         if (dRes && dRes[0]?.count) deletedCount = Number(dRes[0].count);
-      } else if (UPSTREAM_SERVER_URL && process.env.DISABLE_UPSTREAM_SYNC !== "true" && !isRunningOnUpstreamHost()) {
-        const upHealth = await fetchJsonWithTimeout(`${UPSTREAM_SERVER_URL}/api/health`, 5500);
+      } else if (UPSTREAM_SERVER_URL && process.env.DISABLE_UPSTREAM_SYNC !== "true" && !isRunningOnUpstreamHost() && !isUpstreamInCooldown()) {
+        const upHealth = await fetchJsonWithTimeout(`${UPSTREAM_SERVER_URL}/api/health`, 3000);
         if (upHealth && upHealth.status === "ok") {
-          upstreamConnected = true;
+          markUpstreamHealthy();
           upstreamDbType = upHealth.database || "postgresql";
           if (upHealth.deletedCount !== undefined) deletedCount = Number(upHealth.deletedCount) || 0;
           if (upHealth.syncVersion) {
@@ -2434,7 +2478,7 @@ async function startServer() {
           }
           void flushUpstreamOutbox().catch(() => 0);
         } else {
-          upstreamConnected = false;
+          markUpstreamFailure(10_000);
         }
       }
     } catch (e) {}
@@ -3936,7 +3980,7 @@ async function startServer() {
         }
       }
 
-      if (!isPgConfigured()) {
+      if (!isPgConfigured() && !res.locals?.upstreamAttempted && !isUpstreamInCooldown()) {
         await syncFromUpstreamServer(false).catch(() => {});
       }
 
@@ -6173,11 +6217,17 @@ async function startServer() {
         try {
           await ensureRep1OnceInPg();
 
-          let rows = await executePgStrict("SELECT * FROM reps r WHERE NOT EXISTS (SELECT 1 FROM deleted_records dr WHERE dr.record_id = r.id AND dr.record_id != 'rep-1' AND (dr.table_name = 'reps' OR dr.table_name = 'unknown')) ORDER BY r.name ASC");
+          let rows = await Promise.race([
+            executePgStrict("SELECT * FROM reps r WHERE NOT EXISTS (SELECT 1 FROM deleted_records dr WHERE dr.record_id = r.id AND dr.record_id != 'rep-1' AND (dr.table_name = 'reps' OR dr.table_name = 'unknown')) ORDER BY r.name ASC"),
+            new Promise<any[]>((_, reject) => setTimeout(() => reject(new Error('PG reps timeout')), 5000)),
+          ]);
           if (rows && !rows.some((r: any) => r.id === 'rep-1')) {
             rep1VerifiedInPg = false;
             await ensureRep1OnceInPg();
-            rows = await executePgStrict("SELECT * FROM reps r WHERE NOT EXISTS (SELECT 1 FROM deleted_records dr WHERE dr.record_id = r.id AND dr.record_id != 'rep-1' AND (dr.table_name = 'reps' OR dr.table_name = 'unknown')) ORDER BY r.name ASC");
+            rows = await Promise.race([
+              executePgStrict("SELECT * FROM reps r WHERE NOT EXISTS (SELECT 1 FROM deleted_records dr WHERE dr.record_id = r.id AND dr.record_id != 'rep-1' AND (dr.table_name = 'reps' OR dr.table_name = 'unknown')) ORDER BY r.name ASC"),
+              new Promise<any[]>((_, reject) => setTimeout(() => reject(new Error('PG reps timeout')), 5000)),
+            ]);
           }
           if (rows && rows.length > 0) {
             const reps = rows.map(mapRepRow);
@@ -9837,20 +9887,13 @@ async function startServer() {
         // Ensure rep-1 exists on boot without running 2 extra write queries on every sync poll
         await ensureRep1OnceInPg().catch(() => {});
 
+        // Wave 1 (5 heavy core tables)
         const [
           contractsRows,
           customersRows,
           paymentsRows,
           inventoryRows,
           repsRows,
-          fundsRows,
-          customerListsRows,
-          employeesRows,
-          fundTxRows,
-          employeeTxRows,
-          conflictsRows,
-          appointmentsRows,
-          deletedRows,
         ] = await Promise.all([
           executePg(`
             WITH active_payments AS (
@@ -9926,6 +9969,15 @@ async function startServer() {
             WHERE NOT EXISTS (SELECT 1 FROM deleted_records dr WHERE dr.record_id = id AND dr.record_id != 'rep-1' AND (dr.table_name = 'reps'))
             ORDER BY name ASC
           `).catch(() => []),
+        ]);
+
+        // Wave 2 (4 secondary tables)
+        const [
+          fundsRows,
+          customerListsRows,
+          employeesRows,
+          fundTxRows,
+        ] = await Promise.all([
           executePg(`
             SELECT * FROM cash_funds
             WHERE NOT EXISTS (SELECT 1 FROM deleted_records dr WHERE dr.record_id = id AND (dr.table_name = 'cash_funds' OR dr.table_name = 'funds'))
@@ -9950,6 +10002,15 @@ async function startServer() {
             WHERE NOT EXISTS (SELECT 1 FROM deleted_records dr WHERE dr.record_id = id AND (dr.table_name = 'fund_transactions'))
             ORDER BY created_at DESC
           `).catch(() => []),
+        ]);
+
+        // Wave 3 (4 remaining tables)
+        const [
+          employeeTxRows,
+          conflictsRows,
+          appointmentsRows,
+          deletedRows,
+        ] = await Promise.all([
           executePg(`
             SELECT * FROM employee_transactions
             WHERE NOT EXISTS (SELECT 1 FROM deleted_records dr WHERE dr.record_id = id AND (dr.table_name = 'employee_transactions'))
@@ -10076,7 +10137,7 @@ async function startServer() {
         console.warn("[Sync/All] PostgreSQL returned 0 contracts & 0 payments while FileDB has data; serving FileDB fallback.");
       }
 
-      if (!isPgConfigured()) {
+      if (!isPgConfigured() && !res.locals?.upstreamAttempted && !isUpstreamInCooldown()) {
         await syncFromUpstreamServer(false).catch(() => {});
       }
 
@@ -10985,15 +11046,9 @@ async function startServer() {
   app.get("/api/sync/version", async (req, res) => {
     try {
       if (isPgConfigured()) {
-        const rows = await executePg("SELECT value FROM system_settings WHERE key = 'sync_version' LIMIT 1").catch(() => []);
-        if (rows && rows.length > 0 && rows[0].value) {
-          const v = Number(rows[0].value);
-          if (v > globalSyncVersion) {
-            globalSyncVersion = v;
-          }
-        }
-      } else {
-        await syncFromUpstreamServer(false).catch(() => {});
+        refreshSyncVersionFromPgThrottled();
+      } else if (!res.locals?.upstreamAttempted && !isUpstreamInCooldown()) {
+        void syncFromUpstreamServer(false).catch(() => {});
       }
     } catch (e) {}
     res.json({

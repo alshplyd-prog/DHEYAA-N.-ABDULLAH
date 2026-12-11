@@ -1724,7 +1724,7 @@ export async function auditAndRequeueUnsyncedPayments(): Promise<number> {
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ paymentIds: flaggedPayments.map((p) => String(p.id)) }),
           },
-          8000
+          4500
         ).catch(() => null);
         if (vRes && vRes.ok) {
           const vData = await vRes.json().catch(() => null);
@@ -1801,7 +1801,7 @@ export async function auditAndRequeueUnsyncedContracts(): Promise<number> {
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ contractIds: flaggedContracts.map((c) => String(c.id)) }),
           },
-          8000
+          4500
         ).catch(() => null);
         if (vRes && vRes.ok) {
           const vData = await vRes.json().catch(() => null);
@@ -2521,17 +2521,20 @@ export async function reconcileAllLocalWithDatabase(options?: {
     }
 
     if (!options?.skipFlush) {
-      // 0. Audit local cache in parallel and ensure any offline payments/contracts are queued
+      // 0. Flush already queued items immediately without stalling on verify-match
       try {
-        await Promise.all([
+        await flushPendingQueue();
+      } catch (e) {}
+
+      // 1. Audit any flagged orphan local records and flush if anything new was re-queued
+      try {
+        const [requeuedPayments, requeuedContracts] = await Promise.all([
           auditAndRequeueUnsyncedPayments().catch(() => 0),
           auditAndRequeueUnsyncedContracts().catch(() => 0),
         ]);
-      } catch (e) {}
-
-      // 1. Flush any pending offline queue first
-      try {
-        await flushPendingQueue();
+        if (requeuedPayments + requeuedContracts > 0) {
+          await flushPendingQueue().catch(() => {});
+        }
       } catch (e) {}
     }
 
@@ -2539,7 +2542,7 @@ export async function reconcileAllLocalWithDatabase(options?: {
     let incomingSyncVersion: number | string | null = null;
     if (!options?.force) {
       try {
-        const vRes = await fetchWithFallback('/api/sync/version', undefined, 8000).catch(() => null);
+        const vRes = await fetchWithFallback('/api/sync/version', undefined, 4500).catch(() => null);
         if (vRes && vRes.ok) {
           const vData = await vRes.json().catch(() => null);
           if (vData && vData.syncVersion !== undefined) {
@@ -2717,11 +2720,11 @@ export async function reconcileAllLocalWithDatabase(options?: {
         };
       } else if (data && data.success && canTrySyncAll) {
         // /api/sync/all returned empty arrays while client expects data — fall through to batched table pulls
-        syncAllCooldownUntil = Date.now() + 3 * 60 * 1000;
+        syncAllCooldownUntil = Date.now() + 45_000;
       }
     } else if (canTrySyncAll) {
-      // /api/sync/all timed out or failed — put on 3-minute cooldown so batched table pulls execute immediately
-      syncAllCooldownUntil = Date.now() + 3 * 60 * 1000;
+      // /api/sync/all timed out or failed — put on short 45s cooldown so batched table pulls execute immediately
+      syncAllCooldownUntil = Date.now() + 45_000;
     }
 
     // Fallback: Individual batched endpoint refresh (reliable on Hostinger & mobile networks)
@@ -5205,14 +5208,17 @@ export async function forceRefreshAllDataFromPostgres(options?: { skipFlush?: bo
 
   const runRefresh = async (): Promise<boolean> => {
   try {
-    // 1. Audit and flush any pending offline queue first (unless caller already flushed)
+    // 1. Flush pending queue first, then audit any unqueued flagged local records
     if (!options?.skipFlush) {
       try {
-        await Promise.all([
+        await flushPendingQueue();
+        const [requeuedPayments, requeuedContracts] = await Promise.all([
           auditAndRequeueUnsyncedPayments().catch(() => 0),
           auditAndRequeueUnsyncedContracts().catch(() => 0),
         ]);
-        await flushPendingQueue();
+        if (requeuedPayments + requeuedContracts > 0) {
+          await flushPendingQueue();
+        }
       } catch (flushErr) {
         console.warn('Pre-refresh flush note:', flushErr);
       }
@@ -5290,9 +5296,9 @@ export async function forceRefreshAllDataFromPostgres(options?: { skipFlush?: bo
             return true;
           }
         }
-        syncAllCooldownUntil = Date.now() + 3 * 60 * 1000;
+        syncAllCooldownUntil = Date.now() + 45_000;
       } catch (allErr) {
-        syncAllCooldownUntil = Date.now() + 3 * 60 * 1000;
+        syncAllCooldownUntil = Date.now() + 45_000;
         console.warn('Fast /api/sync/all attempt fallback:', allErr);
       }
     }

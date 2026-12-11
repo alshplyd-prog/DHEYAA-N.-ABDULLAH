@@ -1200,6 +1200,7 @@ async function executeActionViaRestEndpoint(action: PendingAction): Promise<bool
 
 let isFlushing = false;
 let lastFlushStartTime = 0;
+let activeFlushToken = 0;
 let inFlightFlushPromise: Promise<{ flushed: number; remaining: number }> | null = null;
 let pendingFollowUpFlush = false;
 let hasHydratedIdbQueueOnce = false;
@@ -1288,15 +1289,16 @@ async function getPendingQueueFastForUpload(): Promise<PendingAction[]> {
 export async function flushPendingQueue(): Promise<{ flushed: number; remaining: number }> {
   const now = Date.now();
   if (isFlushing && inFlightFlushPromise) {
-    if (now - lastFlushStartTime < 20000) {
+    if (now - lastFlushStartTime < 30000) {
       pendingFollowUpFlush = true;
       return inFlightFlushPromise;
     }
-    console.warn('[Offline Sync Engine] Previous flush lock timed out (>20s). Resetting lock to unfreeze sync.');
+    console.warn('[Offline Sync Engine] Previous flush lock timed out (>30s). Resetting lock to unfreeze sync.');
     isFlushing = false;
     inFlightFlushPromise = null;
   }
 
+  const flushToken = ++activeFlushToken;
   const runFlush = async (): Promise<{ flushed: number; remaining: number }> => {
     isFlushing = true;
     lastFlushStartTime = Date.now();
@@ -1358,7 +1360,7 @@ export async function flushPendingQueue(): Promise<{ flushed: number; remaining:
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({ actions: batchSlice }),
             },
-            15000
+            12000
           );
 
           if (response && response.ok && response.status >= 200 && response.status < 300) {
@@ -1479,7 +1481,7 @@ export async function flushPendingQueue(): Promise<{ flushed: number; remaining:
                   employeeIds,
                 }),
               },
-              8000
+              5000
             ).catch(() => null);
 
             if (vRes && vRes.ok) {
@@ -1607,11 +1609,21 @@ export async function flushPendingQueue(): Promise<{ flushed: number; remaining:
       }
     } catch (err) {
       console.warn('[Offline Sync Engine] Flush queue exception:', err);
-      activeRemaining = getPendingQueueSync().filter((i) => i.status !== 'synced').length;
+      try {
+        const curQueue = getPendingQueueSync().map((i) =>
+          i.status === 'syncing' ? { ...i, status: 'pending' as const } : i
+        );
+        localStorage.setItem(QUEUE_KEY, JSON.stringify(curQueue));
+        activeRemaining = curQueue.filter((i) => i.status !== 'synced').length;
+      } catch {
+        activeRemaining = getPendingQueueSync().filter((i) => i.status !== 'synced').length;
+      }
       notifyQueueListeners(activeRemaining, true);
     } finally {
-      isFlushing = false;
-      inFlightFlushPromise = null;
+      if (activeFlushToken === flushToken) {
+        isFlushing = false;
+        inFlightFlushPromise = null;
+      }
     }
 
     return { flushed: verifiedSyncedIds.length, remaining: activeRemaining };
@@ -1752,11 +1764,11 @@ export function sendBeaconOnExit() {
       }
     }
 
-    // 6. Update action timestamps without blindly purging unconfirmed actions
+    // 6. Update action attempt timestamps without locking items in 'syncing' state on exit
     for (const act of pendingToSync) {
       act.lastAttemptAt = now;
       if (act.status !== 'synced') {
-        act.status = 'syncing';
+        act.status = 'pending';
       }
     }
     localStorage.setItem(QUEUE_KEY, JSON.stringify(queue));

@@ -21,13 +21,17 @@ function getFilePath(tableName: string) {
 }
 
 const memoryCache = new Map<string, any[]>();
+const lastSerializedCache = new Map<string, string>();
 const dirtyTables = new Set<string>();
 let flushTimer: ReturnType<typeof setTimeout> | null = null;
 let exitHandlersRegistered = false;
 
-function scheduleDiskFlush(tableName: string) {
+function scheduleDiskFlush(tableName: string, serializedJson?: string) {
   if (!isNode || !fs.promises) return;
   dirtyTables.add(tableName);
+  if (serializedJson !== undefined) {
+    lastSerializedCache.set(tableName, serializedJson);
+  }
   if (!exitHandlersRegistered && typeof process !== 'undefined' && typeof process.on === 'function') {
     exitHandlersRegistered = true;
     const syncFlushAll = () => {
@@ -35,7 +39,9 @@ function scheduleDiskFlush(tableName: string) {
         try {
           const rows = memoryCache.get(tbl);
           if (rows && fs.writeFileSync) {
-            fs.writeFileSync(getFilePath(tbl), JSON.stringify(rows), 'utf-8');
+            const payload = JSON.stringify(rows);
+            lastSerializedCache.set(tbl, payload);
+            fs.writeFileSync(getFilePath(tbl), payload, 'utf-8');
           }
           dirtyTables.delete(tbl);
         } catch {}
@@ -51,11 +57,13 @@ function scheduleDiskFlush(tableName: string) {
     for (const tbl of toFlush) {
       const rows = memoryCache.get(tbl);
       if (!rows) continue;
-      fs.promises.writeFile(getFilePath(tbl), JSON.stringify(rows), 'utf-8').catch((e) => {
+      const payload = JSON.stringify(rows);
+      lastSerializedCache.set(tbl, payload);
+      fs.promises.writeFile(getFilePath(tbl), payload, 'utf-8').catch((e) => {
         console.error(`Error flushing table ${tbl}:`, e);
       });
     }
-  }, 80);
+  }, 150);
 }
 
 function loadTable<T = any>(tableName: string): T[] {
@@ -73,6 +81,7 @@ function loadTable<T = any>(tableName: string): T[] {
       const parsed = JSON.parse(content) || [];
       const arr = Array.isArray(parsed) ? parsed : [];
       memoryCache.set(tableName, arr);
+      lastSerializedCache.set(tableName, content);
       return arr;
     } else if (typeof localStorage !== 'undefined') {
       const stored = localStorage.getItem(`filedb_${tableName}`);
@@ -91,7 +100,11 @@ function saveTable<T = any>(tableName: string, data: T[]) {
   memoryCache.set(tableName, arr);
   try {
     if (isNode) {
-      scheduleDiskFlush(tableName);
+      const serialized = JSON.stringify(arr);
+      if (lastSerializedCache.get(tableName) === serialized) {
+        return;
+      }
+      scheduleDiskFlush(tableName, serialized);
     } else if (typeof localStorage !== 'undefined') {
       localStorage.setItem(`filedb_${tableName}`, JSON.stringify(arr));
     }
