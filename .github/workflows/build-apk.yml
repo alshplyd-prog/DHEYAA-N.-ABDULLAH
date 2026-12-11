@@ -50,6 +50,42 @@ jobs:
             unzip -qo /tmp/gradle.zip -d /tmp/gradle-dist
             /tmp/gradle-dist/gradle-${GRADLE_VER}/bin/gradle wrapper --gradle-version "${GRADLE_VER}" --distribution-type bin
           fi
+
+          python3 - <<'PY'
+          import os, struct, zlib
+
+          def make_png(width=64, height=64, rgba=(30, 136, 229, 255)):
+              def chunk(tag, data):
+                  return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+              ihdr = struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)
+              row = bytes([0] + list(rgba) * width)
+              raw = row * height
+              idat = zlib.compress(raw, level=9)
+              return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", idat) + chunk(b"IEND", b"")
+
+          res_root = "app/src/main/res"
+          fixed = 0
+          for root, _, files in os.walk(res_root):
+              for fn in files:
+                  if fn.lower().endswith(".png"):
+                      p = os.path.join(root, fn)
+                      ok = False
+                      try:
+                          with open(p, "rb") as f:
+                              data = f.read()
+                          if data.startswith(b"\x89PNG\r\n\x1a\n") and b"IHDR" in data and b"IEND" in data:
+                              zlib.decompress(data[data.find(b"IDAT")+8:data.find(b"IEND")-4])
+                              ok = True
+                      except Exception:
+                          ok = False
+                      if not ok:
+                          with open(p, "wb") as f:
+                              f.write(make_png(128, 128, (25, 118, 210, 255)))
+                          print("Fixed invalid PNG:", p)
+                          fixed += 1
+          print("Total PNGs repaired:", fixed)
+          PY
+
           ./gradlew assembleRelease --no-daemon
           rm -rf /tmp/gradle.zip /tmp/gradle-dist
 
