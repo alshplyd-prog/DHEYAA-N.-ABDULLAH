@@ -4652,13 +4652,13 @@ export default function App() {
                     setShowCustomerList(false);
                     navigateTab('customers');
                   }}
-                  className="bg-sky-50/70 dark:bg-slate-800/90 border-2 border-sky-200/80 dark:border-slate-700 hover:border-sky-400 dark:hover:border-sky-500 rounded-2xl sm:rounded-3xl p-3.5 sm:p-4 md:p-5 text-right transition-all shadow-xs hover:shadow-md group flex flex-col justify-between cursor-pointer min-w-0"
+                  className="bg-rose-50/70 dark:bg-slate-800/90 border-2 border-rose-200/80 dark:border-slate-700 hover:border-rose-400 dark:hover:border-rose-500 rounded-2xl sm:rounded-3xl p-3.5 sm:p-4 md:p-5 text-right transition-all shadow-xs hover:shadow-md group flex flex-col justify-between cursor-pointer min-w-0"
                 >
                   <div className="flex items-center justify-between mb-2.5 sm:mb-3 gap-1 min-w-0">
-                    <div className="p-2.5 sm:p-3 md:p-3.5 rounded-xl sm:rounded-2xl bg-sky-100 dark:bg-sky-900/50 text-sky-600 dark:text-sky-300 group-hover:scale-105 transition-transform shadow-2xs shrink-0">
+                    <div className="p-2.5 sm:p-3 md:p-3.5 rounded-xl sm:rounded-2xl bg-rose-100 dark:bg-rose-900/50 text-rose-600 dark:text-rose-300 group-hover:scale-105 transition-transform shadow-2xs shrink-0">
                       <Users className="w-6 h-6 sm:w-7 sm:h-7 md:w-8 md:h-8" />
                     </div>
-                    <span className="text-xs sm:text-sm font-extrabold bg-sky-200/80 dark:bg-sky-950 text-sky-800 dark:text-sky-200 px-2 sm:px-2.5 py-0.5 sm:py-1 rounded-full whitespace-nowrap shrink-0">
+                    <span className="text-xs sm:text-sm font-extrabold bg-rose-200/80 dark:bg-rose-950 text-rose-800 dark:text-rose-200 px-2 sm:px-2.5 py-0.5 sm:py-1 rounded-full whitespace-nowrap shrink-0">
                       {uniqueRepCustomersCount} {isAr ? 'زبون' : 'Clients'}
                     </span>
                   </div>
@@ -4672,7 +4672,7 @@ export default function App() {
                         : 'View clients, add sales & daily collection'}
                     </p>
                   </div>
-                  <div className="pt-2 sm:pt-3 border-t border-sky-200/60 dark:border-slate-700/80 flex items-center justify-between text-xs sm:text-sm md:text-base font-black text-sky-700 dark:text-sky-300">
+                  <div className="pt-2 sm:pt-3 border-t border-rose-200/60 dark:border-slate-700/80 flex items-center justify-between text-xs sm:text-sm md:text-base font-black text-rose-700 dark:text-rose-300">
                     <span>{isAr ? 'فتح الزبائن' : 'Open Customers'}</span>
                     <ChevronLeft className="w-4 h-4 rtl:rotate-0 ltr:rotate-180 group-hover:-translate-x-1 transition-transform shrink-0" />
                   </div>
@@ -4855,13 +4855,13 @@ export default function App() {
                     setShowCustomerList(false);
                     navigateTab('customers');
                   }}
-                  className="bg-sky-50/70 dark:bg-slate-800/90 border-2 border-sky-200/80 dark:border-slate-700 hover:border-sky-400 dark:hover:border-sky-500 rounded-2xl sm:rounded-3xl p-3 sm:p-4 md:p-5 text-right transition-all shadow-xs hover:shadow-md group flex flex-col justify-between cursor-pointer"
+                  className="bg-rose-50/70 dark:bg-slate-800/90 border-2 border-rose-200/80 dark:border-slate-700 hover:border-rose-400 dark:hover:border-rose-500 rounded-2xl sm:rounded-3xl p-3 sm:p-4 md:p-5 text-right transition-all shadow-xs hover:shadow-md group flex flex-col justify-between cursor-pointer"
                 >
                   <div className="flex items-center justify-between mb-2 sm:mb-3">
-                    <div className="p-2 sm:p-3 md:p-3.5 rounded-xl sm:rounded-2xl bg-sky-100 dark:bg-sky-900/50 text-sky-600 dark:text-sky-300 group-hover:scale-105 transition-transform shadow-2xs">
+                    <div className="p-2 sm:p-3 md:p-3.5 rounded-xl sm:rounded-2xl bg-rose-100 dark:bg-rose-900/50 text-rose-600 dark:text-rose-300 group-hover:scale-105 transition-transform shadow-2xs">
                       <Users className="w-5 h-5 sm:w-7 sm:h-7 md:w-8 md:h-8" />
                     </div>
-                    <span className="text-[11px] xs:text-xs sm:text-sm font-extrabold bg-sky-200/80 dark:bg-sky-950 text-sky-800 dark:text-sky-200 px-2 sm:px-3 py-0.5 sm:py-1 rounded-full">
+                    <span className="text-[11px] xs:text-xs sm:text-sm font-extrabold bg-rose-200/80 dark:bg-rose-950 text-rose-800 dark:text-rose-200 px-2 sm:px-3 py-0.5 sm:py-1 rounded-full">
                       {uniqueAllCustomersCount} {isAr ? 'زبون' : 'Clients'}
                     </span>
                   </div>
@@ -4875,7 +4875,7 @@ export default function App() {
                         : 'View clients, choose list & daily payments'}
                     </p>
                   </div>
-                  <div className="pt-2 sm:pt-3 border-t border-sky-200/60 dark:border-slate-700/80 flex items-center justify-between text-xs sm:text-sm md:text-base font-black text-sky-700 dark:text-sky-300">
+                  <div className="pt-2 sm:pt-3 border-t border-rose-200/60 dark:border-slate-700/80 flex items-center justify-between text-xs sm:text-sm md:text-base font-black text-rose-700 dark:text-rose-300">
                     <span>{isAr ? 'فتح الزبائن' : 'Open Clients'}</span>
                     <ChevronLeft className="w-3.5 h-3.5 sm:w-4 sm:h-4 rtl:rotate-0 ltr:rotate-180 group-hover:-translate-x-1 transition-transform" />
                   </div>
