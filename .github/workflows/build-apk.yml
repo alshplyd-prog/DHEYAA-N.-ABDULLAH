@@ -128,50 +128,63 @@ jobs:
           name: alkarrar-signed-apk
           path: android/app/build/outputs/apk/release/alkarrar-release.apk
 
-      - name: Ensure updates directory exists on VPS
+      - name: Ensure updates directories exist on VPS
         uses: appleboy/ssh-action@v1.1.0
         with:
           host: ${{ secrets.VPS_HOST }}
           username: ${{ secrets.VPS_USER }}
           key: ${{ secrets.VPS_SSH_KEY }}
           script: |
-            mkdir -p /var/www/alkarrar-app/updates
+            mkdir -p /var/www/alkarrar-app/updates/release
 
-      - name: Copy signed APK to VPS
+      - name: Copy signed APK to VPS release folder
         uses: appleboy/scp-action@v0.1.7
         with:
           host: ${{ secrets.VPS_HOST }}
           username: ${{ secrets.VPS_USER }}
           key: ${{ secrets.VPS_SSH_KEY }}
           source: "android/app/build/outputs/apk/release/alkarrar-release.apk"
-          target: "/var/www/alkarrar-app/updates"
+          target: "/var/www/alkarrar-app/updates/release"
           strip_components: 5
 
-      - name: Deploy APK and update latest.json with sequential buildSequence
+      - name: Update latest.json with incremented buildSequence
         uses: appleboy/ssh-action@v1.1.0
         with:
           host: ${{ secrets.VPS_HOST }}
           username: ${{ secrets.VPS_USER }}
           key: ${{ secrets.VPS_SSH_KEY }}
           script: |
-            mkdir -p /var/www/alkarrar-app/updates
-            CURRENT_SEQ=0
-            if [ -f /var/www/alkarrar-app/updates/latest.json ]; then
-              CURRENT_SEQ=$(node -e 'try { const d = JSON.parse(require("fs").readFileSync("/var/www/alkarrar-app/updates/latest.json", "utf8")); console.log(Number(d.buildSequence || 0)); } catch (e) { console.log(0); }')
-            fi
-            NEXT_SEQ=$((CURRENT_SEQ + 1))
-            VERSION_NAME="${{ github.run_number }}.0"
-            APK_NAME="alkarrar-${NEXT_SEQ}.apk"
+            node -e '
+              const fs = require("fs");
+              const latestPath = "/var/www/alkarrar-app/updates/latest.json";
+              const apkPath = "/var/www/alkarrar-app/updates/release/alkarrar-release.apk";
 
-            if [ -f /var/www/alkarrar-app/updates/alkarrar-release.apk ]; then
-              mv /var/www/alkarrar-app/updates/alkarrar-release.apk "/var/www/alkarrar-app/updates/${APK_NAME}"
-            fi
+              let prev = {};
+              try {
+                if (fs.existsSync(latestPath)) {
+                  prev = JSON.parse(fs.readFileSync(latestPath, "utf8"));
+                }
+              } catch (e) {}
 
-            cat << JSON > /var/www/alkarrar-app/updates/latest.json
-            {
-              "versionName": "${VERSION_NAME}",
-              "buildSequence": ${NEXT_SEQ},
-              "apkUrl": "https://${{ secrets.VPS_HOST }}/updates/${APK_NAME}",
-              "updatedAt": "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-            }
-            JSON
+              const prevSeq = Number(prev.buildSequence ?? prev.sequence ?? 0) || 0;
+              const nextSeq = prevSeq + 1;
+              const versionName = "${{ github.run_number }}.0";
+              const fileSize = fs.existsSync(apkPath) ? fs.statSync(apkPath).size : 0;
+              const downloadUrl = "http://72.62.158.128:3000/updates/release/alkarrar-release.apk";
+
+              const manifest = {
+                hasUpdate: true,
+                forceUpdate: true,
+                version: versionName,
+                versionName,
+                buildSequence: nextSeq,
+                downloadUrl,
+                apkUrl: downloadUrl,
+                fileSize,
+                notes: prev.notes || "تحديث جديد متوفر",
+                updatedAt: new Date().toISOString()
+              };
+
+              fs.writeFileSync(latestPath, JSON.stringify(manifest, null, 2) + "\n", "utf8");
+              console.log("UPDATED_LATEST_JSON:", JSON.stringify(manifest));
+            '
