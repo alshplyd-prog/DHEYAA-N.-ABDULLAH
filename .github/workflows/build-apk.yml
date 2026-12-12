@@ -145,7 +145,7 @@ jobs:
           key: ${{ secrets.VPS_SSH_KEY }}
           source: "android/app/build/outputs/apk/release/alkarrar-release.apk"
           target: "/var/www/alkarrar-app/updates/release"
-          strip_components: 5
+          strip_components: 6
 
       - name: Update latest.json with incremented buildSequence
         uses: appleboy/ssh-action@v1.1.0
