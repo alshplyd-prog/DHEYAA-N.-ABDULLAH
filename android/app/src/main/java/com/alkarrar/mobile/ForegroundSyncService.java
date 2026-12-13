@@ -699,9 +699,10 @@ public class ForegroundSyncService extends Service {
             }
 
             java.util.Set<String> totalSyncedIds = new java.util.HashSet<>();
-            int CHUNK_SIZE = 30;
+            int CHUNK_SIZE = 45;
+            boolean networkUnreachable = false;
 
-            for (int b = 0; b < pendingItems.length(); b += CHUNK_SIZE) {
+            for (int b = 0; b < pendingItems.length() && !networkUnreachable; b += CHUNK_SIZE) {
                 JSONArray chunk = new JSONArray();
                 for (int k = b; k < Math.min(b + CHUNK_SIZE, pendingItems.length()); k++) {
                     chunk.put(pendingItems.get(k));
@@ -713,16 +714,20 @@ public class ForegroundSyncService extends Service {
                 batchPayload.put("timestamp", System.currentTimeMillis());
                 byte[] out = batchPayload.toString().getBytes("UTF-8");
 
+                boolean batchReachedServer = false;
+                boolean batchHadGatewayOrNetworkError = false;
+
                 // Try Batch POST to candidate URLs
                 for (String targetUrl : targetUrls) {
+                    HttpURLConnection conn = null;
                     try {
                         URL url = new URL(targetUrl);
-                        HttpURLConnection conn = (HttpURLConnection) url.openConnection();
+                        conn = (HttpURLConnection) url.openConnection();
                         conn.setRequestMethod("POST");
                         conn.setRequestProperty("Content-Type", "application/json; charset=UTF-8");
                         conn.setRequestProperty("Accept", "application/json");
-                        conn.setConnectTimeout(8000);
-                        conn.setReadTimeout(15000);
+                        conn.setConnectTimeout(5000);
+                        conn.setReadTimeout(10000);
                         conn.setDoOutput(true);
 
                         OutputStream os = conn.getOutputStream();
@@ -732,7 +737,13 @@ public class ForegroundSyncService extends Service {
 
                         int code = conn.getResponseCode();
                         String contentType = conn.getContentType();
+                        if (code == 502 || code == 503 || code == 504) {
+                            batchHadGatewayOrNetworkError = true;
+                            conn.disconnect();
+                            continue;
+                        }
                         if (code >= 200 && code < 300 && (contentType == null || !contentType.toLowerCase().contains("text/html"))) {
+                            batchReachedServer = true;
                             java.io.InputStream is = conn.getInputStream();
                             java.io.ByteArrayOutputStream baos = new java.io.ByteArrayOutputStream();
                             byte[] buf = new byte[1024];
@@ -764,14 +775,26 @@ public class ForegroundSyncService extends Service {
                                 conn.disconnect();
                                 break;
                             }
+                        } else if (code >= 400 && code < 500) {
+                            batchReachedServer = true;
                         }
                         conn.disconnect();
                     } catch (Throwable e) {
+                        batchHadGatewayOrNetworkError = true;
+                        if (conn != null) {
+                            try { conn.disconnect(); } catch (Throwable ignored) {}
+                        }
                         Log.w(TAG, "Chunk Batch POST exception for " + targetUrl + ": " + e.getMessage());
                     }
                 }
 
-                // Fallback for unverified items in this chunk
+                if (!batchReachedServer && batchHadGatewayOrNetworkError) {
+                    networkUnreachable = true;
+                    Log.w(TAG, "Server unreachable during native batch sync, aborting remaining chunks fast.");
+                    break;
+                }
+
+                // Fallback for unverified items in this chunk ONLY when batch reached server
                 JSONArray unverifiedInChunk = new JSONArray();
                 for (int i = 0; i < chunk.length(); i++) {
                     JSONObject item = chunk.optJSONObject(i);
@@ -783,7 +806,7 @@ public class ForegroundSyncService extends Service {
                     }
                 }
 
-                if (unverifiedInChunk.length() > 0) {
+                if (batchReachedServer && unverifiedInChunk.length() > 0) {
                     String primaryBaseUrl = targetUrls.size() > 0 ? targetUrls.get(0).replaceAll("/api/sync/batch.*", "") : "http://72.62.158.128:3000";
                     for (int i = 0; i < unverifiedInChunk.length(); i++) {
                         JSONObject item = unverifiedInChunk.optJSONObject(i);
@@ -832,6 +855,7 @@ public class ForegroundSyncService extends Service {
                         }
 
                         if (table != null || customEp != null) {
+                            HttpURLConnection sConn = null;
                             try {
                                 String ep = customEp != null ? customEp : (primaryBaseUrl + "/api/" + table);
                                 if (customEp == null && (isDelete || isUpdate) && docId != null && !docId.isEmpty()) {
@@ -839,12 +863,12 @@ public class ForegroundSyncService extends Service {
                                 }
                                 String httpMethod = isDelete ? "DELETE" : (isUpdate && docId != null && !docId.isEmpty() ? "PUT" : "POST");
                                 URL sUrl = new URL(ep);
-                                HttpURLConnection sConn = (HttpURLConnection) sUrl.openConnection();
+                                sConn = (HttpURLConnection) sUrl.openConnection();
                                 sConn.setRequestMethod(httpMethod);
                                 sConn.setRequestProperty("Content-Type", "application/json; charset=UTF-8");
                                 sConn.setRequestProperty("Accept", "application/json");
-                                sConn.setConnectTimeout(8000);
-                                sConn.setReadTimeout(12000);
+                                sConn.setConnectTimeout(5000);
+                                sConn.setReadTimeout(8000);
 
                                 if (!isDelete) {
                                     sConn.setDoOutput(true);
@@ -862,10 +886,19 @@ public class ForegroundSyncService extends Service {
                                     if (actionId != null) {
                                         chunkVerifiedIds.add(actionId);
                                     }
+                                } else if (sCode == 502 || sCode == 503 || sCode == 504) {
+                                    networkUnreachable = true;
+                                    sConn.disconnect();
+                                    break;
                                 }
                                 sConn.disconnect();
                             } catch (Throwable sErr) {
+                                if (sConn != null) {
+                                    try { sConn.disconnect(); } catch (Throwable ignored) {}
+                                }
+                                networkUnreachable = true;
                                 Log.w(TAG, "Chunk fallback error for " + (table != null ? table : customEp) + ": " + sErr.getMessage());
+                                break;
                             }
                         }
                     }

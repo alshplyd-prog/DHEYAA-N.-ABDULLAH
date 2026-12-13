@@ -760,7 +760,27 @@ export default function App() {
     // Run 5-day cycle for automatic cleanup of payments older than 1 year and periodic polling
     run5DayPruneAndPollingInspection(false).catch(() => {});
 
-    // Periodic heartbeat (every 15s) to auto-flush pending queue immediately & check server version
+    // Fast 5s outbound queue check when unsynced items are waiting (lightweight local-only check when empty)
+    const fastPendingRetryInterval = setInterval(() => {
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+      if (typeof document !== 'undefined' && document.hidden) return;
+      const queue = getPendingQueueSync();
+      if (queue.some((i) => i.status !== 'synced')) {
+        flushPendingQueue()
+          .then((res) => {
+            if (res && typeof res.remaining === 'number') {
+              setPendingCount(res.remaining);
+              if (res.remaining === 0) {
+                setSyncError(false);
+                setIsSyncing(false);
+              }
+            }
+          })
+          .catch(() => {});
+      }
+    }, 5000);
+
+    // Periodic heartbeat (every 15s) to check server version and auto-flush pending queue
     const connectionHeartbeatInterval = setInterval(async () => {
       if (typeof navigator !== 'undefined' && navigator.onLine === false) {
         setSyncError(true);
@@ -852,6 +872,7 @@ export default function App() {
     }
 
     return () => {
+      clearInterval(fastPendingRetryInterval);
       clearInterval(connectionHeartbeatInterval);
       unsubscribeQueue();
       window.removeEventListener('online', handleOnline);
@@ -4617,11 +4638,13 @@ export default function App() {
         onManualSync={async () => {
           setIsSyncing(true);
           try {
-            const res = await reconcileAllLocalWithDatabase({ force: true, forcePushAll: true });
             const flushRes = await flushPendingQueue();
             if (flushRes && typeof flushRes.remaining === 'number') {
               setPendingCount(flushRes.remaining);
             }
+            const res = await reconcileAllLocalWithDatabase({ force: true, forcePushAll: true, skipFlush: true });
+            const latestQueueLen = getPendingQueueSync().filter((i) => i.status !== 'synced').length;
+            setPendingCount(latestQueueLen);
             if (res.success) {
               setSyncError(false);
               showToast(isAr ? 'تمت المطابقة الشاملة ورفع البيانات للسيرفر بنجاح' : 'All data reconciled and synced to server successfully');

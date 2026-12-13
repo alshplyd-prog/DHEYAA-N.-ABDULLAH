@@ -5233,10 +5233,11 @@ async function startServer() {
       AND s.record_number IS DISTINCT FROM rs.new_rn
   `;
   let locationSchemaEnsured = false;
+  let locationSchemaInFlight = null;
   const ensureLocationSchemaInPg = async () => {
     if (locationSchemaEnsured || !isPgConfigured()) return;
-    locationSchemaEnsured = true;
-    await executePg(`
+    if (locationSchemaInFlight) return locationSchemaInFlight;
+    locationSchemaInFlight = executePg(`
       ALTER TABLE sales ADD COLUMN IF NOT EXISTS record_number INTEGER;
       CREATE INDEX IF NOT EXISTS idx_sales_record_number ON sales (record_number);
       ALTER TABLE sales ADD COLUMN IF NOT EXISTS location_updated_at TEXT;
@@ -5245,11 +5246,14 @@ async function startServer() {
       ALTER TABLE customers ADD COLUMN IF NOT EXISTS location_cleared_at TEXT;
       ALTER TABLE payments ADD COLUMN IF NOT EXISTS latitude DOUBLE PRECISION;
       ALTER TABLE payments ADD COLUMN IF NOT EXISTS longitude DOUBLE PRECISION;
-
-      ${PG_RESEQUENCE_RECORD_NUMBERS_SQL};
-    `).catch(() => {
+    `).then(() => {
+      locationSchemaEnsured = true;
+    }).catch(() => {
       locationSchemaEnsured = false;
+    }).finally(() => {
+      locationSchemaInFlight = null;
     });
+    return locationSchemaInFlight;
   };
   const resequenceRecordNumbersInPgAndFileDb = async () => {
     try {
@@ -6448,18 +6452,19 @@ async function startServer() {
       const updatedSaved = (fileDb.get("contracts") || []).find((x) => x.id === id) || saved;
       console.log(`[POST /api/contracts] Inserted ${id} into PostgreSQL successfully.`);
       bumpSyncVersion();
+      res.json({ success: true, contract: updatedSaved });
       const priceFmt = Number(updatedSaved.totalPrice || 0).toLocaleString("en-US");
       const instFmt = Number(updatedSaved.dailyInstallment || 0).toLocaleString("en-US");
-      const saleListId = await resolvePushListId(updatedSaved.id, updatedSaved.customerName, updatedSaved.listId, updatedSaved.listName);
-      broadcastPushNotification({
-        title: "\u{1F6CD}\uFE0F \u0625\u0634\u0639\u0627\u0631 \u0645\u0628\u064A\u0639 \u062C\u062F\u064A\u062F",
-        body: `"${updatedSaved.customerName}" - \u0627\u0644\u0642\u0633\u0637: ${instFmt} \u062F.\u0639 - \u0628\u0642\u064A\u0645\u0629 (${priceFmt} \u062F.\u0639) - ${updatedSaved.itemName || "\u0645\u0627\u062F\u0629"} (${updatedSaved.repName || "\u0627\u0644\u0645\u0646\u062F\u0648\u0628"})`,
-        tag: `sale_${updatedSaved.id}`,
-        type: "sale",
-        listId: saleListId
-      }).catch(() => {
+      void resolvePushListId(updatedSaved.id, updatedSaved.customerName, updatedSaved.listId, updatedSaved.listName).then(
+        (saleListId) => broadcastPushNotification({
+          title: "\u{1F6CD}\uFE0F \u0625\u0634\u0639\u0627\u0631 \u0645\u0628\u064A\u0639 \u062C\u062F\u064A\u062F",
+          body: `"${updatedSaved.customerName}" - \u0627\u0644\u0642\u0633\u0637: ${instFmt} \u062F.\u0639 - \u0628\u0642\u064A\u0645\u0629 (${priceFmt} \u062F.\u0639) - ${updatedSaved.itemName || "\u0645\u0627\u062F\u0629"} (${updatedSaved.repName || "\u0627\u0644\u0645\u0646\u062F\u0648\u0628"})`,
+          tag: `sale_${updatedSaved.id}`,
+          type: "sale",
+          listId: saleListId
+        })
+      ).catch(() => {
       });
-      res.json({ success: true, contract: updatedSaved });
     } catch (err) {
       console.error(`[POST /api/contracts] Error:`, err);
       res.status(500).json({ error: err.message });
@@ -7260,40 +7265,70 @@ async function startServer() {
            longitude = COALESCE(EXCLUDED.longitude, payments.longitude)`;
       const vals = [id, contractId, customerName, amountVal, amountVal, paymentDate, repName, note, resolvedFundId, p.updatedAt || null, createdAt, isEdited, latitude, longitude];
       await executePg(sql1, vals);
-      await executePg("DELETE FROM deleted_records WHERE record_id = $1", [id]).catch(() => {
-      });
+      const paySideTasks = [
+        executePg("DELETE FROM deleted_records WHERE record_id = $1", [id]).catch(() => {
+        })
+      ];
       if (contractId && latitude != null && longitude != null && !isNaN(latitude) && !isNaN(longitude) && latitude !== 0 && longitude !== 0) {
-        await ensureLocationSchemaInPg();
         const nowIso = (/* @__PURE__ */ new Date()).toISOString();
-        await executePg(`
-          UPDATE sales 
-          SET latitude = $1, longitude = $2, location_updated_at = $3, location_cleared_at = NULL
-          WHERE id = $4
-        `, [latitude, longitude, nowIso, contractId]).catch(() => {
-        });
-        await executePg(`
-          UPDATE customers 
-          SET latitude = $1, longitude = $2, location_updated_at = $3, location_cleared_at = NULL
-          WHERE id IN (SELECT customer_id FROM sales WHERE id = $4 AND customer_id IS NOT NULL)
-             OR TRIM(LOWER(name)) IN (SELECT TRIM(LOWER(customer_name)) FROM sales WHERE id = $4)
-        `, [latitude, longitude, nowIso, contractId]).catch(() => {
-        });
+        const locAddress = p.locationAddress || p.location_address || null;
+        paySideTasks.push(
+          ensureLocationSchemaInPg().then(
+            () => Promise.all([
+              executePg(`
+                UPDATE sales 
+                SET latitude = $1,
+                    longitude = $2,
+                    location_address = COALESCE($3, location_address),
+                    location_updated_at = $4,
+                    location_cleared_at = NULL
+                WHERE id = $5
+              `, [latitude, longitude, locAddress, nowIso, contractId]).catch(() => {
+              }),
+              executePg(`
+                UPDATE customers 
+                SET latitude = $1,
+                    longitude = $2,
+                    location_address = COALESCE($3, location_address),
+                    location_updated_at = $4,
+                    location_cleared_at = NULL
+                WHERE id IN (SELECT customer_id FROM sales WHERE id = $5 AND customer_id IS NOT NULL)
+                   OR TRIM(LOWER(name)) IN (SELECT TRIM(LOWER(customer_name)) FROM sales WHERE id = $5)
+              `, [latitude, longitude, locAddress, nowIso, contractId]).catch(() => {
+              })
+            ])
+          ).catch(() => {
+          })
+        );
         const allC = fileDb.get("contracts") || [];
         const cIdx = allC.findIndex((x) => x.id === contractId);
         if (cIdx !== -1) {
-          allC[cIdx] = { ...allC[cIdx], latitude, longitude, locationUpdatedAt: nowIso, locationClearedAt: null };
+          allC[cIdx] = {
+            ...allC[cIdx],
+            latitude,
+            longitude,
+            ...locAddress ? { locationAddress: locAddress } : {},
+            locationUpdatedAt: nowIso,
+            locationClearedAt: null
+          };
           fileDb.setAll("contracts", allC);
         }
       }
       if (resolvedFundId && amountVal > 0) {
-        await recordPaymentFundAdjustment(id, resolvedFundId, amountVal, customerName, repName, paymentDate, false);
+        paySideTasks.push(
+          recordPaymentFundAdjustment(id, resolvedFundId, amountVal, customerName, repName, paymentDate, false).catch(() => {
+          })
+        );
       }
       if (contractId) {
-        await updateSpecificContractBalancesOnly([contractId]);
+        paySideTasks.push(updateSpecificContractBalancesOnly([contractId]).catch(() => {
+        }));
         scheduleBackgroundHousekeeping({ syncCustomers: true });
       } else {
-        await syncContractBalancesInPgAndFileDb(void 0);
+        paySideTasks.push(syncContractBalancesInPgAndFileDb(void 0).catch(() => {
+        }));
       }
+      await Promise.all(paySideTasks);
       bumpSyncVersion();
       res.json({ success: true, payment: saved });
     } catch (err) {
@@ -12159,6 +12194,8 @@ async function startServer() {
       }
       const processedIds = [];
       const affectedContractIds = /* @__PURE__ */ new Set();
+      const batchTouchedFundIds = /* @__PURE__ */ new Set();
+      const pendingBatchContractNotifications = [];
       const paymentActions = [];
       const contractActions = [];
       const otherActions = [];
@@ -12228,6 +12265,8 @@ async function startServer() {
           }
           const cAt = p.createdAt ?? p.created_at ?? (/* @__PURE__ */ new Date()).toISOString();
           const isEd = Boolean(p.isEdited ?? p.is_edited);
+          const pLat = p.latitude != null && Number(p.latitude) !== 0 && !isNaN(Number(p.latitude)) ? Number(p.latitude) : null;
+          const pLng = p.longitude != null && Number(p.longitude) !== 0 && !isNaN(Number(p.longitude)) ? Number(p.longitude) : null;
           if (cId) affectedContractIds.add(cId);
           paymentFileBatch.push({
             id: p.id,
@@ -12239,6 +12278,7 @@ async function startServer() {
             note: pNote,
             repName: rName,
             fundId: resolvedFId || rawFId || defaultFundId,
+            ...pLat != null && pLng != null ? { latitude: pLat, longitude: pLng } : {},
             createdAt: cAt,
             isEdited: isEd
           });
@@ -12252,6 +12292,8 @@ async function startServer() {
             note: String(pNote),
             rep_name: String(rName),
             fund_id: resolvedFId || (rawFId ? String(rawFId) : null),
+            latitude: pLat,
+            longitude: pLng,
             created_at: String(cAt),
             is_edited: isEd
           };
@@ -12309,10 +12351,14 @@ async function startServer() {
           }
         } else if (dedupedPaymentRows.length > 0) {
           try {
+            const hasPaymentCoords = dedupedPaymentRows.some((r) => r.latitude != null && r.longitude != null);
+            if (hasPaymentCoords) {
+              await ensureLocationSchemaInPg();
+            }
             await executePg(`
               INSERT INTO payments (
                 id, contract_id, customer_name, amount, amount_paid,
-                payment_date, note, rep_name, fund_id, created_at, is_edited
+                payment_date, note, rep_name, fund_id, created_at, is_edited, latitude, longitude
               )
               SELECT
                 x.id,
@@ -12325,7 +12371,9 @@ async function startServer() {
                 x.rep_name,
                 x.fund_id,
                 COALESCE(x.created_at, NOW()::text),
-                COALESCE(x.is_edited, false)
+                COALESCE(x.is_edited, false),
+                x.latitude,
+                x.longitude
               FROM jsonb_to_recordset($1::jsonb) AS x(
                 id text,
                 contract_id text,
@@ -12337,7 +12385,9 @@ async function startServer() {
                 rep_name text,
                 fund_id text,
                 created_at text,
-                is_edited boolean
+                is_edited boolean,
+                latitude double precision,
+                longitude double precision
               )
               ON CONFLICT (id) DO UPDATE SET
                 contract_id = COALESCE(NULLIF(EXCLUDED.contract_id, ''), payments.contract_id),
@@ -12348,13 +12398,33 @@ async function startServer() {
                 note = COALESCE(EXCLUDED.note, payments.note),
                 rep_name = COALESCE(NULLIF(EXCLUDED.rep_name, ''), payments.rep_name),
                 fund_id = COALESCE(EXCLUDED.fund_id, payments.fund_id),
-                is_edited = EXCLUDED.is_edited
+                is_edited = EXCLUDED.is_edited,
+                latitude = COALESCE(EXCLUDED.latitude, payments.latitude),
+                longitude = COALESCE(EXCLUDED.longitude, payments.longitude)
             `, [JSON.stringify(dedupedPaymentRows)]);
-            await executePg(
-              `DELETE FROM deleted_records WHERE record_id = ANY($1)`,
-              [dedupedPaymentRows.map((r) => r.id)]
-            ).catch(() => {
-            });
+            const gpsUpdates = dedupedPaymentRows.filter((r) => r.contract_id && r.latitude != null && r.longitude != null);
+            const gpsPromise = gpsUpdates.length > 0 ? executePg(`
+                  WITH coords AS (
+                    SELECT DISTINCT ON (x.contract_id) x.contract_id, x.latitude, x.longitude
+                    FROM jsonb_to_recordset($1::jsonb) AS x(contract_id text, latitude double precision, longitude double precision)
+                  )
+                  UPDATE sales s
+                  SET latitude = coords.latitude,
+                      longitude = coords.longitude,
+                      location_updated_at = NOW()::text,
+                      location_cleared_at = NULL
+                  FROM coords
+                  WHERE s.id = coords.contract_id AND (s.latitude IS NULL OR s.latitude = 0)
+                `, [JSON.stringify(gpsUpdates)]).catch(() => {
+            }) : Promise.resolve();
+            await Promise.all([
+              executePg(
+                `DELETE FROM deleted_records WHERE record_id = ANY($1)`,
+                [dedupedPaymentRows.map((r) => r.id)]
+              ).catch(() => {
+              }),
+              gpsPromise
+            ]);
             const touchedFundIds = /* @__PURE__ */ new Set();
             const fundTxRows = [];
             const fundTxFileRows = [];
@@ -12410,8 +12480,7 @@ async function startServer() {
                 fileDb.upsertMany("fund_transactions", fundTxFileRows);
               } catch {
               }
-              await recalculateFundBalancesForIds(Array.from(touchedFundIds)).catch(() => {
-              });
+              touchedFundIds.forEach((fId) => batchTouchedFundIds.add(fId));
             }
             for (const act of paymentActions) {
               if (act?.id) processedIds.push(act.id);
@@ -12559,18 +12628,10 @@ async function startServer() {
                 updated_at = EXCLUDED.updated_at,
                 is_edited = EXCLUDED.is_edited
             `, [JSON.stringify(dedupedContractRows)]);
-            for (const row of newlyInsertedContracts.slice(0, 15)) {
-              const cListId = await resolvePushListId(row.id, row.customer_name, row.list_id, row.list_name);
-              const priceFmt = Number(row.total_price || 0).toLocaleString("en-US");
-              const instFmt = Number(row.daily_installment || 0).toLocaleString("en-US");
-              broadcastPushNotification({
-                title: "\u{1F6CD}\uFE0F \u0625\u0634\u0639\u0627\u0631 \u0645\u0628\u064A\u0639 \u062C\u062F\u064A\u062F",
-                body: `"${row.customer_name || "\u0632\u0628\u0648\u0646"}" - \u0627\u0644\u0642\u0633\u0637: ${instFmt} \u062F.\u0639 - \u0628\u0642\u064A\u0645\u0629 (${priceFmt} \u062F.\u0639) - ${row.item_name || "\u0645\u0627\u062F\u0629"} (${row.rep_name || "\u0627\u0644\u0645\u0646\u062F\u0648\u0628"})`,
-                tag: `sale_${row.id}`,
-                type: "sale",
-                listId: cListId
-              }).catch(() => {
-              });
+            if (newlyInsertedContracts.length > 0) {
+              for (const row of newlyInsertedContracts.slice(0, 15)) {
+                pendingBatchContractNotifications.push(row);
+              }
             }
             for (const act of contractActions) {
               if (act?.id) processedIds.push(act.id);
@@ -12588,34 +12649,53 @@ async function startServer() {
         }
       }
       if (otherActions.length > 0) {
-        const deletedOtherFundIds = /* @__PURE__ */ new Set();
-        for (const act of otherActions) {
-          try {
-            if (act?.type === "DELETE_PAYMENT") {
-              const pContractId = act.payload?.contractId || act.payload?.contract_id;
-              if (pContractId) affectedContractIds.add(pContractId);
-            }
-            const ok = await processSingleSyncAction(act, true);
-            if (ok && act?.id) {
-              processedIds.push(act.id);
-            }
-            if (act?.type === "UPDATE_PAYMENT" || act?.type === "DELETE_PAYMENT") {
-              const fId = act.payload?.fundId || act.payload?.fund_id;
-              if (fId) deletedOtherFundIds.add(String(fId));
-            }
-          } catch (actErr) {
-            console.warn("[Batch Sync] Other action error:", act?.id, actErr);
+        const OTHER_CHUNK = 6;
+        let idx = 0;
+        while (idx < otherActions.length) {
+          const batchSlice = [];
+          const seenTargets = /* @__PURE__ */ new Set();
+          while (idx < otherActions.length && batchSlice.length < OTHER_CHUNK) {
+            const act = otherActions[idx];
+            const targetKey = String(act?.payload?.id || act?.payload?.contractId || (typeof act?.payload === "string" ? act.payload : act?.id || idx));
+            if (seenTargets.has(targetKey)) break;
+            seenTargets.add(targetKey);
+            batchSlice.push(act);
+            idx++;
           }
-        }
-        if (deletedOtherFundIds.size > 0) {
-          await recalculateFundBalancesForIds(Array.from(deletedOtherFundIds)).catch(() => {
-          });
+          await Promise.all(
+            batchSlice.map(async (act) => {
+              try {
+                if (act?.type === "DELETE_PAYMENT") {
+                  const pContractId = act.payload?.contractId || act.payload?.contract_id;
+                  if (pContractId) affectedContractIds.add(pContractId);
+                }
+                const ok = await processSingleSyncAction(act, true);
+                if (ok && act?.id) {
+                  processedIds.push(act.id);
+                }
+                if (act?.type === "UPDATE_PAYMENT" || act?.type === "DELETE_PAYMENT") {
+                  const fId = act.payload?.fundId || act.payload?.fund_id;
+                  if (fId) batchTouchedFundIds.add(String(fId));
+                }
+              } catch (actErr) {
+                console.warn("[Batch Sync] Other action error:", act?.id, actErr);
+              }
+            })
+          );
         }
       }
+      const postTasks = [];
       if (affectedContractIds.size > 0) {
         const cIds = Array.from(affectedContractIds).filter(Boolean);
-        await updateSpecificContractBalancesOnly(cIds).catch(() => {
-        });
+        postTasks.push(updateSpecificContractBalancesOnly(cIds).catch(() => {
+        }));
+      }
+      if (batchTouchedFundIds.size > 0) {
+        postTasks.push(recalculateFundBalancesForIds(Array.from(batchTouchedFundIds)).catch(() => {
+        }));
+      }
+      if (postTasks.length > 0) {
+        await Promise.all(postTasks);
       }
       const needsCustomerSync = affectedContractIds.size > 0 || otherActions.some((a) => String(a?.type || "").includes("CONTRACT") || String(a?.type || "").includes("CUSTOMER"));
       const needsResequence = contractActions.length > 0 || otherActions.some((a) => {
@@ -12627,6 +12707,24 @@ async function startServer() {
       }
       bumpSyncVersion();
       res.json({ success: true, processedIds, totalCount: actions.length });
+      if (pendingBatchContractNotifications.length > 0) {
+        void Promise.all(
+          pendingBatchContractNotifications.map(async (row) => {
+            const cListId = await resolvePushListId(row.id, row.customer_name, row.list_id, row.list_name);
+            const priceFmt = Number(row.total_price || 0).toLocaleString("en-US");
+            const instFmt = Number(row.daily_installment || 0).toLocaleString("en-US");
+            return broadcastPushNotification({
+              title: "\u{1F6CD}\uFE0F \u0625\u0634\u0639\u0627\u0631 \u0645\u0628\u064A\u0639 \u062C\u062F\u064A\u062F",
+              body: `"${row.customer_name || "\u0632\u0628\u0648\u0646"}" - \u0627\u0644\u0642\u0633\u0637: ${instFmt} \u062F.\u0639 - \u0628\u0642\u064A\u0645\u0629 (${priceFmt} \u062F.\u0639) - ${row.item_name || "\u0645\u0627\u062F\u0629"} (${row.rep_name || "\u0627\u0644\u0645\u0646\u062F\u0648\u0628"})`,
+              tag: `sale_${row.id}`,
+              type: "sale",
+              listId: cListId
+            }).catch(() => {
+            });
+          })
+        ).catch(() => {
+        });
+      }
     } catch (err) {
       res.status(500).json({ error: err.message });
     }

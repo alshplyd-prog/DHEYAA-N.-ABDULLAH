@@ -695,7 +695,9 @@ function notifyServiceWorker(msgType: string = 'QUEUE_UPDATED') {
 
 let addToQueueMutex: Promise<any> = Promise.resolve();
 let bgFlushTimer: any = null;
+let bgFlushScheduledAt = 0;
 let bgPersistTimer: any = null;
+let inFlightRetryTimer: any = null;
 const inFlightDirectActionIds = new Map<string, number>();
 
 export function markActionInFlightDirect(id: string): void {
@@ -779,28 +781,35 @@ export async function addToPendingQueue(
         if (freshList.length > 0) {
           notifyServiceWorker();
         }
-      }, 60);
+      }, 30);
     } catch (persistErr) {
       console.warn('Background persistence notice:', persistErr);
     }
   }, 0);
 
-  // 3. Trigger background network flush fallback if online
-  // When paired with a direct saveToPostgres call (deferFlushMs), give direct REST call time to upload & remove immediately without double-sending
-  if (typeof navigator !== 'undefined' && navigator.onLine) {
-    const flushDelay = typeof options?.deferFlushMs === 'number' ? options.deferFlushMs : 1200;
-    if (bgFlushTimer) clearTimeout(bgFlushTimer);
-    bgFlushTimer = setTimeout(() => {
-      const stillPending = getPendingQueueSync();
-      if (stillPending.length > 0) {
-        flushPendingQueue().catch(() => {});
-      }
-    }, flushDelay);
+  // 3. Trigger fast background network flush fallback if online without starving older queued items
+  if (typeof navigator !== 'undefined' && navigator.onLine !== false) {
+    const requestedDelay = typeof options?.deferFlushMs === 'number' ? options.deferFlushMs : 250;
+    const flushDelay = Math.max(80, Math.min(requestedDelay, 450));
+    const nowTimer = Date.now();
+    // Do NOT push an already-scheduled timer forward if it is due soon
+    if (!bgFlushTimer || nowTimer - bgFlushScheduledAt > 600) {
+      if (bgFlushTimer) clearTimeout(bgFlushTimer);
+      bgFlushScheduledAt = nowTimer;
+      bgFlushTimer = setTimeout(() => {
+        bgFlushTimer = null;
+        bgFlushScheduledAt = 0;
+        const stillPending = getPendingQueueSync();
+        if (stillPending.length > 0) {
+          flushPendingQueue().catch(() => {});
+        }
+      }, flushDelay);
+    }
   }
 
-  // 4. Schedule idle verification ONLY if explicitly not skipped (skipped when paired with immediate online REST save)
+  // 4. Schedule idle verification ONLY if explicitly not skipped
   if (!options?.skipIdleVerify) {
-    scheduleIdleVerification(2200);
+    scheduleIdleVerification(1500);
   }
 
   return action;
@@ -1145,7 +1154,7 @@ async function executeActionViaRestEndpoint(action: PendingAction): Promise<bool
       method,
       headers: { 'Content-Type': 'application/json' },
       body: bodyJson,
-    }, 15000);
+    }, 8000);
 
     // If DELETE target is already missing on server (404/410), consider deletion fulfilled
     if (method === 'DELETE' && res && (res.status === 404 || res.status === 410)) {
@@ -1158,12 +1167,12 @@ async function executeActionViaRestEndpoint(action: PendingAction): Promise<bool
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: bodyJson,
-      }, 15000);
+      }, 8000);
     }
 
     // For REJECT_PAYMENT_CONFLICT if PUT returned 404/405, fallback to DELETE
     if ((!res || !res.ok) && type === 'REJECT_PAYMENT_CONFLICT' && endpoint) {
-      res = await fetchWithFallback(endpoint, { method: 'DELETE' }, 15000);
+      res = await fetchWithFallback(endpoint, { method: 'DELETE' }, 8000);
       if (res && (res.status === 404 || res.status === 410)) return true;
     }
 
@@ -1289,11 +1298,11 @@ async function getPendingQueueFastForUpload(): Promise<PendingAction[]> {
 export async function flushPendingQueue(): Promise<{ flushed: number; remaining: number }> {
   const now = Date.now();
   if (isFlushing && inFlightFlushPromise) {
-    if (now - lastFlushStartTime < 30000) {
+    if (now - lastFlushStartTime < 15000) {
       pendingFollowUpFlush = true;
       return inFlightFlushPromise;
     }
-    console.warn('[Offline Sync Engine] Previous flush lock timed out (>30s). Resetting lock to unfreeze sync.');
+    console.warn('[Offline Sync Engine] Previous flush lock timed out (>15s). Resetting lock to unfreeze sync.');
     isFlushing = false;
     inFlightFlushPromise = null;
   }
@@ -1304,17 +1313,18 @@ export async function flushPendingQueue(): Promise<{ flushed: number; remaining:
     lastFlushStartTime = Date.now();
     const verifiedSyncedIds: string[] = [];
     let activeRemaining = 0;
+    let networkUnreachable = false;
 
     try {
       const queue = await getPendingQueueFastForUpload();
 
-      // 1. Select ALL un-synced actions, skipping ones currently being uploaded directly (< 3s old) so REST + batch don't double-send
+      // 1. Select ALL un-synced actions, skipping ones just sent directly (< 1s old) so REST + batch don't duplicate
       const nowCheck = Date.now();
       let skippedInFlightCount = 0;
       const actionsToSync = queue.filter((item) => {
         if (item.status === 'synced') return false;
         const inFlightAt = inFlightDirectActionIds.get(item.id);
-        if (inFlightAt && nowCheck - inFlightAt < 3000) {
+        if (inFlightAt && nowCheck - inFlightAt < 1000) {
           skippedInFlightCount++;
           return false;
         }
@@ -1326,12 +1336,13 @@ export async function flushPendingQueue(): Promise<{ flushed: number; remaining:
         if (actualPending === 0) {
           notifyQueueListeners(0);
         } else if (skippedInFlightCount > 0 && typeof navigator !== 'undefined' && navigator.onLine !== false) {
-          // Ensure if direct REST call hangs or fails, we re-check quickly instead of waiting 15s
-          setTimeout(() => {
-            if (getPendingQueueSync().length > 0 && !isFlushing) {
+          if (inFlightRetryTimer) clearTimeout(inFlightRetryTimer);
+          inFlightRetryTimer = setTimeout(() => {
+            inFlightRetryTimer = null;
+            if (getPendingQueueSync().length > 0) {
               flushPendingQueue().catch(() => {});
             }
-          }, 1600);
+          }, 950);
         }
         return { flushed: 0, remaining: actualPending };
       }
@@ -1346,12 +1357,13 @@ export async function flushPendingQueue(): Promise<{ flushed: number; remaining:
       }
       localStorage.setItem(QUEUE_KEY, JSON.stringify(queue));
 
-      // 3. Path A: Send Batch Request to /api/sync/batch in compact 25-item chunks so mobile/VPS links stay fast
+      // 3. Path A: Send Batch Request to /api/sync/batch in compact 50-item chunks
       const processedIdsFromBatch: string[] = [];
       let lastBatchErrorMsg: string | null = null;
-      const BATCH_CHUNK = 25;
+      const BATCH_CHUNK = 50;
       for (let b = 0; b < actionsToSync.length; b += BATCH_CHUNK) {
         const batchSlice = actionsToSync.slice(b, b + BATCH_CHUNK);
+        const batchTimeoutMs = batchSlice.length > 25 ? 14000 : 10000;
         try {
           const response = await fetchWithFallback(
             '/api/sync/batch',
@@ -1360,13 +1372,26 @@ export async function flushPendingQueue(): Promise<{ flushed: number; remaining:
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({ actions: batchSlice }),
             },
-            12000
+            batchTimeoutMs
           );
 
-          if (response && response.ok && response.status >= 200 && response.status < 300) {
+          if (!response) {
+            lastBatchErrorMsg = 'تعذر الوصول إلى السيرفر';
+            networkUnreachable = true;
+            break;
+          }
+
+          if (response.status === 502 || response.status === 503 || response.status === 504) {
+            lastBatchErrorMsg = `HTTP ${response.status}`;
+            networkUnreachable = true;
+            break;
+          }
+
+          if (response.ok && response.status >= 200 && response.status < 300) {
             if (response.url && response.url.includes('accounts.google.com')) {
               lastBatchErrorMsg = 'تم التوجيه لصفحة تسجيل الدخول';
-              continue;
+              networkUnreachable = true;
+              break;
             }
             const ct = (response.headers?.get('content-type') || '').toLowerCase();
             if (!ct.includes('text/html')) {
@@ -1380,13 +1405,17 @@ export async function flushPendingQueue(): Promise<{ flushed: number; remaining:
               }
             } else {
               lastBatchErrorMsg = 'استجابة HTML غير صالحة من الخادم';
+              networkUnreachable = true;
+              break;
             }
-          } else if (response) {
+          } else {
             lastBatchErrorMsg = `HTTP ${response.status}`;
           }
         } catch (netErr: any) {
           lastBatchErrorMsg = netErr?.message ? String(netErr.message) : 'تعذر الوصول إلى السيرفر';
-          console.log('[Offline Sync Engine] Batch endpoint chunk notice, falling back:', lastBatchErrorMsg);
+          networkUnreachable = true;
+          console.log('[Offline Sync Engine] Batch endpoint unreachable, failing fast:', lastBatchErrorMsg);
+          break;
         }
       }
 
@@ -1405,15 +1434,17 @@ export async function flushPendingQueue(): Promise<{ flushed: number; remaining:
         }
       }
 
-      // 5. Fallback path for unconfirmed actions (parallel chunks of 6)
-      if (pendingFallbackActions.length > 0) {
-        const CHUNK_SIZE = 6;
+      // 5. Fallback path ONLY when server was reachable and left specific items unconfirmed
+      if (!networkUnreachable && pendingFallbackActions.length > 0) {
+        const CHUNK_SIZE = 10;
         for (let i = 0; i < pendingFallbackActions.length; i += CHUNK_SIZE) {
           const chunk = pendingFallbackActions.slice(i, i + CHUNK_SIZE);
+          let chunkSucceeded = 0;
           await Promise.all(
             chunk.map(async (action) => {
               const executedViaRest = await executeActionViaRestEndpoint(action);
               if (executedViaRest) {
+                chunkSucceeded++;
                 action.status = 'synced';
                 action.syncedAt = Date.now();
                 action.error = null;
@@ -1421,18 +1452,33 @@ export async function flushPendingQueue(): Promise<{ flushed: number; remaining:
                 return;
               }
 
-              // Otherwise revert to pending for next retry with diagnostic reason
               action.status = 'pending';
               action.retryCount = (action.retryCount || 0) + 1;
               action.error = lastBatchErrorMsg || 'بانتظار الاتصال بالسيرفر';
             })
           );
+          // If an entire chunk failed without a single success, stop hammering a struggling server
+          if (chunkSucceeded === 0) {
+            networkUnreachable = true;
+            for (const rem of pendingFallbackActions.slice(i + CHUNK_SIZE)) {
+              rem.status = 'pending';
+              rem.retryCount = (rem.retryCount || 0) + 1;
+              rem.error = lastBatchErrorMsg || 'بانتظار الاتصال بالسيرفر';
+            }
+            break;
+          }
+        }
+      } else if (networkUnreachable && pendingFallbackActions.length > 0) {
+        for (const rem of pendingFallbackActions) {
+          rem.status = 'pending';
+          rem.retryCount = (rem.retryCount || 0) + 1;
+          rem.error = lastBatchErrorMsg || 'بانتظار الاتصال بالسيرفر';
         }
       }
 
-      // 5.5. Reconcile any still-unconfirmed actions against server state (/api/sync/verify-match)
+      // 5.5. Reconcile any still-unconfirmed actions against server state ONLY when server is reachable
       const stillUnverified = pendingFallbackActions.filter((a) => !verifiedSyncedIds.includes(a.id));
-      if (stillUnverified.length > 0) {
+      if (!networkUnreachable && stillUnverified.length > 0) {
         try {
           const contractIds: string[] = [];
           const paymentIds: string[] = [];
@@ -1481,7 +1527,7 @@ export async function flushPendingQueue(): Promise<{ flushed: number; remaining:
                   employeeIds,
                 }),
               },
-              5000
+              4000
             ).catch(() => null);
 
             if (vRes && vRes.ok) {
@@ -1563,7 +1609,6 @@ export async function flushPendingQueue(): Promise<{ flushed: number; remaining:
 
       if (verifiedSyncedIds.length > 0) {
         console.log(`[Offline Sync Engine] Successfully synchronized & uploaded ${verifiedSyncedIds.length} records.`);
-        // Clear _syncStatus and _unsynced flags across both sami_offline_payments and main local caches
         const cacheKeysToClean = ['sami_offline_payments', 'sami_cache_payments', 'sami_cache_contracts', 'sami_cache_appointments'];
         for (const cacheKey of cacheKeysToClean) {
           try {
@@ -1598,12 +1643,12 @@ export async function flushPendingQueue(): Promise<{ flushed: number; remaining:
         } catch (e) {}
       })();
 
-      // If there are still un-synced items and we made progress (or another caller queued new items), schedule immediate follow-up flush
-      if (remainingQueue.length > 0 && (verifiedSyncedIds.length > 0 || pendingFollowUpFlush)) {
+      // Schedule follow-up only when progress was made or new actions arrived mid-flight (avoid spinning when offline)
+      if (remainingQueue.length > 0 && !networkUnreachable && (verifiedSyncedIds.length > 0 || pendingFollowUpFlush)) {
         pendingFollowUpFlush = false;
         setTimeout(() => {
           flushPendingQueue().catch(() => {});
-        }, 120);
+        }, 80);
       } else {
         pendingFollowUpFlush = false;
       }

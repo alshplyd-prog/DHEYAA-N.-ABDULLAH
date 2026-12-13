@@ -163,14 +163,12 @@ export const BackgroundSyncModal: React.FC<BackgroundSyncModalProps> = ({
   const handleManualFlush = async () => {
     setIsSyncing(true);
     try {
-      await auditAndRequeueUnsyncedPayments().catch(() => 0);
       let res = await flushPendingQueue();
-      if (res.remaining > 0) {
-        await verifyAndReconcileWithServer().catch(() => {});
-        res = await flushPendingQueue();
-      }
-      if (res.flushed > 0 || res.remaining === 0) {
-        await reconcileAllLocalWithDatabase({ force: true }).catch(() => {});
+      if (res.remaining > 0 && res.flushed === 0) {
+        const requeued = await auditAndRequeueUnsyncedPayments().catch(() => 0);
+        if (requeued > 0) {
+          res = await flushPendingQueue();
+        }
       }
       await loadHealthAndQueue();
       if (res.remaining > 0 && res.flushed === 0) {
@@ -183,7 +181,7 @@ export const BackgroundSyncModal: React.FC<BackgroundSyncModalProps> = ({
         showToast(
           isAr
             ? `تم رفع ${res.flushed} عملية، المتبقي: ${res.remaining}`
-            : `Uploaded ${res.remaining > 0 ? res.flushed : 0}, remaining: ${res.remaining}`
+            : `Uploaded ${res.flushed}, remaining: ${res.remaining}`
         );
       } else {
         showToast(
@@ -191,6 +189,9 @@ export const BackgroundSyncModal: React.FC<BackgroundSyncModalProps> = ({
             ? `تمت المزامنة بنجاح! تم رفع ${res.flushed} عملية بالكامل والحالة متصل`
             : `Synced! ${res.flushed} uploaded cleanly`
         );
+      }
+      if (res.flushed > 0 || res.remaining === 0) {
+        void reconcileAllLocalWithDatabase({ force: true, skipFlush: true }).catch(() => {});
       }
     } catch (err: any) {
       showToast(isAr ? `فشل المزامنة: ${err?.message || err}` : `Sync failed: ${err?.message || err}`);

@@ -318,7 +318,7 @@ export async function fetchWithFallback(
   const method = ((options?.method || 'GET') as string).toUpperCase();
 
   for (const url of urlsToTry) {
-    const perUrlTimeout = Math.max(timeoutMs || 10000, 6000);
+    const perUrlTimeout = Math.max(timeoutMs || 8000, 2500);
 
     // On Android/iOS APK, try direct native CapacitorHttp.request (immune to CORS & Mixed Content & proxy bugs)
     if (isNative) {

@@ -2443,7 +2443,7 @@ async function saveToPostgres(endpoint: string, method: string = 'POST', data?: 
       headers: { 'Content-Type': 'application/json' },
       body: data ? JSON.stringify(data) : undefined,
       keepalive: true,
-    }, 10000).catch(() => null);
+    }, 7500).catch(() => null);
 
     const ct = res?.headers?.get('content-type') || '';
     if (res && res.ok && res.status >= 200 && res.status < 300 && !ct.includes('text/html')) {
@@ -2477,11 +2477,11 @@ async function saveToPostgres(endpoint: string, method: string = 'POST', data?: 
   } finally {
     if (directActionId) {
       clearActionInFlightDirect(directActionId);
-      // If direct REST save failed while online, immediately trigger batch queue flush instead of waiting 15s
+      // If direct REST save failed while online, immediately trigger batch queue flush
       if (!writeSucceeded && typeof navigator !== 'undefined' && navigator.onLine !== false) {
         setTimeout(() => {
           flushPendingQueue().catch(() => {});
-        }, 350);
+        }, 100);
       }
     }
   }
@@ -3655,9 +3655,14 @@ export const addContractToDatabase = async (contract: any, quantityDeducted: num
   unmarkRecordAsDeleted(id);
   updateLocalCacheItem('contracts', payload);
   resequenceLocalContractsCache(true);
-  const qPromise = addToPendingQueue('CREATE_CONTRACT', payload, { deferFlushMs: 1500, skipIdleVerify: true });
-  const savePromise = saveToPostgres('contracts', 'POST', payload, qPromise);
-  const custSyncPromise = cleanName ? syncCustomerSummaryToPostgres(cleanName) : Promise.resolve();
+  const qPromise = addToPendingQueue('CREATE_CONTRACT', payload, { deferFlushMs: 450, skipIdleVerify: true });
+  const savePromise = saveToPostgres('contracts', 'POST', payload, qPromise).then((savedRes) => {
+    if (!savedRes && cleanName) {
+      // Update local customer aggregate cache cleanly; server POST /api/contracts already runs upsertCustomerFromSaleInPg
+      syncCustomerSummaryToPostgres(cleanName).catch(() => {});
+    }
+    return savedRes;
+  });
 
   let invPromiseAll: any = null;
   if (payload.itemId || payload.itemName) {
@@ -3668,16 +3673,14 @@ export const addContractToDatabase = async (contract: any, quantityDeducted: num
       const newQty = Math.max(0, currentQty - (quantityDeducted || Number(payload.itemQuantity) || 1));
       const updatedItem = { ...item, quantity: newQty };
       updateLocalCacheItem('inventory', updatedItem);
-      const invPromise = addToPendingQueue('UPDATE_INVENTORY', { id: item.id, quantity: newQty }, { deferFlushMs: 1500, skipIdleVerify: true });
+      const invPromise = addToPendingQueue('UPDATE_INVENTORY', { id: item.id, quantity: newQty }, { deferFlushMs: 450, skipIdleVerify: true });
       invPromiseAll = saveToPostgres(`inventory/${item.id}`, 'PUT', { quantity: newQty }, invPromise);
     }
   }
 
-  // Await saving to database with a 2-second timeout race limit
-  // Guarantees data is committed before modal closes on active connection
   await Promise.race([
-    Promise.all([savePromise, custSyncPromise, invPromiseAll]),
-    new Promise((resolve) => setTimeout(resolve, 2000)),
+    Promise.all([savePromise, invPromiseAll]),
+    new Promise((resolve) => setTimeout(resolve, 1800)),
   ]);
 };
 export const addContractToFirestore = addContractToDatabase;
@@ -3754,7 +3757,7 @@ export const updateContractInDatabase = async (id: string | any, updates?: any, 
 
   unmarkRecordAsDeleted(docId);
   updateLocalCacheItem('contracts', merged);
-  const qPromise = addToPendingQueue('UPDATE_CONTRACT', payload, { deferFlushMs: 1500, skipIdleVerify: true });
+  const qPromise = addToPendingQueue('UPDATE_CONTRACT', payload, { deferFlushMs: 450, skipIdleVerify: true });
   const custPromise = matchedCustomer
     ? fetchWithFallback(`/api/customers/${matchedCustomer.id}`, {
         method: 'PUT',
@@ -3820,7 +3823,7 @@ export const deleteContractFromDatabase = async (id: string | any, ..._rest: any
     setLocalCache('payments', filteredPayments);
   } catch (e) {}
 
-  const qPromise = addToPendingQueue('DELETE_CONTRACT', { id: docId }, { deferFlushMs: 1500, skipIdleVerify: true });
+  const qPromise = addToPendingQueue('DELETE_CONTRACT', { id: docId }, { deferFlushMs: 450, skipIdleVerify: true });
   const custCleanupPromise = affectedCustName
     ? syncCustomerSummaryToPostgres(affectedCustName, undefined, { deleteIfNoContracts: true })
     : Promise.resolve();
@@ -3842,7 +3845,7 @@ export const deleteCustomerFromDatabase = async (id: string | any, ..._rest: any
   markRecordAsDeleted(docId, 'contracts');
   markRecordAsDeleted(docId, 'sales');
   removeLocalCacheItem('customers', docId);
-  const qPromise = addToPendingQueue('DELETE_CUSTOMER', { id: docId }, { deferFlushMs: 1500, skipIdleVerify: true });
+  const qPromise = addToPendingQueue('DELETE_CUSTOMER', { id: docId }, { deferFlushMs: 450, skipIdleVerify: true });
   await Promise.race([
     saveToPostgres(`customers/${docId}`, 'DELETE', undefined, qPromise),
     new Promise((resolve) => setTimeout(resolve, 15000)),
@@ -3929,6 +3932,7 @@ export const recordPaymentInDatabase = async (arg1: any, arg2?: any, arg3?: any,
     fundId: resolvedFundId,
     latitude: pLat,
     longitude: pLng,
+    ...(paymentRecord.locationAddress ? { locationAddress: paymentRecord.locationAddress } : {}),
     createdAt: paymentRecord.createdAt || new Date().toISOString(),
   };
 
@@ -3956,10 +3960,8 @@ export const recordPaymentInDatabase = async (arg1: any, arg2?: any, arg3?: any,
     }
   }
 
-  const payPromise = addToPendingQueue('CREATE_PAYMENT', payload, { deferFlushMs: 1500, skipIdleVerify: true });
-  const savePay = saveToPostgres('payments', 'POST', payload, payPromise);
-
-  let saveContract: any = null;
+  // Update local contract cache immediately for instant UI responsiveness;
+  // Server POST /api/payments and POST /api/sync/batch authoritatively recalculate contract balances, GPS, and customer summaries
   if (payload.contractId || payload.customerName) {
     const contract = matchedContract || contracts.find((c: any) =>
       (payload.contractId && c.id && payload.contractId === c.id) ||
@@ -3985,7 +3987,6 @@ export const recordPaymentInDatabase = async (arg1: any, arg2?: any, arg3?: any,
         lastPaymentDate: payload.paymentDate,
       };
 
-      // Automatically update customer's GPS location from payment location if available
       if (pLat != null && pLng != null && !isNaN(pLat) && !isNaN(pLng)) {
         contractUpdates.latitude = pLat;
         contractUpdates.longitude = pLng;
@@ -3994,16 +3995,11 @@ export const recordPaymentInDatabase = async (arg1: any, arg2?: any, arg3?: any,
       }
 
       updateLocalCacheItem('contracts', contractUpdates);
-      const cPromise = addToPendingQueue('UPDATE_CONTRACT', contractUpdates, { deferFlushMs: 1500, skipIdleVerify: true });
-      saveContract = saveToPostgres(`contracts/${contract.id}`, 'PUT', contractUpdates, cPromise);
     }
   }
 
-  const targetCustomerName = custName || '';
-  const custSummaryPromise = targetCustomerName ? syncCustomerSummaryToPostgres(targetCustomerName, contracts) : Promise.resolve();
-
-  // Execute network sync in background without blocking rapid entry (instantaneous fraction of a millisecond local commit)
-  Promise.all([savePay, saveContract, custSummaryPromise]).catch(() => {});
+  const payPromise = addToPendingQueue('CREATE_PAYMENT', payload, { deferFlushMs: 450, skipIdleVerify: true });
+  void saveToPostgres('payments', 'POST', payload, payPromise).catch(() => {});
 
   scheduleCacheEmit();
   return { isConflict: false };
@@ -4089,7 +4085,7 @@ export const updatePaymentInDatabase = async (
   const merged = existing ? { ...existing, ...payload } : payload;
   updateLocalCacheItem('payments', merged);
 
-  const payPromise = addToPendingQueue('UPDATE_PAYMENT', payload, { deferFlushMs: 1500, skipIdleVerify: true });
+  const payPromise = addToPendingQueue('UPDATE_PAYMENT', payload, { deferFlushMs: 450, skipIdleVerify: true });
   const savePayPromise = saveToPostgres(`payments/${docId}`, 'PUT', payload, payPromise);
 
   const allContracts = Array.isArray(maybeContracts)
@@ -4101,7 +4097,6 @@ export const updatePaymentInDatabase = async (
     : getLocalCache<any>('contracts');
 
   const paymentObj = existing ? { ...existing, ...merged } : merged;
-  let saveContractPromise: any = null;
 
   if (allContracts && allContracts.length > 0) {
     const target = allContracts.find(
@@ -4143,17 +4138,12 @@ export const updatePaymentInDatabase = async (
       };
 
       updateLocalCacheItem('contracts', updatedContract);
-      const cPromise = addToPendingQueue('UPDATE_CONTRACT', updatedContract, { deferFlushMs: 1500, skipIdleVerify: true });
-      saveContractPromise = saveToPostgres(`contracts/${target.id}`, 'PUT', updatedContract, cPromise);
     }
   }
 
-  const targetCustName = String(paymentObj?.customerName || '').trim();
-  const custSummaryPromise = targetCustName ? syncCustomerSummaryToPostgres(targetCustName) : Promise.resolve();
-
   await Promise.race([
-    Promise.all([savePayPromise, saveContractPromise, custSummaryPromise]),
-    new Promise((resolve) => setTimeout(resolve, 2000)),
+    savePayPromise,
+    new Promise((resolve) => setTimeout(resolve, 1800)),
   ]);
 
   scheduleCacheEmit();
@@ -4212,12 +4202,11 @@ export const deletePaymentFromDatabase = async (id: string | any, _contracts?: a
     customerName: paymentObj?.customerName,
     repName: paymentObj?.repName,
     paymentDate: paymentObj?.paymentDate,
-  }, { deferFlushMs: 1500, skipIdleVerify: true });
+  }, { deferFlushMs: 450, skipIdleVerify: true });
   const delPayPromise = saveToPostgres(`payments/${docId}`, 'DELETE', undefined, qPromise);
 
   const allContracts = Array.isArray(_contracts) && _contracts.length > 0 ? _contracts : getLocalCache<any>('contracts');
   const remainingPayments = paymentsCache.filter((p: any) => p.id !== docId);
-  let saveContractPromise: any = null;
 
   if (paymentObj && allContracts.length > 0) {
     const payCid = paymentObj.contractId ? String(paymentObj.contractId).trim() : '';
@@ -4258,17 +4247,12 @@ export const deletePaymentFromDatabase = async (id: string | any, _contracts?: a
       };
 
       updateLocalCacheItem('contracts', updatedContract);
-      const cPromise = addToPendingQueue('UPDATE_CONTRACT', updatedContract, { deferFlushMs: 1500, skipIdleVerify: true });
-      saveContractPromise = saveToPostgres(`contracts/${target.id}`, 'PUT', updatedContract, cPromise);
     }
   }
 
-  const delCustName = String(paymentObj?.customerName || '').trim();
-  const custSummaryPromise = delCustName ? syncCustomerSummaryToPostgres(delCustName) : Promise.resolve();
-
   await Promise.race([
-    Promise.all([delPayPromise, saveContractPromise, custSummaryPromise]),
-    new Promise((resolve) => setTimeout(resolve, 15000)),
+    delPayPromise,
+    new Promise((resolve) => setTimeout(resolve, 8000)),
   ]);
   if (getPendingQueueSync().length > 0) {
     flushPendingQueue().catch(() => {});
@@ -4332,7 +4316,7 @@ export const deleteMultiplePaymentsFromDatabase = async (payments: any[], _contr
       customerName: paymentObj?.customerName,
       repName: paymentObj?.repName,
       paymentDate: paymentObj?.paymentDate,
-    }, { deferFlushMs: 1500, skipIdleVerify: true });
+    }, { deferFlushMs: 450, skipIdleVerify: true });
     saveToPostgres(`payments/${docId}`, 'DELETE', undefined, qPromise);
 
     if (paymentObj && allContracts.length > 0) {
@@ -4382,11 +4366,6 @@ export const deleteMultiplePaymentsFromDatabase = async (payments: any[], _contr
     };
 
     updateLocalCacheItem('contracts', updatedContract);
-    const cPromise = addToPendingQueue('UPDATE_CONTRACT', updatedContract, { deferFlushMs: 1500, skipIdleVerify: true });
-    saveToPostgres(`contracts/${target.id}`, 'PUT', updatedContract, cPromise);
-    if (target.customerName) {
-      void syncCustomerSummaryToPostgres(target.customerName);
-    }
   }
 
   scheduleCacheEmit();
@@ -4493,7 +4472,7 @@ export const updateMultiplePaymentsDateInDatabase = async (
       createdAt: `${cleanDate}T${timePart}`,
       isEdited: true,
       updatedAt: nowIso,
-    }, { deferFlushMs: 1500, skipIdleVerify: true }).catch(() => null);
+    }, { deferFlushMs: 450, skipIdleVerify: true }).catch(() => null);
     if (act?.id) pendingActionIds.push(act.id);
   }
 
@@ -4533,7 +4512,7 @@ export const addInventoryItemToDatabase = async (item: any, ..._rest: any[]) => 
   const id = item.id || `item_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
   const payload = { ...item, id };
   updateLocalCacheItem('inventory', payload);
-  const qPromise = addToPendingQueue('CREATE_INVENTORY', payload, { deferFlushMs: 1500, skipIdleVerify: true });
+  const qPromise = addToPendingQueue('CREATE_INVENTORY', payload, { deferFlushMs: 450, skipIdleVerify: true });
   saveToPostgres('inventory', 'POST', payload, qPromise);
 };
 export const addInventoryItemToFirestore = addInventoryItemToDatabase;
@@ -4548,7 +4527,7 @@ export const updateInventoryItemInDatabase = async (id: string | any, updates?: 
   const merged = existing ? { ...existing, ...payload } : payload;
 
   updateLocalCacheItem('inventory', merged);
-  const qPromise = addToPendingQueue('UPDATE_INVENTORY', payload, { deferFlushMs: 1500, skipIdleVerify: true });
+  const qPromise = addToPendingQueue('UPDATE_INVENTORY', payload, { deferFlushMs: 450, skipIdleVerify: true });
   saveToPostgres(`inventory/${docId}`, 'PUT', payload, qPromise);
 };
 export const updateInventoryItemInFirestore = updateInventoryItemInDatabase;
@@ -4558,7 +4537,7 @@ export const deleteInventoryItemFromDatabase = async (id: string | any, ..._rest
   if (!docId) return;
   markRecordAsDeleted(docId, 'inventory');
   removeLocalCacheItem('inventory', docId);
-  const qPromise = addToPendingQueue('DELETE_INVENTORY', { id: docId }, { deferFlushMs: 1500, skipIdleVerify: true });
+  const qPromise = addToPendingQueue('DELETE_INVENTORY', { id: docId }, { deferFlushMs: 450, skipIdleVerify: true });
   saveToPostgres(`inventory/${docId}`, 'DELETE', undefined, qPromise);
 };
 export const deleteInventoryItemFromFirestore = deleteInventoryItemFromDatabase;
@@ -4569,7 +4548,7 @@ export const addRepToDatabase = async (rep: any, ..._rest: any[]) => {
   const id = rep.id || `rep_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
   const payload = { ...rep, id };
   updateLocalCacheItem('reps', payload);
-  const qPromise = addToPendingQueue('CREATE_REP', payload, { deferFlushMs: 1500, skipIdleVerify: true });
+  const qPromise = addToPendingQueue('CREATE_REP', payload, { deferFlushMs: 450, skipIdleVerify: true });
   saveToPostgres('reps', 'POST', payload, qPromise);
 };
 export const addRepToFirestore = addRepToDatabase;
@@ -4584,7 +4563,7 @@ export const updateRepInDatabase = async (id: string | any, updates?: any, ..._r
   const merged = existing ? { ...existing, ...payload } : payload;
 
   updateLocalCacheItem('reps', merged);
-  const qPromise = addToPendingQueue('UPDATE_REP', merged, { deferFlushMs: 1500, skipIdleVerify: true });
+  const qPromise = addToPendingQueue('UPDATE_REP', merged, { deferFlushMs: 450, skipIdleVerify: true });
   saveToPostgres(`reps/${docId}`, 'PUT', merged, qPromise);
 };
 export const updateRepInFirestore = updateRepInDatabase;
@@ -4594,7 +4573,7 @@ export const deleteRepFromDatabase = async (id: string | any, ..._rest: any[]) =
   if (!docId) return;
   markRecordAsDeleted(docId, 'reps');
   removeLocalCacheItem('reps', docId);
-  const qPromise = addToPendingQueue('DELETE_REP', { id: docId }, { deferFlushMs: 1500, skipIdleVerify: true });
+  const qPromise = addToPendingQueue('DELETE_REP', { id: docId }, { deferFlushMs: 450, skipIdleVerify: true });
   saveToPostgres(`reps/${docId}`, 'DELETE', undefined, qPromise);
 };
 export const deleteRepFromFirestore = deleteRepFromDatabase;
@@ -4657,7 +4636,7 @@ export const addFundToDatabase = async (fund: any, ..._rest: any[]) => {
 
   emitCacheToSubscribersImmediate();
 
-  const qPromise = addToPendingQueue('CREATE_FUND', payload, { deferFlushMs: 1500, skipIdleVerify: true });
+  const qPromise = addToPendingQueue('CREATE_FUND', payload, { deferFlushMs: 450, skipIdleVerify: true });
   const serverRes = await saveToPostgres('funds', 'POST', payload, qPromise);
 
   if (serverRes && serverRes.success) {
@@ -4717,12 +4696,12 @@ export const updateFundInDatabase = async (id: string | any, updates?: any, ..._
       createdAt: new Date().toISOString(),
     };
     updateLocalCacheItem('fund_transactions', deficitClearTx);
-    const defQ = addToPendingQueue('CREATE_FUND_TRANSACTION', deficitClearTx, { deferFlushMs: 1500, skipIdleVerify: true });
+    const defQ = addToPendingQueue('CREATE_FUND_TRANSACTION', deficitClearTx, { deferFlushMs: 450, skipIdleVerify: true });
     await saveToPostgres('fund-transactions', 'POST', deficitClearTx, defQ);
     rawCalcBal = 0;
   }
 
-  const qPromise = addToPendingQueue('UPDATE_FUND', putPayload, { deferFlushMs: 1500, skipIdleVerify: true });
+  const qPromise = addToPendingQueue('UPDATE_FUND', putPayload, { deferFlushMs: 450, skipIdleVerify: true });
   const serverRes = await saveToPostgres(`funds/${docId}`, 'PUT', putPayload, qPromise);
 
   if (serverRes && serverRes.success) {
@@ -4769,7 +4748,7 @@ export const reorderFundsInDatabase = async (orderedIds: string[]) => {
   });
   setLocalCache('funds', reordered);
   scheduleCacheEmit('funds');
-  const qPromise = addToPendingQueue('REORDER_FUNDS', { orderedIds }, { deferFlushMs: 1500, skipIdleVerify: true });
+  const qPromise = addToPendingQueue('REORDER_FUNDS', { orderedIds }, { deferFlushMs: 450, skipIdleVerify: true });
   saveToPostgres('funds/reorder', 'POST', { orderedIds }, qPromise);
 };
 
@@ -4778,7 +4757,7 @@ export const deleteFundFromDatabase = async (id: string | any, ..._rest: any[]) 
   if (!docId) return;
   markRecordAsDeleted(docId, 'funds');
   removeLocalCacheItem('funds', docId);
-  const qPromise = addToPendingQueue('DELETE_FUND', { id: docId }, { deferFlushMs: 1500, skipIdleVerify: true });
+  const qPromise = addToPendingQueue('DELETE_FUND', { id: docId }, { deferFlushMs: 450, skipIdleVerify: true });
   saveToPostgres(`funds/${docId}`, 'DELETE', undefined, qPromise);
 };
 export const deleteFundFromFirestore = deleteFundFromDatabase;
@@ -4792,7 +4771,7 @@ export const addCustomerListToDatabase = async (list: any, ..._rest: any[]) => {
   const payload = { ...list, id, orderIndex };
   updateLocalCacheItem('customer_lists', payload);
   resequenceLocalContractsCache(true);
-  const qPromise = addToPendingQueue('CREATE_CUSTOMER_LIST', payload, { deferFlushMs: 1500, skipIdleVerify: true });
+  const qPromise = addToPendingQueue('CREATE_CUSTOMER_LIST', payload, { deferFlushMs: 450, skipIdleVerify: true });
   saveToPostgres('customer-lists', 'POST', payload, qPromise);
 };
 export const addCustomerListToFirestore = addCustomerListToDatabase;
@@ -4811,7 +4790,7 @@ export const updateCustomerListInDatabase = async (id: string | any, updates?: a
 
   updateLocalCacheItem('customer_lists', merged);
   resequenceLocalContractsCache(false);
-  const qPromise = addToPendingQueue('UPDATE_CUSTOMER_LIST', merged, { deferFlushMs: 1500, skipIdleVerify: true });
+  const qPromise = addToPendingQueue('UPDATE_CUSTOMER_LIST', merged, { deferFlushMs: 450, skipIdleVerify: true });
   saveToPostgres(`customer-lists/${docId}`, 'PUT', merged, qPromise);
   scheduleCacheEmit();
 };
@@ -4835,7 +4814,7 @@ export const reorderCustomerListsInDatabase = async (orderedIds: string[]) => {
   setLocalCache('customer_lists', reordered);
   resequenceLocalContractsCache(false);
   scheduleCacheEmit();
-  const qPromise = addToPendingQueue('REORDER_CUSTOMER_LISTS', { orderedIds }, { deferFlushMs: 1500, skipIdleVerify: true });
+  const qPromise = addToPendingQueue('REORDER_CUSTOMER_LISTS', { orderedIds }, { deferFlushMs: 450, skipIdleVerify: true });
   saveToPostgres('customer-lists/reorder', 'POST', { orderedIds }, qPromise);
 };
 
@@ -4845,7 +4824,7 @@ export const deleteCustomerListFromDatabase = async (id: string | any, ..._rest:
   markRecordAsDeleted(docId, 'customer_lists');
   removeLocalCacheItem('customer_lists', docId);
   resequenceLocalContractsCache(true);
-  const qPromise = addToPendingQueue('DELETE_CUSTOMER_LIST', { id: docId }, { deferFlushMs: 1500, skipIdleVerify: true });
+  const qPromise = addToPendingQueue('DELETE_CUSTOMER_LIST', { id: docId }, { deferFlushMs: 450, skipIdleVerify: true });
   saveToPostgres(`customer-lists/${docId}`, 'DELETE', undefined, qPromise);
 };
 export const deleteCustomerListFromFirestore = deleteCustomerListFromDatabase;
@@ -4883,7 +4862,7 @@ export const addDepositOrWithdrawalToFund = async (arg1: any, arg2?: any, arg3?:
   } catch (e) {}
 
   updateLocalCacheItem('fund_transactions', tx);
-  const qPromise = addToPendingQueue('CREATE_FUND_TRANSACTION', tx, { deferFlushMs: 1500, skipIdleVerify: true });
+  const qPromise = addToPendingQueue('CREATE_FUND_TRANSACTION', tx, { deferFlushMs: 450, skipIdleVerify: true });
   saveToPostgres('fund-transactions', 'POST', tx, qPromise);
 };
 
@@ -4924,7 +4903,7 @@ export const transferBetweenFunds = async (arg1: any, arg2?: any, arg3?: any, ar
   } catch (e) {}
 
   updateLocalCacheItem('fund_transactions', tx);
-  const qPromise = addToPendingQueue('CREATE_FUND_TRANSACTION', tx, { deferFlushMs: 1500, skipIdleVerify: true });
+  const qPromise = addToPendingQueue('CREATE_FUND_TRANSACTION', tx, { deferFlushMs: 450, skipIdleVerify: true });
   saveToPostgres('fund-transactions', 'POST', tx, qPromise);
 };
 
@@ -4955,7 +4934,7 @@ export const deleteFundTransactionFromDatabase = async (id: string | any, ..._re
 
   markRecordAsDeleted(docId, 'fund_transactions');
   removeLocalCacheItem('fund_transactions', docId);
-  const qPromise = addToPendingQueue('DELETE_FUND_TRANSACTION', { id: docId }, { deferFlushMs: 1500, skipIdleVerify: true });
+  const qPromise = addToPendingQueue('DELETE_FUND_TRANSACTION', { id: docId }, { deferFlushMs: 450, skipIdleVerify: true });
   saveToPostgres(`fund-transactions/${docId}`, 'DELETE', undefined, qPromise);
 };
 export const deleteFundTransactionFromFirestore = deleteFundTransactionFromDatabase;
@@ -4992,7 +4971,7 @@ export const updateFundTransactionInDatabase = async (id: string | any, updates?
   }
 
   updateLocalCacheItem('fund_transactions', merged);
-  const qPromise = addToPendingQueue('UPDATE_FUND_TRANSACTION', payload, { deferFlushMs: 1500, skipIdleVerify: true });
+  const qPromise = addToPendingQueue('UPDATE_FUND_TRANSACTION', payload, { deferFlushMs: 450, skipIdleVerify: true });
   saveToPostgres(`fund-transactions/${docId}`, 'PUT', payload, qPromise);
 };
 export const updateFundTransactionInFirestore = updateFundTransactionInDatabase;
@@ -5003,7 +4982,7 @@ export const addEmployeeToDatabase = async (emp: any, ..._rest: any[]) => {
   const id = emp.id || `emp_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
   const payload = { ...emp, id };
   updateLocalCacheItem('employees', payload);
-  const qPromise = addToPendingQueue('CREATE_EMPLOYEE', payload, { deferFlushMs: 1500, skipIdleVerify: true });
+  const qPromise = addToPendingQueue('CREATE_EMPLOYEE', payload, { deferFlushMs: 450, skipIdleVerify: true });
   saveToPostgres('employees', 'POST', payload, qPromise);
 };
 export const addEmployeeToFirestore = addEmployeeToDatabase;
@@ -5018,7 +4997,7 @@ export const updateEmployeeInDatabase = async (id: string | any, updates?: any, 
   const merged = existing ? { ...existing, ...payload } : payload;
 
   updateLocalCacheItem('employees', merged);
-  const qPromise = addToPendingQueue('UPDATE_EMPLOYEE', payload, { deferFlushMs: 1500, skipIdleVerify: true });
+  const qPromise = addToPendingQueue('UPDATE_EMPLOYEE', payload, { deferFlushMs: 450, skipIdleVerify: true });
   saveToPostgres(`employees/${docId}`, 'PUT', payload, qPromise);
 };
 export const updateEmployeeInFirestore = updateEmployeeInDatabase;
@@ -5028,7 +5007,7 @@ export const deleteEmployeeFromDatabase = async (id: string | any, ..._rest: any
   if (!docId) return;
   markRecordAsDeleted(docId, 'employees');
   removeLocalCacheItem('employees', docId);
-  const qPromise = addToPendingQueue('DELETE_EMPLOYEE', { id: docId }, { deferFlushMs: 1500, skipIdleVerify: true });
+  const qPromise = addToPendingQueue('DELETE_EMPLOYEE', { id: docId }, { deferFlushMs: 450, skipIdleVerify: true });
   saveToPostgres(`employees/${docId}`, 'DELETE', undefined, qPromise);
 };
 export const deleteEmployeeFromFirestore = deleteEmployeeFromDatabase;
@@ -5061,7 +5040,7 @@ export const processEmployeeDebtTransaction = async (arg1: any, arg2?: any, arg3
   // Update local cache optimistically
   updateLocalCacheItem('employee_transactions', tx);
 
-  const qPromise = addToPendingQueue('CREATE_EMPLOYEE_TRANSACTION', tx, { deferFlushMs: 1500, skipIdleVerify: true });
+  const qPromise = addToPendingQueue('CREATE_EMPLOYEE_TRANSACTION', tx, { deferFlushMs: 450, skipIdleVerify: true });
   saveToPostgres('employee-transactions', 'POST', tx, qPromise);
 };
 
@@ -5072,7 +5051,7 @@ export const deleteEmployeeDebtTransaction = async (id: string | any, ..._rest: 
   markRecordAsDeleted(docId, 'employee_transactions');
   removeLocalCacheItem('employee_transactions', docId);
 
-  const qPromise = addToPendingQueue('DELETE_EMPLOYEE_TRANSACTION', { id: docId }, { deferFlushMs: 1500, skipIdleVerify: true });
+  const qPromise = addToPendingQueue('DELETE_EMPLOYEE_TRANSACTION', { id: docId }, { deferFlushMs: 450, skipIdleVerify: true });
   saveToPostgres(`employee-transactions/${docId}`, 'DELETE', undefined, qPromise);
 };
 
@@ -5086,7 +5065,7 @@ export const updateEmployeeDebtTransaction = async (id: string | any, updates?: 
   const merged = existing ? { ...existing, ...payload } : payload;
 
   updateLocalCacheItem('employee_transactions', merged);
-  const qPromise = addToPendingQueue('UPDATE_EMPLOYEE_TRANSACTION', payload, { deferFlushMs: 1500, skipIdleVerify: true });
+  const qPromise = addToPendingQueue('UPDATE_EMPLOYEE_TRANSACTION', payload, { deferFlushMs: 450, skipIdleVerify: true });
   saveToPostgres(`employee-transactions/${docId}`, 'PUT', payload, qPromise);
 };
 
@@ -5146,7 +5125,7 @@ export const recordPaymentConflictInDatabase = async (conflict: any, ..._rest: a
   const id = conflict.id || `conflict_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
   const payload = { ...conflict, id };
   updateLocalCacheItem('payment_conflicts', payload);
-  const qPromise = addToPendingQueue('CREATE_PAYMENT_CONFLICT', payload, { deferFlushMs: 1500, skipIdleVerify: true });
+  const qPromise = addToPendingQueue('CREATE_PAYMENT_CONFLICT', payload, { deferFlushMs: 450, skipIdleVerify: true });
   saveToPostgres('payment-conflicts', 'POST', payload, qPromise);
 };
 export const recordPaymentConflictInFirestore = recordPaymentConflictInDatabase;
@@ -5165,7 +5144,7 @@ export const resolvePaymentConflictInDatabase = async (id: string | any, updates
   const merged = existing ? { ...existing, ...payload } : payload;
 
   updateLocalCacheItem('payment_conflicts', merged);
-  const qPromise = addToPendingQueue('RESOLVE_PAYMENT_CONFLICT', payload, { deferFlushMs: 1500, skipIdleVerify: true });
+  const qPromise = addToPendingQueue('RESOLVE_PAYMENT_CONFLICT', payload, { deferFlushMs: 450, skipIdleVerify: true });
   saveToPostgres(`payment-conflicts/${docId}`, 'PUT', payload, qPromise);
 };
 export const resolvePaymentConflictInFirestore = resolvePaymentConflictInDatabase;
@@ -5180,7 +5159,7 @@ export const rejectPaymentConflictInDatabase = async (id: string | any, updates?
   const merged = existing ? { ...existing, ...payload } : payload;
 
   updateLocalCacheItem('payment_conflicts', merged);
-  const qPromise = addToPendingQueue('REJECT_PAYMENT_CONFLICT', payload, { deferFlushMs: 1500, skipIdleVerify: true });
+  const qPromise = addToPendingQueue('REJECT_PAYMENT_CONFLICT', payload, { deferFlushMs: 450, skipIdleVerify: true });
   saveToPostgres(`payment-conflicts/${docId}`, 'PUT', payload, qPromise);
 };
 export const rejectPaymentConflictInFirestore = rejectPaymentConflictInDatabase;
@@ -5528,11 +5507,11 @@ export const saveAppointmentToPostgres = async (appt: any): Promise<AppointmentR
         updateLocalCacheItem('appointments', data.appointment);
       }
     } else {
-      const qPromise = addToPendingQueue('APPOINTMENT_CREATE', fullAppt, { deferFlushMs: 1500, skipIdleVerify: true });
+      const qPromise = addToPendingQueue('APPOINTMENT_CREATE', fullAppt, { deferFlushMs: 450, skipIdleVerify: true });
       saveToPostgres('appointments', 'POST', fullAppt, qPromise);
     }
   } catch (err) {
-    const qPromise = addToPendingQueue('APPOINTMENT_CREATE', fullAppt, { deferFlushMs: 1500, skipIdleVerify: true });
+    const qPromise = addToPendingQueue('APPOINTMENT_CREATE', fullAppt, { deferFlushMs: 450, skipIdleVerify: true });
     saveToPostgres('appointments', 'POST', fullAppt, qPromise);
   }
 
@@ -5550,11 +5529,11 @@ export const deleteAppointmentFromPostgres = async (id: string): Promise<void> =
       method: 'DELETE',
     }, 8000);
     if (!res || !res.ok) {
-      const qPromise = addToPendingQueue('APPOINTMENT_DELETE', { id }, { deferFlushMs: 1500, skipIdleVerify: true });
+      const qPromise = addToPendingQueue('APPOINTMENT_DELETE', { id }, { deferFlushMs: 450, skipIdleVerify: true });
       saveToPostgres(`appointments/${id}`, 'DELETE', { id }, qPromise);
     }
   } catch (err) {
-    const qPromise = addToPendingQueue('APPOINTMENT_DELETE', { id }, { deferFlushMs: 1500, skipIdleVerify: true });
+    const qPromise = addToPendingQueue('APPOINTMENT_DELETE', { id }, { deferFlushMs: 450, skipIdleVerify: true });
     saveToPostgres(`appointments/${id}`, 'DELETE', { id }, qPromise);
   }
 };
@@ -5574,11 +5553,11 @@ export const updateAppointmentInPostgres = async (id: string, updates: any): Pro
       body: JSON.stringify(updates),
     }, 8000);
     if (!res || !res.ok) {
-      const qPromise = addToPendingQueue('APPOINTMENT_UPDATE', { id, ...updates }, { deferFlushMs: 1500, skipIdleVerify: true });
+      const qPromise = addToPendingQueue('APPOINTMENT_UPDATE', { id, ...updates }, { deferFlushMs: 450, skipIdleVerify: true });
       saveToPostgres(`appointments/${id}`, 'PUT', updates, qPromise);
     }
   } catch (err) {
-    const qPromise = addToPendingQueue('APPOINTMENT_UPDATE', { id, ...updates }, { deferFlushMs: 1500, skipIdleVerify: true });
+    const qPromise = addToPendingQueue('APPOINTMENT_UPDATE', { id, ...updates }, { deferFlushMs: 450, skipIdleVerify: true });
     saveToPostgres(`appointments/${id}`, 'PUT', updates, qPromise);
   }
 };
