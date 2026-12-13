@@ -1,6 +1,6 @@
 // PostgreSQL client wrapper (With bulletproof offline cache & persistence for APK)
 import { Preferences } from '@capacitor/preferences';
-import { addToPendingQueue, removeFromPendingQueue, flushPendingQueue, getPendingQueueSync, onSyncSuccess, clearPendingQueue, clearPendingActionsByFilter, scheduleIdleVerification, isUserActivelyTypingOrInputFocused, isImeComposingActive, markActionInFlightDirect, clearActionInFlightDirect, clearPendingActionsForServerConfirmedIds } from './offlineQueue';
+import { addToPendingQueue, removeFromPendingQueue, flushPendingQueue, getPendingQueueSync, onSyncSuccess, clearPendingQueue, clearPendingActionsByFilter, scheduleIdleVerification, isUserActivelyTypingOrInputFocused, isImeComposingActive, markActionInFlightDirect, clearActionInFlightDirect, clearPendingActionsForServerConfirmedIds, markLocalMutationTimestamp, getLastLocalMutationTs, markRecentlyLocalEntity, clearRecentlyLocalEntity, isWithinRecentLocalGraceWindow } from './offlineQueue';
 import { getFullApiUrl, fetchWithFallback } from './apiConfig';
 import {
   DEFAULT_REPS,
@@ -440,6 +440,7 @@ export function markRecordAsDeleted(id: string | string[], tableName?: string) {
       if (d && typeof d === 'string') {
         set.add(d);
         toDeleteSet.add(d);
+        clearRecentlyLocalEntity(d);
         changed = true;
       }
     }
@@ -490,6 +491,7 @@ export function purgeDeletedIdsFromAllCaches(ids: string[]) {
       ids.map(String).filter((id) => Boolean(id) && id !== 'rep-1' && !PROTECTED_EMPLOYEE_IDS.has(id) && !protectedPendingIds.has(id))
     );
     if (purgeSet.size === 0) return;
+    purgeSet.forEach((pid) => clearRecentlyLocalEntity(pid));
 
     const tables = ['contracts', 'customers', 'payments', 'customer_lists', 'funds', 'reps', 'inventory', 'employees', 'appointments'];
     let anyChanged = false;
@@ -534,7 +536,7 @@ export function compareEntitiesByOrder(a: any, b: any): number {
 function mergeRemoteWithPendingLocal<T extends { id?: string; name?: string }>(
   tableName: string,
   serverData: T[],
-  options?: { skipContractRecalc?: boolean }
+  options?: { skipContractRecalc?: boolean; preserveAllLocal?: boolean }
 ): T[] {
   try {
     const hasServerData = Array.isArray(serverData);
@@ -560,10 +562,16 @@ function mergeRemoteWithPendingLocal<T extends { id?: string; name?: string }>(
     for (const act of pendingActions) {
       if (act.type?.startsWith('DELETE_') || act.type?.endsWith('_DELETE')) {
         const docId = typeof act.payload === 'string' ? act.payload : act.payload?.id;
-        if (docId && docId !== 'rep-1') pendingDeleteIds.add(docId);
-      } else if (act.type?.startsWith('CREATE_') || act.type?.endsWith('_CREATE') || act.type === 'ADD_PAYMENT') {
+        if (docId && docId !== 'rep-1') pendingDeleteIds.add(String(docId));
+      } else if (
+        act.type?.startsWith('CREATE_') ||
+        act.type?.endsWith('_CREATE') ||
+        act.type === 'ADD_PAYMENT' ||
+        act.type === 'RECORD_PAYMENT' ||
+        act.type === 'ADD_SALE'
+      ) {
         const docId = act.payload?.id;
-        if (docId) pendingCreateIds.add(docId);
+        if (docId) pendingCreateIds.add(String(docId));
       }
     }
     
@@ -573,8 +581,9 @@ function mergeRemoteWithPendingLocal<T extends { id?: string; name?: string }>(
       // 1. Authoritative remote server data directly from PostgreSQL
       for (const item of serverData) {
         if (item && item.id) {
+          const itemId = String(item.id);
           // If the record exists on PostgreSQL server, it is authoritative unless marked deleted locally
-          if (item.id === 'rep-1' || (!pendingDeleteIds.has(item.id) && !deletedSet.has(item.id))) {
+          if (itemId === 'rep-1' || (!pendingDeleteIds.has(itemId) && !deletedSet.has(itemId))) {
             let mergedItem: any = item;
             if (tableName === 'contracts' && Array.isArray(existingLocal)) {
               const localMatch: any = existingLocal.find((e: any) => e && e.id === item.id);
@@ -605,7 +614,7 @@ function mergeRemoteWithPendingLocal<T extends { id?: string; name?: string }>(
                 }
               }
             }
-            if (mergedItem && (mergedItem._unsynced || mergedItem._syncStatus === 'pending') && !pendingCreateIds.has(String(item.id))) {
+            if (mergedItem && (mergedItem._unsynced || mergedItem._syncStatus === 'pending') && !pendingCreateIds.has(itemId)) {
               mergedItem = { ...mergedItem, _unsynced: false, _syncStatus: 'synced' };
             }
             map.set(item.id, mergedItem);
@@ -613,10 +622,22 @@ function mergeRemoteWithPendingLocal<T extends { id?: string; name?: string }>(
         }
       }
 
-      // 2. Preserve active local items missing from server ONLY if pending offline creation/sync
+      // 2. Preserve local items missing from incoming dataset if pending sync, recently created/synced locally (90s grace), or preserveAllLocal is set
       if (Array.isArray(existingLocal)) {
         for (const item of existingLocal) {
-          if (item && item.id && (item.id === 'rep-1' || pendingCreateIds.has(item.id) || ((item as any)._unsynced === true && !pendingDeleteIds.has(item.id) && !deletedSet.has(item.id)))) {
+          if (!item || !item.id) continue;
+          const itemId = String(item.id);
+          const isExplicitLocalPending =
+            pendingCreateIds.has(itemId) ||
+            (item as any)._unsynced === true ||
+            (item as any)._syncStatus === 'pending' ||
+            isWithinRecentLocalGraceWindow(itemId);
+          if (
+            itemId === 'rep-1' ||
+            (!pendingDeleteIds.has(itemId) &&
+              !deletedSet.has(itemId) &&
+              (options?.preserveAllLocal === true || isExplicitLocalPending))
+          ) {
             if (!map.has(item.id)) {
               map.set(item.id, item);
             }
@@ -1341,7 +1362,7 @@ export async function mirrorLocalSnapshotToIndexedDb(immediate = false): Promise
       const fundTx = getLocalCache<any>('fund_transactions');
       const empTx = getLocalCache<any>('employee_transactions');
       const appointments = getLocalCache<any>('appointments');
-      const deletedIds = getLocalCache<string>('deleted_record_ids');
+      const deletedIds = getSafeDeletedIds();
 
       const db = await new Promise<IDBDatabase>((resolve, reject) => {
         const req = indexedDB.open('alkarrar_sync_db', 2);
@@ -1352,6 +1373,7 @@ export async function mirrorLocalSnapshotToIndexedDb(immediate = false): Promise
       if (db.objectStoreNames.contains('pending_actions')) {
         const tx = db.transaction('pending_actions', 'readwrite');
         const store = tx.objectStore('pending_actions');
+        const nowTs = Date.now();
         store.put({
           id: '__meta_local_snapshot__',
           type: '__META_CONFIG__',
@@ -1367,10 +1389,10 @@ export async function mirrorLocalSnapshotToIndexedDb(immediate = false): Promise
             empTx,
             appointments,
             deletedIds,
-            timestamp: Date.now(),
+            timestamp: nowTs,
           },
           status: 'synced',
-          timestamp: Date.now(),
+          timestamp: nowTs,
         });
         await new Promise((resolve) => {
           tx.oncomplete = resolve;
@@ -1390,7 +1412,7 @@ export async function mirrorLocalSnapshotToIndexedDb(immediate = false): Promise
   if (mirrorDbDebounceTimer) clearTimeout(mirrorDbDebounceTimer);
   mirrorDbDebounceTimer = setTimeout(() => {
     performMirror().catch(() => {});
-  }, 2500);
+  }, 250);
 }
 
 /**
@@ -1536,43 +1558,43 @@ export async function checkNativeBackgroundPulledSnapshot(force = false): Promis
       markRecordAsDeleted(snapshot.deletedRecordIds);
     }
     if (Array.isArray(snapshot.payments)) {
-      setLocalCache('payments', mergeRemoteWithPendingLocal('payments', snapshot.payments));
+      setLocalCache('payments', mergeRemoteWithPendingLocal('payments', snapshot.payments), { fromRemote: true, skipMirror: true });
     }
     if (Array.isArray(snapshot.customers)) {
-      setLocalCache('customers', mergeRemoteWithPendingLocal('customers', snapshot.customers));
+      setLocalCache('customers', mergeRemoteWithPendingLocal('customers', snapshot.customers), { fromRemote: true, skipMirror: true });
     }
     if (Array.isArray(snapshot.contracts)) {
       const merged = mergeRemoteWithPendingLocal('contracts', snapshot.contracts);
       const currentPayments = getLocalCache<any>('payments');
       const recalculated = recalculateAllContractsFromPayments(merged, currentPayments, false);
-      setLocalCache('contracts', enrichContractsWithCustomerLocations(recalculated, snapshot.customers));
+      setLocalCache('contracts', enrichContractsWithCustomerLocations(recalculated, snapshot.customers), { fromRemote: true, skipMirror: true });
     }
-    if (Array.isArray(snapshot.inventory)) setLocalCache('inventory', mergeRemoteWithPendingLocal('inventory', snapshot.inventory));
-    if (Array.isArray(snapshot.reps)) setLocalCache('reps', mergeRemoteWithPendingLocal('reps', snapshot.reps));
-    if (Array.isArray(snapshot.funds)) setLocalCache('funds', mergeRemoteWithPendingLocal('funds', snapshot.funds));
-    if (Array.isArray(snapshot.customerLists)) setLocalCache('customer_lists', mergeRemoteWithPendingLocal('customer_lists', snapshot.customerLists));
-    if (Array.isArray(snapshot.employees)) setLocalCache('employees', mergeRemoteWithPendingLocal('employees', snapshot.employees));
+    if (Array.isArray(snapshot.inventory)) setLocalCache('inventory', mergeRemoteWithPendingLocal('inventory', snapshot.inventory), { fromRemote: true, skipMirror: true });
+    if (Array.isArray(snapshot.reps)) setLocalCache('reps', mergeRemoteWithPendingLocal('reps', snapshot.reps), { fromRemote: true, skipMirror: true });
+    if (Array.isArray(snapshot.funds)) setLocalCache('funds', mergeRemoteWithPendingLocal('funds', snapshot.funds), { fromRemote: true, skipMirror: true });
+    if (Array.isArray(snapshot.customerLists)) setLocalCache('customer_lists', mergeRemoteWithPendingLocal('customer_lists', snapshot.customerLists), { fromRemote: true, skipMirror: true });
+    if (Array.isArray(snapshot.employees)) setLocalCache('employees', mergeRemoteWithPendingLocal('employees', snapshot.employees), { fromRemote: true, skipMirror: true });
 
     const incomingEmpTx = Array.isArray(snapshot.employeeTransactions)
       ? snapshot.employeeTransactions
       : (Array.isArray(snapshot.empTx) ? snapshot.empTx : null);
     if (incomingEmpTx) {
-      setLocalCache('employee_transactions', mergeRemoteWithPendingLocal('employee_transactions', incomingEmpTx));
+      setLocalCache('employee_transactions', mergeRemoteWithPendingLocal('employee_transactions', incomingEmpTx), { fromRemote: true, skipMirror: true });
     }
 
     const incomingFundTx = Array.isArray(snapshot.fundTransactions)
       ? snapshot.fundTransactions
       : (Array.isArray(snapshot.fundTx) ? snapshot.fundTx : null);
     if (incomingFundTx) {
-      setLocalCache('fund_transactions', mergeRemoteWithPendingLocal('fund_transactions', incomingFundTx));
+      setLocalCache('fund_transactions', mergeRemoteWithPendingLocal('fund_transactions', incomingFundTx), { fromRemote: true, skipMirror: true });
     }
     if (Array.isArray(snapshot.paymentConflicts)) {
       const realConflicts = snapshot.paymentConflicts.filter((c: any) => c.id !== '__appointments_sync_master__' && c.status !== 'appointment_sync_record' && c.contractId !== 'appointments_container');
-      setLocalCache('payment_conflicts', mergeRemoteWithPendingLocal('payment_conflicts', realConflicts));
+      setLocalCache('payment_conflicts', mergeRemoteWithPendingLocal('payment_conflicts', realConflicts), { fromRemote: true, skipMirror: true });
     }
     if (Array.isArray(snapshot.appointments)) {
       const mappedAppts = snapshot.appointments.map((r: any) => mapRow('appointments', r));
-      setLocalCache('appointments', mergeRemoteWithPendingLocal('appointments', mappedAppts));
+      setLocalCache('appointments', mergeRemoteWithPendingLocal('appointments', mappedAppts), { fromRemote: true, skipMirror: true });
     }
 
     if (incomingFundTx && Array.isArray(snapshot.payments)) {
@@ -1601,7 +1623,7 @@ export async function checkNativeBackgroundPulledSnapshot(force = false): Promis
 }
 
 /**
- * Loads snapshot from IndexedDB into localStorage safely without overwriting pending local modifications or fresher background pulls
+ * Loads snapshot from IndexedDB into localStorage safely without overwriting pending or fresher local modifications
  */
 export async function loadSnapshotFromIndexedDbIfAvailable(): Promise<boolean> {
   const appliedNativePull = await checkNativeBackgroundPulledSnapshot(false);
@@ -1609,7 +1631,11 @@ export async function loadSnapshotFromIndexedDbIfAvailable(): Promise<boolean> {
     typeof localStorage !== 'undefined'
       ? Number(localStorage.getItem('alkarrar_last_applied_pull_ts') || '0') || 0
       : 0;
-  const existingContractsCount = getLocalCache<any>('contracts').length;
+  const existingContracts = getLocalCache<any>('contracts');
+  const hasRealLocalContracts =
+    existingContracts.length > 2 ||
+    (existingContracts.length > 0 &&
+      existingContracts.some((c: any) => c?.id && c.id !== 'contract-1' && c.id !== 'contract-2'));
 
   if (typeof indexedDB === 'undefined') return appliedNativePull;
   try {
@@ -1636,15 +1662,16 @@ export async function loadSnapshotFromIndexedDbIfAvailable(): Promise<boolean> {
       Array.isArray(snapshot.contracts) &&
       snapshot.contracts.length > 2;
 
+    const lastLocalMutationTs = getLastLocalMutationTs();
+    const hasPendingQueue = getPendingQueueSync().some((a) => a && a.status !== 'synced');
+    const latestLocalActivityTs = Math.max(lastAppliedPullTs, lastAppliedPullTsInMemory, lastLocalMutationTs);
     const idbIsFresherOrLocalEmpty =
-      lastAppliedPullTs === 0 ||
-      lastAppliedPullTsInMemory === 0 ||
-      idbSnapshotTs > Math.max(lastAppliedPullTs, lastAppliedPullTsInMemory) ||
-      existingContractsCount === 0;
+      !hasRealLocalContracts ||
+      (!hasPendingQueue && latestLocalActivityTs > 0 && idbSnapshotTs > latestLocalActivityTs);
 
     if (snapshot && typeof snapshot === 'object' && snapshotHasRealContracts) {
       if (!idbIsFresherOrLocalEmpty) {
-        // Native/BackgroundRunner pull is newer or already hydrated; never overwrite it with older IndexedDB
+        // LocalStorage already has active/newer data or pending changes; never overwrite it with older IndexedDB snapshot
         if (appliedNativePull) {
           emitCacheToSubscribersImmediate();
         }
@@ -1652,36 +1679,36 @@ export async function loadSnapshotFromIndexedDbIfAvailable(): Promise<boolean> {
       }
 
       if (Array.isArray(snapshot.payments)) {
-        const merged = mergeRemoteWithPendingLocal('payments', snapshot.payments);
-        setLocalCache('payments', merged);
+        const merged = mergeRemoteWithPendingLocal('payments', snapshot.payments, { preserveAllLocal: true });
+        setLocalCache('payments', merged, { fromRemote: true, skipMirror: true });
       }
       if (Array.isArray(snapshot.customers)) {
-        setLocalCache('customers', mergeRemoteWithPendingLocal('customers', snapshot.customers));
+        setLocalCache('customers', mergeRemoteWithPendingLocal('customers', snapshot.customers, { preserveAllLocal: true }), { fromRemote: true, skipMirror: true });
       }
       if (Array.isArray(snapshot.contracts)) {
-        const merged = mergeRemoteWithPendingLocal('contracts', snapshot.contracts);
+        const merged = mergeRemoteWithPendingLocal('contracts', snapshot.contracts, { preserveAllLocal: true });
         const currentPayments = getLocalCache<any>('payments');
         const recalculated = recalculateAllContractsFromPayments(merged, currentPayments, false);
-        setLocalCache('contracts', enrichContractsWithCustomerLocations(recalculated, snapshot.customers));
+        setLocalCache('contracts', enrichContractsWithCustomerLocations(recalculated, snapshot.customers), { fromRemote: true, skipMirror: true });
       }
-      if (Array.isArray(snapshot.inventory) && snapshot.inventory.length > 0) setLocalCache('inventory', mergeRemoteWithPendingLocal('inventory', snapshot.inventory));
-      if (Array.isArray(snapshot.reps) && snapshot.reps.length > 0) setLocalCache('reps', mergeRemoteWithPendingLocal('reps', snapshot.reps));
-      if (Array.isArray(snapshot.funds) && snapshot.funds.length > 0) setLocalCache('funds', mergeRemoteWithPendingLocal('funds', snapshot.funds));
-      if (Array.isArray(snapshot.customerLists) && snapshot.customerLists.length > 0) setLocalCache('customer_lists', mergeRemoteWithPendingLocal('customer_lists', snapshot.customerLists));
-      if (Array.isArray(snapshot.employees) && snapshot.employees.length > 0) setLocalCache('employees', mergeRemoteWithPendingLocal('employees', snapshot.employees));
+      if (Array.isArray(snapshot.inventory) && snapshot.inventory.length > 0) setLocalCache('inventory', mergeRemoteWithPendingLocal('inventory', snapshot.inventory, { preserveAllLocal: true }), { fromRemote: true, skipMirror: true });
+      if (Array.isArray(snapshot.reps) && snapshot.reps.length > 0) setLocalCache('reps', mergeRemoteWithPendingLocal('reps', snapshot.reps, { preserveAllLocal: true }), { fromRemote: true, skipMirror: true });
+      if (Array.isArray(snapshot.funds) && snapshot.funds.length > 0) setLocalCache('funds', mergeRemoteWithPendingLocal('funds', snapshot.funds, { preserveAllLocal: true }), { fromRemote: true, skipMirror: true });
+      if (Array.isArray(snapshot.customerLists) && snapshot.customerLists.length > 0) setLocalCache('customer_lists', mergeRemoteWithPendingLocal('customer_lists', snapshot.customerLists, { preserveAllLocal: true }), { fromRemote: true, skipMirror: true });
+      if (Array.isArray(snapshot.employees) && snapshot.employees.length > 0) setLocalCache('employees', mergeRemoteWithPendingLocal('employees', snapshot.employees, { preserveAllLocal: true }), { fromRemote: true, skipMirror: true });
       const snapEmpTx = Array.isArray(snapshot.employeeTransactions)
         ? snapshot.employeeTransactions
         : (Array.isArray(snapshot.empTx) ? snapshot.empTx : null);
-      if (snapEmpTx) setLocalCache('employee_transactions', mergeRemoteWithPendingLocal('employee_transactions', snapEmpTx));
+      if (snapEmpTx) setLocalCache('employee_transactions', mergeRemoteWithPendingLocal('employee_transactions', snapEmpTx, { preserveAllLocal: true }), { fromRemote: true, skipMirror: true });
       const snapFundTx = Array.isArray(snapshot.fundTransactions)
         ? snapshot.fundTransactions
         : (Array.isArray(snapshot.fundTx) ? snapshot.fundTx : null);
-      if (snapFundTx) setLocalCache('fund_transactions', mergeRemoteWithPendingLocal('fund_transactions', snapFundTx));
+      if (snapFundTx) setLocalCache('fund_transactions', mergeRemoteWithPendingLocal('fund_transactions', snapFundTx, { preserveAllLocal: true }), { fromRemote: true, skipMirror: true });
       if (Array.isArray(snapshot.paymentConflicts)) {
         const realConflicts = snapshot.paymentConflicts.filter((c: any) => c.id !== '__appointments_sync_master__' && c.status !== 'appointment_sync_record' && c.contractId !== 'appointments_container');
-        setLocalCache('payment_conflicts', mergeRemoteWithPendingLocal('payment_conflicts', realConflicts));
+        setLocalCache('payment_conflicts', mergeRemoteWithPendingLocal('payment_conflicts', realConflicts, { preserveAllLocal: true }), { fromRemote: true, skipMirror: true });
       }
-      if (Array.isArray(snapshot.appointments)) setLocalCache('appointments', mergeRemoteWithPendingLocal('appointments', snapshot.appointments));
+      if (Array.isArray(snapshot.appointments)) setLocalCache('appointments', mergeRemoteWithPendingLocal('appointments', snapshot.appointments, { preserveAllLocal: true }), { fromRemote: true, skipMirror: true });
 
       if (idbSnapshotTs > lastAppliedPullTsInMemory) {
         lastAppliedPullTsInMemory = idbSnapshotTs;
@@ -1903,7 +1930,11 @@ if (typeof window !== 'undefined') {
   }, 100);
 }
 
-export function setLocalCache<T>(tableName: string, data: T[]) {
+export function setLocalCache<T>(
+  tableName: string,
+  data: T[],
+  options?: { fromRemote?: boolean; skipMirror?: boolean }
+) {
   try {
     let cleanData = data;
     if (Array.isArray(data) && tableName === 'contracts') {
@@ -1961,7 +1992,12 @@ export function setLocalCache<T>(tableName: string, data: T[]) {
     }
     localStorage.setItem(`sami_cache_${tableName}`, serialized);
     memoryTableCache.set(tableName, { raw: serialized, data: [...(cleanData as any[])] });
-    mirrorLocalSnapshotToIndexedDb(false);
+    if (!options?.fromRemote) {
+      markLocalMutationTimestamp();
+    }
+    if (!options?.skipMirror) {
+      mirrorLocalSnapshotToIndexedDb(false);
+    }
   } catch (e) {}
 }
 
@@ -1990,6 +2026,9 @@ export function updateLocalCacheItem<T extends { id: string }>(tableName: string
   if (tableName === 'payments' && item && item.id && (Number((item as any).amountPaid ?? (item as any).amount) <= 0 || String(item.id).startsWith('contract_') || String(item.id).startsWith('emp_') || String(item.id).startsWith('item_') || String(item.id).startsWith('fund_'))) {
     return;
   }
+  if (item && item.id) {
+    markRecentlyLocalEntity(String(item.id));
+  }
   const current = getLocalCache<T>(tableName);
   const idx = current.findIndex((x) => x.id === item.id);
   let updated: T[];
@@ -2015,6 +2054,7 @@ export function updateLocalCacheItem<T extends { id: string }>(tableName: string
 }
 
 export function removeLocalCacheItem<T extends { id: string }>(tableName: string, id: string) {
+  clearRecentlyLocalEntity(String(id));
   const current = getLocalCache<T>(tableName);
   const filtered = current.filter((x) => x.id !== id);
   setLocalCache(tableName, filtered);
@@ -2503,7 +2543,9 @@ async function saveToPostgres(endpoint: string, method: string = 'POST', data?: 
     }
 
     if (writeSucceeded && directActionId) {
-      if (docId && (rawTable === 'payments' || rawTable === 'contracts' || rawTable === 'appointments')) {
+      if (docId && rawTable) {
+        markRecentlyLocalEntity(String(docId));
+        markLocalMutationTimestamp();
         try {
           const cached = getLocalCache<any>(rawTable);
           let modified = false;
@@ -2514,7 +2556,7 @@ async function saveToPostgres(endpoint: string, method: string = 'POST', data?: 
               modified = true;
             }
           }
-          if (modified) setLocalCache(rawTable, cached);
+          if (modified) setLocalCache(rawTable, cached, { skipMirror: true });
         } catch (e) {}
       }
       await removeFromPendingQueue(directActionId).catch(() => {});
@@ -2701,11 +2743,11 @@ export async function reconcileAllLocalWithDatabase(options?: {
         // 1. Process payments first so incoming payments from other reps are saved
         if (Array.isArray(data.payments)) {
           const mergedPayments = mergeRemoteWithPendingLocal('payments', data.payments, { skipContractRecalc: true });
-          setLocalCache('payments', mergedPayments);
+          setLocalCache('payments', mergedPayments, { fromRemote: true, skipMirror: true });
         }
 
         if (Array.isArray(data.customers)) {
-          setLocalCache('customers', mergeRemoteWithPendingLocal('customers', data.customers));
+          setLocalCache('customers', mergeRemoteWithPendingLocal('customers', data.customers), { fromRemote: true, skipMirror: true });
         }
 
         // 2. Process contracts and recalculate totalPaid (الواصل) and remainingBalance (الباقي)
@@ -2714,37 +2756,37 @@ export async function reconcileAllLocalWithDatabase(options?: {
           const currentPayments = getLocalCache<any>('payments');
           const recalculated = recalculateAllContractsFromPayments(mergedContracts, currentPayments, false);
           const enriched = enrichContractsWithCustomerLocations(recalculated, data.customers);
-          setLocalCache('contracts', enriched);
+          setLocalCache('contracts', enriched, { fromRemote: true, skipMirror: true });
         } else {
           recalculateAllContractsFromPayments(undefined, undefined, true);
         }
         if (Array.isArray(data.inventory)) {
-          setLocalCache('inventory', mergeRemoteWithPendingLocal('inventory', data.inventory));
+          setLocalCache('inventory', mergeRemoteWithPendingLocal('inventory', data.inventory), { fromRemote: true, skipMirror: true });
         }
         if (Array.isArray(data.reps)) {
-          setLocalCache('reps', mergeRemoteWithPendingLocal('reps', data.reps));
+          setLocalCache('reps', mergeRemoteWithPendingLocal('reps', data.reps), { fromRemote: true, skipMirror: true });
         }
         if (Array.isArray(data.funds)) {
-          setLocalCache('funds', mergeRemoteWithPendingLocal('funds', data.funds));
+          setLocalCache('funds', mergeRemoteWithPendingLocal('funds', data.funds), { fromRemote: true, skipMirror: true });
         }
         if (Array.isArray(data.customerLists)) {
-          setLocalCache('customer_lists', mergeRemoteWithPendingLocal('customer_lists', data.customerLists));
+          setLocalCache('customer_lists', mergeRemoteWithPendingLocal('customer_lists', data.customerLists), { fromRemote: true, skipMirror: true });
         }
         if (Array.isArray(data.employees)) {
-          setLocalCache('employees', mergeRemoteWithPendingLocal('employees', data.employees));
+          setLocalCache('employees', mergeRemoteWithPendingLocal('employees', data.employees), { fromRemote: true, skipMirror: true });
         }
         if (Array.isArray(data.employeeTransactions)) {
-          setLocalCache('employee_transactions', mergeRemoteWithPendingLocal('employee_transactions', data.employeeTransactions));
+          setLocalCache('employee_transactions', mergeRemoteWithPendingLocal('employee_transactions', data.employeeTransactions), { fromRemote: true, skipMirror: true });
         }
         if (Array.isArray(data.fundTransactions)) {
-          setLocalCache('fund_transactions', mergeRemoteWithPendingLocal('fund_transactions', data.fundTransactions));
+          setLocalCache('fund_transactions', mergeRemoteWithPendingLocal('fund_transactions', data.fundTransactions), { fromRemote: true, skipMirror: true });
         }
         if (Array.isArray(data.paymentConflicts)) {
           const realConflicts = data.paymentConflicts.filter((c: any) => c.id !== '__appointments_sync_master__' && c.status !== 'appointment_sync_record' && c.contractId !== 'appointments_container');
-          setLocalCache('payment_conflicts', mergeRemoteWithPendingLocal('payment_conflicts', realConflicts));
+          setLocalCache('payment_conflicts', mergeRemoteWithPendingLocal('payment_conflicts', realConflicts), { fromRemote: true, skipMirror: true });
         }
         if (Array.isArray(data.appointments)) {
-          setLocalCache('appointments', mergeRemoteWithPendingLocal('appointments', data.appointments));
+          setLocalCache('appointments', mergeRemoteWithPendingLocal('appointments', data.appointments), { fromRemote: true, skipMirror: true });
         }
 
         if (Array.isArray(data.fundTransactions) && Array.isArray(data.payments)) {
@@ -2761,7 +2803,14 @@ export async function reconcileAllLocalWithDatabase(options?: {
         if (incomingSyncVersion !== null) {
           cachedServerSyncVersion = incomingSyncVersion;
         }
-        mirrorLocalSnapshotToIndexedDb(false);
+        const nowPullTs = Date.now();
+        lastAppliedPullTsInMemory = nowPullTs;
+        if (typeof localStorage !== 'undefined' && !isHeadlessBgWebView()) {
+          try {
+            localStorage.setItem('alkarrar_last_applied_pull_ts', String(nowPullTs));
+          } catch (e) {}
+        }
+        void mirrorLocalSnapshotToIndexedDb(true).catch(() => {});
         emitCacheToSubscribersImmediate();
         const cCount = data.contracts?.length || 0;
         const pCount = data.payments?.length || 0;
@@ -2934,7 +2983,13 @@ export async function verifyAndReconcileWithServer(): Promise<{
         .filter(Boolean)
     );
     const isGenuinelyUnsynced = (item: any) =>
-      Boolean(item && (item._unsynced === true || item._syncStatus === 'pending' || pendingIds.has(String(item.id))));
+      Boolean(
+        item &&
+        (item._unsynced === true ||
+          item._syncStatus === 'pending' ||
+          pendingIds.has(String(item.id)) ||
+          isWithinRecentLocalGraceWindow(String(item.id)))
+      );
 
     const missingContractSet = new Set<string>(resData.missingContractIds || []);
     const missingPaymentSet = new Set<string>(resData.missingPaymentIds || []);
@@ -3712,11 +3767,15 @@ export const addContractToDatabase = async (contract: any, quantityDeducted: num
     totalPaid: Number(contract.totalPaid) || 0,
     repName: contract.repName || '',
     createdAt: contract.createdAt || new Date().toISOString(),
+    _unsynced: true,
+    _syncStatus: 'pending',
   };
 
   unmarkRecordAsDeleted(id);
+  markRecentlyLocalEntity(id);
   updateLocalCacheItem('contracts', payload);
   resequenceLocalContractsCache(true);
+  void mirrorLocalSnapshotToIndexedDb(true).catch(() => {});
   const qPromise = addToPendingQueue('CREATE_CONTRACT', payload, { deferFlushMs: 450, skipIdleVerify: true, directOnlineAttempt: true });
   const savePromise = saveToPostgres('contracts', 'POST', payload, qPromise).then((savedRes) => {
     if (!savedRes && cleanName) {
@@ -3996,10 +4055,13 @@ export const recordPaymentInDatabase = async (arg1: any, arg2?: any, arg3?: any,
     longitude: pLng,
     ...(paymentRecord.locationAddress ? { locationAddress: paymentRecord.locationAddress } : {}),
     createdAt: paymentRecord.createdAt || new Date().toISOString(),
+    _unsynced: true,
+    _syncStatus: 'pending',
   };
 
   unmarkRecordAsDeleted(id);
   if (payload.contractId) unmarkRecordAsDeleted(payload.contractId);
+  markRecentlyLocalEntity(id);
   updateLocalCacheItem('payments', payload);
 
   // Instantly reflect installment in local funds and fund transactions authoritatively
@@ -4061,6 +4123,7 @@ export const recordPaymentInDatabase = async (arg1: any, arg2?: any, arg3?: any,
   }
 
   const payPromise = addToPendingQueue('CREATE_PAYMENT', payload, { deferFlushMs: 450, skipIdleVerify: true, directOnlineAttempt: true });
+  void mirrorLocalSnapshotToIndexedDb(true).catch(() => {});
   void saveToPostgres('payments', 'POST', payload, payPromise).catch(() => {});
 
   scheduleCacheEmit();
@@ -4584,8 +4647,11 @@ export const updateMultiplePaymentsDateInFirestore = updateMultiplePaymentsDateI
 export const addInventoryItemToDatabase = async (item: any, ..._rest: any[]) => {
   if (!item) return;
   const id = item.id || `item_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
-  const payload = { ...item, id };
+  const payload = { ...item, id, _unsynced: true, _syncStatus: 'pending' };
+  unmarkRecordAsDeleted(id);
+  markRecentlyLocalEntity(id);
   updateLocalCacheItem('inventory', payload);
+  void mirrorLocalSnapshotToIndexedDb(true).catch(() => {});
   const qPromise = addToPendingQueue('CREATE_INVENTORY', payload, { deferFlushMs: 450, skipIdleVerify: true, directOnlineAttempt: true });
   saveToPostgres('inventory', 'POST', payload, qPromise);
 };
@@ -4620,8 +4686,11 @@ export const deleteInventoryItemFromFirestore = deleteInventoryItemFromDatabase;
 export const addRepToDatabase = async (rep: any, ..._rest: any[]) => {
   if (!rep) return;
   const id = rep.id || `rep_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
-  const payload = { ...rep, id };
+  const payload = { ...rep, id, _unsynced: true, _syncStatus: 'pending' };
+  unmarkRecordAsDeleted(id);
+  markRecentlyLocalEntity(id);
   updateLocalCacheItem('reps', payload);
+  void mirrorLocalSnapshotToIndexedDb(true).catch(() => {});
   const qPromise = addToPendingQueue('CREATE_REP', payload, { deferFlushMs: 450, skipIdleVerify: true, directOnlineAttempt: true });
   saveToPostgres('reps', 'POST', payload, qPromise);
 };
@@ -4687,8 +4756,10 @@ export const addFundToDatabase = async (fund: any, ..._rest: any[]) => {
   const orderIndex = fund.orderIndex !== undefined ? Number(fund.orderIndex) : current.length;
   const initBal = Math.max(0, Number(fund.balance) || 0);
   const initTxId = `ft_init_${id}`;
-  const payload = { ...fund, id, balance: initBal, orderIndex, initTxId };
+  const payload = { ...fund, id, balance: initBal, orderIndex, initTxId, _unsynced: true, _syncStatus: 'pending' };
 
+  unmarkRecordAsDeleted(id);
+  markRecentlyLocalEntity(id);
   updateLocalCacheItem('funds', payload);
 
   const txObj =
@@ -4701,13 +4772,17 @@ export const addFundToDatabase = async (fund: any, ..._rest: any[]) => {
           note: 'رصيد افتتاحي للصندوق',
           repName: 'الإدارة',
           createdAt: new Date().toISOString(),
+          _unsynced: true,
+          _syncStatus: 'pending',
         }
       : null;
 
   if (txObj) {
+    markRecentlyLocalEntity(initTxId);
     updateLocalCacheItem('fund_transactions', txObj);
   }
 
+  void mirrorLocalSnapshotToIndexedDb(true).catch(() => {});
   emitCacheToSubscribersImmediate();
 
   const qPromise = addToPendingQueue('CREATE_FUND', payload, { deferFlushMs: 450, skipIdleVerify: true, directOnlineAttempt: true });
@@ -4842,9 +4917,12 @@ export const addCustomerListToDatabase = async (list: any, ..._rest: any[]) => {
   const current = getLocalCache<any>('customer_lists');
   const id = list.id || `list_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
   const orderIndex = list.orderIndex !== undefined ? Number(list.orderIndex) : current.length;
-  const payload = { ...list, id, orderIndex };
+  const payload = { ...list, id, orderIndex, _unsynced: true, _syncStatus: 'pending' };
+  unmarkRecordAsDeleted(id);
+  markRecentlyLocalEntity(id);
   updateLocalCacheItem('customer_lists', payload);
   resequenceLocalContractsCache(true);
+  void mirrorLocalSnapshotToIndexedDb(true).catch(() => {});
   const qPromise = addToPendingQueue('CREATE_CUSTOMER_LIST', payload, { deferFlushMs: 450, skipIdleVerify: true, directOnlineAttempt: true });
   saveToPostgres('customer-lists', 'POST', payload, qPromise);
 };
@@ -4935,7 +5013,11 @@ export const addDepositOrWithdrawalToFund = async (arg1: any, arg2?: any, arg3?:
     }
   } catch (e) {}
 
+  tx._unsynced = true;
+  tx._syncStatus = 'pending';
+  markRecentlyLocalEntity(tx.id);
   updateLocalCacheItem('fund_transactions', tx);
+  void mirrorLocalSnapshotToIndexedDb(true).catch(() => {});
   const qPromise = addToPendingQueue('CREATE_FUND_TRANSACTION', tx, { deferFlushMs: 450, skipIdleVerify: true, directOnlineAttempt: true });
   saveToPostgres('fund-transactions', 'POST', tx, qPromise);
 };
@@ -4976,7 +5058,11 @@ export const transferBetweenFunds = async (arg1: any, arg2?: any, arg3?: any, ar
     }
   } catch (e) {}
 
+  tx._unsynced = true;
+  tx._syncStatus = 'pending';
+  markRecentlyLocalEntity(tx.id);
   updateLocalCacheItem('fund_transactions', tx);
+  void mirrorLocalSnapshotToIndexedDb(true).catch(() => {});
   const qPromise = addToPendingQueue('CREATE_FUND_TRANSACTION', tx, { deferFlushMs: 450, skipIdleVerify: true, directOnlineAttempt: true });
   saveToPostgres('fund-transactions', 'POST', tx, qPromise);
 };
@@ -5054,8 +5140,11 @@ export const updateFundTransactionInFirestore = updateFundTransactionInDatabase;
 export const addEmployeeToDatabase = async (emp: any, ..._rest: any[]) => {
   if (!emp) return;
   const id = emp.id || `emp_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
-  const payload = { ...emp, id };
+  const payload = { ...emp, id, _unsynced: true, _syncStatus: 'pending' };
+  unmarkRecordAsDeleted(id);
+  markRecentlyLocalEntity(id);
   updateLocalCacheItem('employees', payload);
+  void mirrorLocalSnapshotToIndexedDb(true).catch(() => {});
   const qPromise = addToPendingQueue('CREATE_EMPLOYEE', payload, { deferFlushMs: 450, skipIdleVerify: true, directOnlineAttempt: true });
   saveToPostgres('employees', 'POST', payload, qPromise);
 };
@@ -5112,7 +5201,11 @@ export const processEmployeeDebtTransaction = async (arg1: any, arg2?: any, arg3
   }
 
   // Update local cache optimistically
+  tx._unsynced = true;
+  tx._syncStatus = 'pending';
+  markRecentlyLocalEntity(tx.id);
   updateLocalCacheItem('employee_transactions', tx);
+  void mirrorLocalSnapshotToIndexedDb(true).catch(() => {});
 
   const qPromise = addToPendingQueue('CREATE_EMPLOYEE_TRANSACTION', tx, { deferFlushMs: 450, skipIdleVerify: true, directOnlineAttempt: true });
   saveToPostgres('employee-transactions', 'POST', tx, qPromise);
@@ -5197,8 +5290,10 @@ export const cleanupLegacyCollectionsFromFirestore = cleanupLegacyCollectionsFro
 export const recordPaymentConflictInDatabase = async (conflict: any, ..._rest: any[]) => {
   if (!conflict) return;
   const id = conflict.id || `conflict_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
-  const payload = { ...conflict, id };
+  const payload = { ...conflict, id, _unsynced: true, _syncStatus: 'pending' };
+  markRecentlyLocalEntity(id);
   updateLocalCacheItem('payment_conflicts', payload);
+  void mirrorLocalSnapshotToIndexedDb(true).catch(() => {});
   const qPromise = addToPendingQueue('CREATE_PAYMENT_CONFLICT', payload, { deferFlushMs: 450, skipIdleVerify: true, directOnlineAttempt: true });
   saveToPostgres('payment-conflicts', 'POST', payload, qPromise);
 };
@@ -5316,32 +5411,32 @@ export async function forceRefreshAllDataFromPostgres(options?: { skipFlush?: bo
             if (activeServerIds.length > 0) pruneDeletedIds(activeServerIds);
 
             // Process payments first so payments from other reps are saved
-            if (Array.isArray(data.payments)) setLocalCache('payments', mergeRemoteWithPendingLocal('payments', data.payments, { skipContractRecalc: true }));
-            if (Array.isArray(data.customers)) setLocalCache('customers', mergeRemoteWithPendingLocal('customers', data.customers));
+            if (Array.isArray(data.payments)) setLocalCache('payments', mergeRemoteWithPendingLocal('payments', data.payments, { skipContractRecalc: true }), { fromRemote: true, skipMirror: true });
+            if (Array.isArray(data.customers)) setLocalCache('customers', mergeRemoteWithPendingLocal('customers', data.customers), { fromRemote: true, skipMirror: true });
             // Recalculate contracts with all payments
             if (Array.isArray(data.contracts)) {
               const mergedContracts = mergeRemoteWithPendingLocal('contracts', data.contracts);
               const currentPayments = getLocalCache<any>('payments');
               const recalculated = recalculateAllContractsFromPayments(mergedContracts, currentPayments, false);
               const enriched = enrichContractsWithCustomerLocations(recalculated, data.customers);
-              setLocalCache('contracts', enriched);
+              setLocalCache('contracts', enriched, { fromRemote: true, skipMirror: true });
             } else {
               recalculateAllContractsFromPayments(undefined, undefined, true);
             }
-            if (Array.isArray(data.inventory)) setLocalCache('inventory', mergeRemoteWithPendingLocal('inventory', data.inventory));
-            if (Array.isArray(data.reps)) setLocalCache('reps', mergeRemoteWithPendingLocal('reps', data.reps));
-            if (Array.isArray(data.funds)) setLocalCache('funds', mergeRemoteWithPendingLocal('funds', data.funds));
-            if (Array.isArray(data.customerLists)) setLocalCache('customer_lists', mergeRemoteWithPendingLocal('customer_lists', data.customerLists));
-            if (Array.isArray(data.employees)) setLocalCache('employees', mergeRemoteWithPendingLocal('employees', data.employees));
-            if (Array.isArray(data.employeeTransactions)) setLocalCache('employee_transactions', mergeRemoteWithPendingLocal('employee_transactions', data.employeeTransactions));
-            if (Array.isArray(data.fundTransactions)) setLocalCache('fund_transactions', mergeRemoteWithPendingLocal('fund_transactions', data.fundTransactions));
+            if (Array.isArray(data.inventory)) setLocalCache('inventory', mergeRemoteWithPendingLocal('inventory', data.inventory), { fromRemote: true, skipMirror: true });
+            if (Array.isArray(data.reps)) setLocalCache('reps', mergeRemoteWithPendingLocal('reps', data.reps), { fromRemote: true, skipMirror: true });
+            if (Array.isArray(data.funds)) setLocalCache('funds', mergeRemoteWithPendingLocal('funds', data.funds), { fromRemote: true, skipMirror: true });
+            if (Array.isArray(data.customerLists)) setLocalCache('customer_lists', mergeRemoteWithPendingLocal('customer_lists', data.customerLists), { fromRemote: true, skipMirror: true });
+            if (Array.isArray(data.employees)) setLocalCache('employees', mergeRemoteWithPendingLocal('employees', data.employees), { fromRemote: true, skipMirror: true });
+            if (Array.isArray(data.employeeTransactions)) setLocalCache('employee_transactions', mergeRemoteWithPendingLocal('employee_transactions', data.employeeTransactions), { fromRemote: true, skipMirror: true });
+            if (Array.isArray(data.fundTransactions)) setLocalCache('fund_transactions', mergeRemoteWithPendingLocal('fund_transactions', data.fundTransactions), { fromRemote: true, skipMirror: true });
             if (Array.isArray(data.paymentConflicts)) {
               const realConflicts = data.paymentConflicts.filter((c: any) => c.id !== '__appointments_sync_master__' && c.status !== 'appointment_sync_record' && c.contractId !== 'appointments_container');
-              setLocalCache('payment_conflicts', mergeRemoteWithPendingLocal('payment_conflicts', realConflicts));
+              setLocalCache('payment_conflicts', mergeRemoteWithPendingLocal('payment_conflicts', realConflicts), { fromRemote: true, skipMirror: true });
             }
             if (Array.isArray(data.appointments)) {
               const mapped = data.appointments.map((r: any) => mapRow('appointments', r));
-              setLocalCache('appointments', mergeRemoteWithPendingLocal('appointments', mapped));
+              setLocalCache('appointments', mergeRemoteWithPendingLocal('appointments', mapped), { fromRemote: true, skipMirror: true });
             }
             if (Array.isArray(data.fundTransactions) && Array.isArray(data.payments)) {
               setFundTxAuthoritative(true);
@@ -5352,7 +5447,14 @@ export async function forceRefreshAllDataFromPostgres(options?: { skipFlush?: bo
             if (Array.isArray(data.contracts) && Array.isArray(data.customers)) {
               void autoHealMismatchedCustomersOnServer(getLocalCache<any>('contracts'), getLocalCache<any>('customers'));
             }
-            mirrorLocalSnapshotToIndexedDb(false);
+            const nowPullTs = Date.now();
+            lastAppliedPullTsInMemory = nowPullTs;
+            if (typeof localStorage !== 'undefined' && !isHeadlessBgWebView()) {
+              try {
+                localStorage.setItem('alkarrar_last_applied_pull_ts', String(nowPullTs));
+              } catch (e) {}
+            }
+            void mirrorLocalSnapshotToIndexedDb(true).catch(() => {});
             emitCacheToSubscribersImmediate();
             return true;
           }
@@ -5405,7 +5507,7 @@ export async function forceRefreshAllDataFromPostgres(options?: { skipFlush?: bo
               if (table === 'contracts') {
                 merged = enrichContractsWithCustomerLocations(merged);
               }
-              setLocalCache(table, merged);
+              setLocalCache(table, merged, { fromRemote: true, skipMirror: true });
               fetchedTables.add(table);
               return true;
             }
@@ -5425,7 +5527,14 @@ export async function forceRefreshAllDataFromPostgres(options?: { skipFlush?: bo
         }
       }
       void autoHealMismatchedCustomersOnServer(getLocalCache<any>('contracts'), getLocalCache<any>('customers'));
-      mirrorLocalSnapshotToIndexedDb(false);
+      const nowPullTs = Date.now();
+      lastAppliedPullTsInMemory = nowPullTs;
+      if (typeof localStorage !== 'undefined' && !isHeadlessBgWebView()) {
+        try {
+          localStorage.setItem('alkarrar_last_applied_pull_ts', String(nowPullTs));
+        } catch (e) {}
+      }
+      void mirrorLocalSnapshotToIndexedDb(true).catch(() => {});
       emitCacheToSubscribersImmediate();
     } else {
       notifySubscribersRefresh();
@@ -5567,14 +5676,19 @@ export const fetchAppointmentsFromPostgres = async (): Promise<AppointmentRecord
 };
 
 export const saveAppointmentToPostgres = async (appt: any): Promise<AppointmentRecord> => {
-  const fullAppt: AppointmentRecord = {
+  const id = appt.id || `appt_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
+  const fullAppt: AppointmentRecord & { _unsynced?: boolean; _syncStatus?: string } = {
     ...appt,
-    id: appt.id || `appt_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
+    id,
     createdAt: appt.createdAt || new Date().toISOString(),
+    _unsynced: true,
+    _syncStatus: 'pending',
   };
 
+  unmarkRecordAsDeleted(id);
+  markRecentlyLocalEntity(id);
   updateLocalCacheItem('appointments', fullAppt);
-  mirrorLocalSnapshotToIndexedDb(false);
+  void mirrorLocalSnapshotToIndexedDb(true).catch(() => {});
   scheduleCacheEmit('appointments');
 
   const qPromise = addToPendingQueue('APPOINTMENT_CREATE', fullAppt, { deferFlushMs: 450, skipIdleVerify: true, directOnlineAttempt: true });

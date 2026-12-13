@@ -844,6 +844,111 @@ const deferredDirectPersistCallbacks = new Map<string, () => void>();
 const deferredDirectPersistTimers = new Map<string, any>();
 const inFlightDirectActionIds = new Map<string, number>();
 
+const RECENT_LOCAL_ENTITIES_KEY = 'sami_recent_local_entities_v1';
+const LAST_LOCAL_MUTATION_TS_KEY = 'alkarrar_last_local_mutation_ts';
+const RECENT_LOCAL_GRACE_MS = 90_000;
+const recentLocalEntityMap = new Map<string, number>();
+let lastLocalMutationTsInMemory = 0;
+
+export function markLocalMutationTimestamp(ts: number = Date.now()): void {
+  if (ts > lastLocalMutationTsInMemory) {
+    lastLocalMutationTsInMemory = ts;
+  }
+  try {
+    if (typeof localStorage !== 'undefined') {
+      const existing = Number(localStorage.getItem(LAST_LOCAL_MUTATION_TS_KEY) || '0') || 0;
+      if (ts > existing) {
+        localStorage.setItem(LAST_LOCAL_MUTATION_TS_KEY, String(ts));
+      }
+    }
+  } catch (e) {}
+}
+
+export function getLastLocalMutationTs(): number {
+  let stored = 0;
+  try {
+    if (typeof localStorage !== 'undefined') {
+      stored = Number(localStorage.getItem(LAST_LOCAL_MUTATION_TS_KEY) || '0') || 0;
+    }
+  } catch (e) {}
+  return Math.max(lastLocalMutationTsInMemory, stored);
+}
+
+function hydrateRecentLocalEntityMap(): void {
+  if (recentLocalEntityMap.size > 0) return;
+  try {
+    if (typeof localStorage === 'undefined') return;
+    const raw = localStorage.getItem(RECENT_LOCAL_ENTITIES_KEY);
+    if (!raw) return;
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object') {
+      const now = Date.now();
+      for (const [k, exp] of Object.entries(parsed)) {
+        const numExp = Number(exp) || 0;
+        if (k && numExp > now) {
+          recentLocalEntityMap.set(k, numExp);
+        }
+      }
+    }
+  } catch (e) {}
+}
+
+function persistRecentLocalEntityMap(): void {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    const now = Date.now();
+    const obj: Record<string, number> = {};
+    for (const [k, exp] of recentLocalEntityMap.entries()) {
+      if (exp > now) {
+        obj[k] = exp;
+      } else {
+        recentLocalEntityMap.delete(k);
+      }
+    }
+    localStorage.setItem(RECENT_LOCAL_ENTITIES_KEY, JSON.stringify(obj));
+  } catch (e) {}
+}
+
+export function markRecentlyLocalEntity(entityId: string, ttlMs: number = RECENT_LOCAL_GRACE_MS): void {
+  if (!entityId) return;
+  hydrateRecentLocalEntityMap();
+  const cleanId = String(entityId).trim();
+  if (!cleanId) return;
+  recentLocalEntityMap.set(cleanId, Date.now() + ttlMs);
+  persistRecentLocalEntityMap();
+}
+
+export function clearRecentlyLocalEntity(entityId: string): void {
+  if (!entityId) return;
+  hydrateRecentLocalEntityMap();
+  const cleanId = String(entityId).trim();
+  if (recentLocalEntityMap.delete(cleanId)) {
+    persistRecentLocalEntityMap();
+  }
+}
+
+export function isWithinRecentLocalGraceWindow(entityId: string): boolean {
+  if (!entityId) return false;
+  hydrateRecentLocalEntityMap();
+  const cleanId = String(entityId).trim();
+  const exp = recentLocalEntityMap.get(cleanId);
+  if (!exp) return false;
+  if (Date.now() <= exp) return true;
+  recentLocalEntityMap.delete(cleanId);
+  return false;
+}
+
+export function hasAnyInFlightDirectAction(): boolean {
+  if (inFlightDirectActionIds.size === 0) return false;
+  const now = Date.now();
+  for (const [, ts] of inFlightDirectActionIds.entries()) {
+    if (now - ts < DIRECT_INFLIGHT_WINDOW_MS) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function flushDeferredDirectPersistence(): void {
   if (deferredDirectPersistTimers.size === 0) return;
   const entries = Array.from(deferredDirectPersistTimers.entries());
@@ -991,6 +1096,12 @@ export async function addToPendingQueue(
     currentSyncQueue.push(action);
     localStorage.setItem(QUEUE_KEY, JSON.stringify(currentSyncQueue));
 
+    markLocalMutationTimestamp();
+    if (!type.startsWith('DELETE_') && !type.endsWith('_DELETE')) {
+      const entityId = typeof payload === 'string' ? payload : payload?.id;
+      if (entityId) markRecentlyLocalEntity(String(entityId));
+    }
+
     notifyQueueListeners(getVisiblePendingCount(currentSyncQueue));
   } catch (e) {
     console.warn('Fast local queue write notice:', e);
@@ -1082,11 +1193,19 @@ export async function removeFromPendingQueue(id: string): Promise<void> {
     markActionIdsAsPermanentlySynced([id]);
     let visibleCount = 0;
     let rawCount = 0;
+    let syncedEntityId = '';
+    let wasNonDelete = false;
     try {
       const raw = localStorage.getItem(QUEUE_KEY);
       if (raw) {
         const parsed = JSON.parse(raw);
         if (Array.isArray(parsed)) {
+          const targetItem = parsed.find((item: any) => item && item.id === id);
+          if (targetItem) {
+            const t = String(targetItem.type || '');
+            wasNonDelete = !t.startsWith('DELETE_') && !t.endsWith('_DELETE');
+            syncedEntityId = String(typeof targetItem.payload === 'string' ? targetItem.payload : (targetItem.payload?.id || ''));
+          }
           const updatedList = parsed.filter((item: any) => item && item.id !== id && !inMemorySyncedIds.has(item.id));
           localStorage.setItem(QUEUE_KEY, JSON.stringify(updatedList));
           rawCount = updatedList.filter((i: any) => i.status !== 'synced').length;
@@ -1095,6 +1214,11 @@ export async function removeFromPendingQueue(id: string): Promise<void> {
         }
       }
     } catch (e) {}
+
+    if (wasNonDelete && syncedEntityId) {
+      markRecentlyLocalEntity(syncedEntityId);
+      markLocalMutationTimestamp();
+    }
 
     if (rawCount === 0) {
       if (bgFlushTimer) {
@@ -1107,8 +1231,11 @@ export async function removeFromPendingQueue(id: string): Promise<void> {
       }
     }
 
+    // Ensure IndexedDB local snapshot stays current after REST write completion so cold hydration never sees an older snapshot
+    void mirrorLocalSnapshotToIndexedDb(true).catch(() => {});
+
     // Fast path: if this action completed via direct REST before secondary IDB/Preferences persistence ran
-    // and nothing else remains in the queue, skip redundant IndexedDB & native writes completely.
+    // and nothing else remains in the queue, skip redundant IndexedDB queue & native writes completely.
     if (wasDeferredBeforePersist && rawCount === 0 && (!lastNativeSyncSignature || lastNativeSyncSignature.endsWith('|[]'))) {
       return;
     }
@@ -1942,14 +2069,24 @@ export async function flushPendingQueue(): Promise<{ flushed: number; remaining:
 
       if (verifiedSyncedIds.length > 0) {
         console.log(`[Offline Sync Engine] Successfully synchronized & uploaded ${verifiedSyncedIds.length} records.`);
+        markLocalMutationTimestamp();
+        verifiedEntityIds.forEach((eid) => {
+          if (eid) markRecentlyLocalEntity(eid);
+        });
         const cacheKeysToClean = [
           'sami_offline_payments',
           'sami_cache_payments',
           'sami_cache_contracts',
           'sami_cache_appointments',
           'sami_cache_customers',
+          'sami_cache_inventory',
+          'sami_cache_reps',
+          'sami_cache_funds',
+          'sami_cache_customer_lists',
+          'sami_cache_employees',
           'sami_cache_fund_transactions',
           'sami_cache_employee_transactions',
+          'sami_cache_payment_conflicts',
         ];
         for (const cacheKey of cacheKeysToClean) {
           try {
@@ -1976,11 +2113,12 @@ export async function flushPendingQueue(): Promise<{ flushed: number; remaining:
         notifySyncSuccessListeners();
       }
 
-      // Mirror queue cleanup to IndexedDB & Native Android asynchronously via serialized chain
+      // Mirror queue cleanup & fresh local snapshot to IndexedDB & Native Android asynchronously via serialized chain
       void (async () => {
         try {
           if (verifiedSyncedIds.length > 0) {
             await deleteActionsFromIndexedDb(verifiedSyncedIds).catch(() => {});
+            await mirrorLocalSnapshotToIndexedDb(true).catch(() => {});
           }
           await syncQueueToIndexedDb(remainingQueue).catch(() => {});
           await syncToNativeAndroidAsync(remainingQueue, false).catch(() => {});

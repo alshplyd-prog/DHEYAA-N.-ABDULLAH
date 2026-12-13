@@ -176,7 +176,7 @@ import {
 } from './lib/postgresClient';
 
 import { universalApiFetch } from './lib/apiConfig';
-import { subscribeToQueueChange, getPendingQueue, getPendingQueueSync, getVisiblePendingCount, flushPendingQueue, scheduleIdleVerification, isUserActivelyTypingOrInputFocused } from './lib/offlineQueue';
+import { subscribeToQueueChange, getPendingQueue, getPendingQueueSync, getVisiblePendingCount, flushPendingQueue, scheduleIdleVerification, isUserActivelyTypingOrInputFocused, hasAnyInFlightDirectAction } from './lib/offlineQueue';
 import { hasDuplicateName, deduplicateEntitiesByName, normalizeEntityName } from './lib/nameHelpers';
 import { assignListOrderedRecordNumbers } from './lib/recordNumbers';
 import { normalizePin } from './lib/pinUtils';
@@ -611,6 +611,11 @@ export default function App() {
               } else {
                 setPendingCount((prev) => (prev === 0 ? prev : 0));
               }
+              if (hasAnyInFlightDirectAction()) {
+                for (let w = 0; w < 12 && hasAnyInFlightDirectAction(); w++) {
+                  await new Promise((r) => setTimeout(r, 150));
+                }
+              }
               if (!isUserActivelyTypingOrInputFocused()) {
                 await checkNativeBackgroundPulledSnapshot(false).catch(() => false);
                 const syncRes = await reconcileAllLocalWithDatabase({ force: false, skipFlush: true });
@@ -661,6 +666,17 @@ export default function App() {
         setPendingCount((prev) => (prev === 0 ? prev : 0));
       }
 
+      if (hasAnyInFlightDirectAction()) {
+        for (let w = 0; w < 15 && hasAnyInFlightDirectAction(); w++) {
+          await new Promise((r) => setTimeout(r, 150));
+        }
+        // Flush any fallback queue items if the direct online write failed
+        const afterQueue = getPendingQueueSync();
+        if (getVisiblePendingCount(afterQueue) > 0) {
+          await flushPendingQueue().catch(() => {});
+        }
+      }
+
       const now = Date.now();
       if (
         isUserActivelyTypingOrInputFocused() ||
@@ -674,7 +690,9 @@ export default function App() {
       setIsSyncing(true);
       try {
         await checkNativeBackgroundPulledSnapshot(false).catch(() => false);
-        await loadSnapshotFromIndexedDbIfAvailable().catch(() => {});
+        if (getLocalCache<any>('contracts').length <= 2) {
+          await loadSnapshotFromIndexedDbIfAvailable().catch(() => {});
+        }
         if (!isUserActivelyTypingOrInputFocused()) {
           const syncRes = await reconcileAllLocalWithDatabase({ force: false, skipFlush: true });
           if (syncRes?.success) setSyncError(false);
@@ -751,7 +769,10 @@ export default function App() {
           event.data.type === 'SYNC_COMPLETE')
       ) {
         if (event.data.type === 'BACKGROUND_DATA_UPDATED' && !isUserActivelyTypingOrInputFocused()) {
-          await loadSnapshotFromIndexedDbIfAvailable().catch(() => {});
+          await checkNativeBackgroundPulledSnapshot(false).catch(() => false);
+          if (getLocalCache<any>('contracts').length <= 2) {
+            await loadSnapshotFromIndexedDbIfAvailable().catch(() => {});
+          }
         }
         handleOnline();
       }

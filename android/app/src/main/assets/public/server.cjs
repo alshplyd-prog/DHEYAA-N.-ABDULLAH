@@ -10483,6 +10483,8 @@ async function startServer() {
                location_cleared_at=CASE WHEN EXCLUDED.latitude IS NOT NULL THEN NULL WHEN EXCLUDED.location_cleared_at IS NOT NULL THEN EXCLUDED.location_cleared_at ELSE sales.location_cleared_at END`,
             vals
           ).catch((err) => console.warn("Error upserting contract in sync:", err));
+          await executePg("DELETE FROM deleted_records WHERE record_id = $1", [payload.id]).catch(() => {
+          });
           if (!skipBalanceRecalc) {
             await upsertCustomerFromSaleInPg(contractObj).catch(() => {
             });
@@ -10865,6 +10867,8 @@ async function startServer() {
                longitude = COALESCE(EXCLUDED.longitude, payments.longitude)`,
             [saved.id, cId, cName, amt, amt, pDate, pNote, rName, resolvedFundId, cAt, isEd, pLat, pLng]
           ).catch((err) => console.warn("Error upserting payment in sync:", err));
+          await executePg("DELETE FROM deleted_records WHERE record_id = $1", [saved.id]).catch(() => {
+          });
           if (cId && pLat != null && pLng != null && !isNaN(pLat) && !isNaN(pLng) && pLat !== 0 && pLng !== 0) {
             await ensureLocationSchemaInPg();
             const nowIso = (/* @__PURE__ */ new Date()).toISOString();
@@ -12651,6 +12655,11 @@ async function startServer() {
                 updated_at = EXCLUDED.updated_at,
                 is_edited = EXCLUDED.is_edited
             `, [JSON.stringify(dedupedContractRows)]);
+            await executePg(
+              `DELETE FROM deleted_records WHERE record_id = ANY($1)`,
+              [dedupedContractRows.map((r) => r.id)]
+            ).catch(() => {
+            });
             if (newlyInsertedContracts.length > 0) {
               for (const row of newlyInsertedContracts.slice(0, 15)) {
                 pendingBatchContractNotifications.push(row);
