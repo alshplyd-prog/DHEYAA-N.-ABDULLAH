@@ -905,7 +905,7 @@ export const CustomerMapsModal: React.FC<CustomerMapsModalProps> = ({
     void refreshRepLocations();
     const timer = setInterval(() => {
       void refreshRepLocations();
-    }, 10000);
+    }, 60000);
     return () => clearInterval(timer);
   }, [isOpen, canViewRepsLocations, refreshRepLocations]);
 

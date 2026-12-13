@@ -357,6 +357,9 @@ export default function App() {
   const deferredSearchQuery = useDeferredValue(searchQuery);
   const [activeFilter, setActiveFilter] = useState<FilterStatus>('all');
   const [allCardsExpanded, setAllCardsExpanded] = useState<boolean>(false);
+  const [visibleCustomerLimit, setVisibleCustomerLimit] = useState<number>(40);
+  const loadMoreCustomersRef = useRef<HTMLDivElement | null>(null);
+  const tilePrecacheTimerRef = useRef<any>(null);
 
   // User's live/cached GPS location for nearest-customer ordering when entering Customers view
   const [userLocation, setUserLocation] = useState<{ lat: number; lng: number } | null>(() => {
@@ -760,7 +763,7 @@ export default function App() {
     // Run 5-day cycle for automatic cleanup of payments older than 1 year and periodic polling
     run5DayPruneAndPollingInspection(false).catch(() => {});
 
-    // Fast 5s outbound queue check when unsynced items are waiting (lightweight local-only check when empty)
+    // Outbound queue check when unsynced items are waiting (lightweight local-only check when empty)
     const fastPendingRetryInterval = setInterval(() => {
       if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
       if (typeof document !== 'undefined' && document.hidden) return;
@@ -778,9 +781,9 @@ export default function App() {
           })
           .catch(() => {});
       }
-    }, 5000);
+    }, 10000);
 
-    // Periodic heartbeat (every 15s) to check server version and auto-flush pending queue
+    // Periodic heartbeat (every 30s) to check server version and auto-flush pending queue
     const connectionHeartbeatInterval = setInterval(async () => {
       if (typeof navigator !== 'undefined' && navigator.onLine === false) {
         setSyncError(true);
@@ -841,7 +844,7 @@ export default function App() {
           setIsSyncing(false);
         }
       }
-    }, 15000);
+    }, 30000);
 
     let capAppStateHandle: any = null;
     let capPauseHandle: any = null;
@@ -1284,7 +1287,10 @@ export default function App() {
         setIsSyncing(false);
         setSyncError(false);
         if (list.length > 0) {
-          precacheMapTilesForLocations(list);
+          if (tilePrecacheTimerRef.current) clearTimeout(tilePrecacheTimerRef.current);
+          tilePrecacheTimerRef.current = setTimeout(() => {
+            precacheMapTilesForLocations(list);
+          }, 4000);
         }
       },
       (err) => {
@@ -3505,6 +3511,32 @@ export default function App() {
     [filteredContractEntries]
   );
 
+  const visibleContractEntries = useMemo(
+    () => filteredContractEntries.slice(0, visibleCustomerLimit),
+    [filteredContractEntries, visibleCustomerLimit]
+  );
+
+  useEffect(() => {
+    setVisibleCustomerLimit(40);
+  }, [activeTab, deferredSearchQuery, activeFilter, selectedListId]);
+
+  useEffect(() => {
+    if (activeTab !== 'customers') return;
+    if (visibleCustomerLimit >= filteredContractEntries.length) return;
+    const el = loadMoreCustomersRef.current;
+    if (!el || typeof IntersectionObserver === 'undefined') return;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((e) => e.isIntersecting)) {
+          setVisibleCustomerLimit((prev) => Math.min(filteredContractEntries.length, prev + 40));
+        }
+      },
+      { rootMargin: '300px' }
+    );
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [activeTab, visibleCustomerLimit, filteredContractEntries.length]);
+
   // Funds Management Handlers
   const handleAddFund = async (fund: Omit<CashFund, 'id'>) => {
     try {
@@ -5331,7 +5363,7 @@ export default function App() {
 
             {filteredContractEntries.length > 0 ? (
               <div className="space-y-3">
-                {filteredContractEntries.map(({ contract, distanceMeters }, index) => (
+                {visibleContractEntries.map(({ contract, distanceMeters }, index) => (
                   <ContractCard
                     key={contract.id}
                     contract={contract}
@@ -5357,6 +5389,21 @@ export default function App() {
                     onSettleExcess={handleSettleExcessPayment}
                   />
                 ))}
+                {visibleCustomerLimit < filteredContractEntries.length && (
+                  <div ref={loadMoreCustomersRef} className="pt-2 pb-4 flex justify-center">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setVisibleCustomerLimit((prev) => Math.min(filteredContractEntries.length, prev + 40))
+                      }
+                      className="px-4 py-2 rounded-xl text-xs font-extrabold bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800 hover:bg-indigo-100 dark:hover:bg-indigo-900/60 transition-colors cursor-pointer"
+                    >
+                      {isAr
+                        ? `عرض المزيد (${filteredContractEntries.length - visibleCustomerLimit} زبون متبقي)`
+                        : `Show more (${filteredContractEntries.length - visibleCustomerLimit} remaining)`}
+                    </button>
+                  </div>
+                )}
               </div>
             ) : (
               <EmptyState

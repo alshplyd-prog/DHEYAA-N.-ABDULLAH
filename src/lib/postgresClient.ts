@@ -332,6 +332,8 @@ const PROTECTED_EMPLOYEE_IDS = new Set([
   'rep-emp-rep_1787351361675_xp56x', 'rep-emp-rep_1787351151276_4k6lg'
 ]);
 
+let deletedIdsCache: { raw: string; set: Set<string> } | null = null;
+
 export function pruneDeletedIds(activeIds: string[]) {
   if (!Array.isArray(activeIds) || activeIds.length === 0) return;
   try {
@@ -342,7 +344,12 @@ export function pruneDeletedIds(activeIds: string[]) {
     const activeSet = new Set(activeIds.map(String));
     const filtered = arr.filter((id) => !activeSet.has(String(id)) && !PROTECTED_EMPLOYEE_IDS.has(String(id)));
     if (filtered.length !== arr.length) {
-      localStorage.setItem(DELETED_RECORD_IDS_KEY, JSON.stringify(filtered));
+      const nextRaw = JSON.stringify(filtered);
+      localStorage.setItem(DELETED_RECORD_IDS_KEY, nextRaw);
+      deletedIdsCache = {
+        raw: nextRaw,
+        set: new Set(filtered.filter((id) => Boolean(id) && !PROTECTED_EMPLOYEE_IDS.has(String(id))).map(String)),
+      };
     }
   } catch (e) {}
 }
@@ -351,12 +358,19 @@ export function getDeletedRecordIds(): Set<string> {
   try {
     const raw = localStorage.getItem(DELETED_RECORD_IDS_KEY);
     if (raw) {
+      if (deletedIdsCache && deletedIdsCache.raw === raw) {
+        return new Set(deletedIdsCache.set);
+      }
       const arr = JSON.parse(raw);
       if (Array.isArray(arr)) {
-        return new Set(
+        const set = new Set(
           arr.filter((id) => Boolean(id) && !PROTECTED_EMPLOYEE_IDS.has(String(id))).map(String)
         );
+        deletedIdsCache = { raw, set };
+        return new Set(set);
       }
+    } else {
+      deletedIdsCache = null;
     }
   } catch (e) {}
   return new Set();
@@ -408,7 +422,9 @@ export function unmarkRecordAsDeleted(id: string | string[]) {
     }
     if (changed) {
       const arr = Array.from(set);
-      localStorage.setItem(DELETED_RECORD_IDS_KEY, JSON.stringify(arr));
+      const nextRaw = JSON.stringify(arr);
+      localStorage.setItem(DELETED_RECORD_IDS_KEY, nextRaw);
+      deletedIdsCache = { raw: nextRaw, set: new Set(set) };
     }
   } catch (e) {}
 }
@@ -429,7 +445,9 @@ export function markRecordAsDeleted(id: string | string[], tableName?: string) {
     }
     if (changed) {
       const arr = Array.from(set).slice(-5000);
-      localStorage.setItem(DELETED_RECORD_IDS_KEY, JSON.stringify(arr));
+      const nextRaw = JSON.stringify(arr);
+      localStorage.setItem(DELETED_RECORD_IDS_KEY, nextRaw);
+      deletedIdsCache = { raw: nextRaw, set: new Set(arr) };
 
       // Instantly purge from client local memory & storage so deletions match 100% across devices
       if (tableName) {
@@ -513,7 +531,11 @@ export function compareEntitiesByOrder(a: any, b: any): number {
 }
 
 // Helper to merge fresh remote server data with pending offline modifications and preserve local cache
-function mergeRemoteWithPendingLocal<T extends { id?: string; name?: string }>(tableName: string, serverData: T[]): T[] {
+function mergeRemoteWithPendingLocal<T extends { id?: string; name?: string }>(
+  tableName: string,
+  serverData: T[],
+  options?: { skipContractRecalc?: boolean }
+): T[] {
   try {
     const hasServerData = Array.isArray(serverData);
     if (hasServerData && serverData.length > 0) {
@@ -790,12 +812,14 @@ function mergeRemoteWithPendingLocal<T extends { id?: string; name?: string }>(t
         if (dateB !== dateA) return dateB - dateA;
         return String(b.id || '').localeCompare(String(a.id || ''));
       });
-      // Proactively update contract balances with the newly merged payments (including those from other reps)
-      try {
-        setTimeout(() => {
-          recalculateAllContractsFromPayments(undefined, items, true);
-        }, 10);
-      } catch (e) {}
+      // Proactively update contract balances with newly merged payments unless caller recalculates right after
+      if (!options?.skipContractRecalc) {
+        try {
+          setTimeout(() => {
+            recalculateAllContractsFromPayments(undefined, items, true);
+          }, 10);
+        } catch (e) {}
+      }
       return items as unknown as T[];
     }
 
@@ -979,8 +1003,7 @@ export function recalculateAllContractsFromPayments(
 
     if (persistToCache && modifiedCount > 0) {
       try {
-        localStorage.setItem(`sami_cache_contracts`, JSON.stringify(enrichedContracts));
-        mirrorLocalSnapshotToIndexedDb(false);
+        setLocalCache('contracts', enrichedContracts);
       } catch (e) {}
     }
 
@@ -1245,11 +1268,17 @@ export function enrichContractsWithCustomerLocations(contractsList: any[], custo
   });
 }
 
+const memoryTableCache = new Map<string, { raw: string; data: any[] }>();
+
 // Local Cache Helpers to guarantee immediate persistence in Android APK & Offline Mode
 export function getLocalCache<T>(tableName: string): T[] {
   try {
     const raw = localStorage.getItem(`sami_cache_${tableName}`);
     if (raw !== null) {
+      const memEntry = memoryTableCache.get(tableName);
+      if (memEntry && memEntry.raw === raw) {
+        return [...memEntry.data] as T[];
+      }
       const parsed = JSON.parse(raw);
       if (Array.isArray(parsed)) {
         if (
@@ -1262,9 +1291,12 @@ export function getLocalCache<T>(tableName: string): T[] {
           tableName === 'employee_transactions' ||
           tableName === 'payment_conflicts'
         ) {
-          return parsed;
+          memoryTableCache.set(tableName, { raw, data: parsed });
+          return [...parsed] as T[];
         }
       }
+    } else {
+      memoryTableCache.delete(tableName);
     }
   } catch (e) {}
 
@@ -1281,9 +1313,11 @@ export function getLocalCache<T>(tableName: string): T[] {
 
   if (fallback.length > 0) {
     try {
-      localStorage.setItem(`sami_cache_${tableName}`, JSON.stringify(fallback));
+      const rawFallback = JSON.stringify(fallback);
+      localStorage.setItem(`sami_cache_${tableName}`, rawFallback);
+      memoryTableCache.set(tableName, { raw: rawFallback, data: fallback });
     } catch (e) {}
-    return fallback as T[];
+    return [...fallback] as T[];
   }
 
   return [];
@@ -1356,7 +1390,7 @@ export async function mirrorLocalSnapshotToIndexedDb(immediate = false): Promise
   if (mirrorDbDebounceTimer) clearTimeout(mirrorDbDebounceTimer);
   mirrorDbDebounceTimer = setTimeout(() => {
     performMirror().catch(() => {});
-  }, 1500);
+  }, 2500);
 }
 
 /**
@@ -1920,7 +1954,13 @@ export function setLocalCache<T>(tableName: string, data: T[]) {
       }
       cleanData = deduplicated;
     }
-    localStorage.setItem(`sami_cache_${tableName}`, JSON.stringify(cleanData));
+    const serialized = JSON.stringify(cleanData);
+    const prevMem = memoryTableCache.get(tableName);
+    if (prevMem && prevMem.raw === serialized) {
+      return;
+    }
+    localStorage.setItem(`sami_cache_${tableName}`, serialized);
+    memoryTableCache.set(tableName, { raw: serialized, data: [...(cleanData as any[])] });
     mirrorLocalSnapshotToIndexedDb(false);
   } catch (e) {}
 }
@@ -2660,7 +2700,7 @@ export async function reconcileAllLocalWithDatabase(options?: {
         // Apply authoritative datasets from server cleanly
         // 1. Process payments first so incoming payments from other reps are saved
         if (Array.isArray(data.payments)) {
-          const mergedPayments = mergeRemoteWithPendingLocal('payments', data.payments);
+          const mergedPayments = mergeRemoteWithPendingLocal('payments', data.payments, { skipContractRecalc: true });
           setLocalCache('payments', mergedPayments);
         }
 
@@ -2721,7 +2761,7 @@ export async function reconcileAllLocalWithDatabase(options?: {
         if (incomingSyncVersion !== null) {
           cachedServerSyncVersion = incomingSyncVersion;
         }
-        mirrorLocalSnapshotToIndexedDb(true);
+        mirrorLocalSnapshotToIndexedDb(false);
         emitCacheToSubscribersImmediate();
         const cCount = data.contracts?.length || 0;
         const pCount = data.payments?.length || 0;
@@ -3195,13 +3235,23 @@ function createSubscriber<T extends { id?: string }>(tableName: string, apiEndpo
 
     // 1. Immediately emit cached data or empty array if empty (Never inject dummy data on inspection)
     let lastEmittedJson = '';
+    let lastEmittedRef: T[] | null = null;
     const emitIfChanged = (data: T[]) => {
       if (isCancelled || !Array.isArray(data)) return;
+      if (lastEmittedRef === data) return;
       try {
+        const memEntry = memoryTableCache.get(tableName);
+        if (memEntry && memEntry.data === data && memEntry.raw === lastEmittedJson) {
+          lastEmittedRef = data;
+          return;
+        }
         const json = JSON.stringify(data);
         if (json !== lastEmittedJson) {
           lastEmittedJson = json;
+          lastEmittedRef = data;
           callback(data);
+        } else {
+          lastEmittedRef = data;
         }
       } catch (e) {
         callback(data);
@@ -5266,7 +5316,7 @@ export async function forceRefreshAllDataFromPostgres(options?: { skipFlush?: bo
             if (activeServerIds.length > 0) pruneDeletedIds(activeServerIds);
 
             // Process payments first so payments from other reps are saved
-            if (Array.isArray(data.payments)) setLocalCache('payments', mergeRemoteWithPendingLocal('payments', data.payments));
+            if (Array.isArray(data.payments)) setLocalCache('payments', mergeRemoteWithPendingLocal('payments', data.payments, { skipContractRecalc: true }));
             if (Array.isArray(data.customers)) setLocalCache('customers', mergeRemoteWithPendingLocal('customers', data.customers));
             // Recalculate contracts with all payments
             if (Array.isArray(data.contracts)) {
@@ -5302,7 +5352,7 @@ export async function forceRefreshAllDataFromPostgres(options?: { skipFlush?: bo
             if (Array.isArray(data.contracts) && Array.isArray(data.customers)) {
               void autoHealMismatchedCustomersOnServer(getLocalCache<any>('contracts'), getLocalCache<any>('customers'));
             }
-            mirrorLocalSnapshotToIndexedDb(true);
+            mirrorLocalSnapshotToIndexedDb(false);
             emitCacheToSubscribersImmediate();
             return true;
           }
@@ -5351,7 +5401,7 @@ export async function forceRefreshAllDataFromPostgres(options?: { skipFlush?: bo
                     )
                   : data;
               const mapped = filtered.map((row) => mapRow(table, row));
-              let merged = mergeRemoteWithPendingLocal(table, mapped);
+              let merged = mergeRemoteWithPendingLocal(table, mapped, table === 'payments' ? { skipContractRecalc: true } : undefined);
               if (table === 'contracts') {
                 merged = enrichContractsWithCustomerLocations(merged);
               }
@@ -5375,7 +5425,7 @@ export async function forceRefreshAllDataFromPostgres(options?: { skipFlush?: bo
         }
       }
       void autoHealMismatchedCustomersOnServer(getLocalCache<any>('contracts'), getLocalCache<any>('customers'));
-      mirrorLocalSnapshotToIndexedDb(true);
+      mirrorLocalSnapshotToIndexedDb(false);
       emitCacheToSubscribersImmediate();
     } else {
       notifySubscribersRefresh();
@@ -5410,6 +5460,12 @@ export const deleteAllCustomersAndPayments = async () => {
     localStorage.removeItem('alkarrar_cache_contracts');
     localStorage.removeItem('alkarrar_cache_payments');
     localStorage.removeItem(DELETED_RECORD_IDS_KEY);
+    memoryTableCache.delete('contracts');
+    memoryTableCache.delete('customers');
+    memoryTableCache.delete('payments');
+    memoryTableCache.delete('installment_contracts');
+    memoryTableCache.delete('payment_conflicts');
+    deletedIdsCache = null;
 
     // Delete from Postgres server API
     await fetchWithFallback('/api/contracts', { method: 'DELETE' }, 15000).catch(() => {});
@@ -5435,6 +5491,8 @@ export const deleteAllEmployees = async () => {
     localStorage.removeItem('alkarrar_employees');
     localStorage.removeItem('alkarrar_cache_employees');
     localStorage.removeItem('alkarrar_cache_employee_transactions');
+    memoryTableCache.delete('employees');
+    memoryTableCache.delete('employee_transactions');
 
     // 2. Clear any pending offline actions for employees
     await clearPendingActionsByFilter((a: any) =>

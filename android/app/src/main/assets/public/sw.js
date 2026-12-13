@@ -752,7 +752,6 @@ async function checkAndDispatchBackgroundNotifications(serverData, localSnapshot
   if (isFirstRun) {
     const allExistingIds = [];
     if (Array.isArray(serverData.contracts)) serverData.contracts.forEach((c) => c && c.id && allExistingIds.push(c.id));
-    if (Array.isArray(serverData.payments)) serverData.payments.forEach((p) => p && p.id && allExistingIds.push(p.id));
     if (Array.isArray(serverData.appointments)) serverData.appointments.forEach((a) => a && a.id && allExistingIds.push(a.id));
     if (Array.isArray(serverData.employeeTransactions)) serverData.employeeTransactions.forEach((t) => t && t.id && allExistingIds.push(t.id));
     if (Array.isArray(serverData.paymentConflicts)) serverData.paymentConflicts.forEach((c) => c && c.id && allExistingIds.push(`${c.id}_${c.status}`));
@@ -893,14 +892,7 @@ async function checkAndDispatchBackgroundNotifications(serverData, localSnapshot
     }
   }
 
-  // B. Installments / Payments notifications disabled per user preference
-  if (Array.isArray(serverData.payments)) {
-    for (const p of serverData.payments) {
-      if (p && p.id && !notifiedIds.has(p.id)) {
-        newNotifiedIds.push(p.id);
-      }
-    }
-  }
+  // B. Regular installment payment notifications are completely disabled (only conflicting payments in D remain active)
 
   // C. Appointments -> Anyone who has access to the customer list
   if (Array.isArray(serverData.appointments)) {

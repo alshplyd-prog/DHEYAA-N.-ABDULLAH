@@ -427,15 +427,24 @@ function notifySyncSuccessListeners() {
 
 const PERMANENTLY_SYNCED_KEY = 'sami_permanently_synced_action_ids';
 const inMemorySyncedIds = new Set<string>();
+let cachedPermSyncedRaw: string | null = null;
+let cachedPermSyncedSet: Set<string> = new Set();
+let cachedPermInMemSize = 0;
 
 export function getPermanentlySyncedIds(): Set<string> {
   try {
     const raw = localStorage.getItem(PERMANENTLY_SYNCED_KEY);
     if (!raw) return new Set(inMemorySyncedIds);
+    if (cachedPermSyncedRaw === raw && cachedPermInMemSize === inMemorySyncedIds.size) {
+      return new Set(cachedPermSyncedSet);
+    }
     const arr = JSON.parse(raw);
     const set = new Set<string>(Array.isArray(arr) ? arr : []);
     inMemorySyncedIds.forEach((id) => set.add(id));
-    return set;
+    cachedPermSyncedRaw = raw;
+    cachedPermSyncedSet = set;
+    cachedPermInMemSize = inMemorySyncedIds.size;
+    return new Set(set);
   } catch (e) {
     return new Set(inMemorySyncedIds);
   }
@@ -453,7 +462,12 @@ export function markActionIdsAsPermanentlySynced(ids: string[]): void {
     }
     const arr = Array.from(set);
     const trimmed = arr.length > 2000 ? arr.slice(arr.length - 2000) : arr;
-    localStorage.setItem(PERMANENTLY_SYNCED_KEY, JSON.stringify(trimmed));
+    const nextRaw = JSON.stringify(trimmed);
+    localStorage.setItem(PERMANENTLY_SYNCED_KEY, nextRaw);
+    cachedPermSyncedRaw = nextRaw;
+    cachedPermSyncedSet = new Set(trimmed);
+    inMemorySyncedIds.forEach((id) => cachedPermSyncedSet.add(id));
+    cachedPermInMemSize = inMemorySyncedIds.size;
   } catch (e) {}
 }
 
@@ -478,14 +492,36 @@ function isPoisonPillOrInvalidAction(item: any): boolean {
   return false;
 }
 
+let cachedQueueRaw: string | null = null;
+let cachedQueuePermRaw: string | null = null;
+let cachedQueueInMemSize = -1;
+let cachedQueueHasSyncing = false;
+let cachedQueueParsed: PendingAction[] = [];
+
 /**
  * Synchronously read pending actions from localStorage (used for rapid local state merging)
  */
 export function getPendingQueueSync(): PendingAction[] {
   try {
-    const permanentlySynced = getPermanentlySyncedIds();
     const local = localStorage.getItem(QUEUE_KEY);
-    const list = local ? JSON.parse(local) : [];
+    if (!local || local === '[]') {
+      cachedQueueRaw = local;
+      cachedQueueParsed = [];
+      cachedQueueHasSyncing = false;
+      return [];
+    }
+    const permRaw = localStorage.getItem(PERMANENTLY_SYNCED_KEY);
+    if (
+      !cachedQueueHasSyncing &&
+      local === cachedQueueRaw &&
+      permRaw === cachedQueuePermRaw &&
+      inMemorySyncedIds.size === cachedQueueInMemSize
+    ) {
+      return [...cachedQueueParsed];
+    }
+
+    const permanentlySynced = getPermanentlySyncedIds();
+    const list = JSON.parse(local);
     if (!Array.isArray(list)) return [];
     const now = Date.now();
     
@@ -503,19 +539,31 @@ export function getPendingQueueSync(): PendingAction[] {
       }
     }
 
-    return Array.from(entityMap.values())
+    let hasSyncing = false;
+    const result = Array.from(entityMap.values())
       .sort((a, b) => Number(a.timestamp || 0) - Number(b.timestamp || 0))
-      .map((item) => ({
-        id: item.id,
-        type: item.type,
-        payload: item.payload,
-        timestamp: Number(item.timestamp) || now,
-        status: (item.status === 'syncing' && item.lastAttemptAt && now - item.lastAttemptAt < 10000 ? 'syncing' : 'pending') as ActionStatus,
-        retryCount: Number(item.retryCount) || 0,
-        error: item.error || null,
-        syncedAt: item.syncedAt || null,
-        lastAttemptAt: item.lastAttemptAt || null,
-      }));
+      .map((item) => {
+        const isSyncingStatus = item.status === 'syncing' && item.lastAttemptAt && now - item.lastAttemptAt < 10000;
+        if (isSyncingStatus) hasSyncing = true;
+        return {
+          id: item.id,
+          type: item.type,
+          payload: item.payload,
+          timestamp: Number(item.timestamp) || now,
+          status: (isSyncingStatus ? 'syncing' : 'pending') as ActionStatus,
+          retryCount: Number(item.retryCount) || 0,
+          error: item.error || null,
+          syncedAt: item.syncedAt || null,
+          lastAttemptAt: item.lastAttemptAt || null,
+        };
+      });
+
+    cachedQueueRaw = local;
+    cachedQueuePermRaw = permRaw;
+    cachedQueueInMemSize = inMemorySyncedIds.size;
+    cachedQueueHasSyncing = hasSyncing;
+    cachedQueueParsed = result;
+    return [...result];
   } catch (e) {
     return [];
   }
@@ -688,6 +736,7 @@ export async function getPendingQueue(): Promise<PendingAction[]> {
  * Asynchronously synchronize pending actions to Native Android storage & SharedPreferences
  */
 let lastNativeSyncSignature = '';
+let lastNativeServerUrl = '';
 
 export async function syncToNativeAndroidAsync(queue: PendingAction[], triggerImmediateService = false): Promise<void> {
   if (typeof window === 'undefined') return;
@@ -732,16 +781,15 @@ export async function syncToNativeAndroidAsync(queue: PendingAction[], triggerIm
         }
       }
 
-      // 2. Multi-prefix Capacitor Preferences storage (only needed on Native APK where Java reads SharedPreferences)
+      // 2. Capacitor Preferences storage (only needed on Native APK where Java reads SharedPreferences)
       if (isNativeOrApkEnvironment()) {
         try {
           const prefPromises: Promise<any>[] = [
             Preferences.set({ key: QUEUE_KEY, value: jsonStr }).catch(() => {}),
             Preferences.set({ key: `CapacitorStorage.${QUEUE_KEY}`, value: jsonStr }).catch(() => {}),
-            Preferences.set({ key: `CapacitorPreferences.${QUEUE_KEY}`, value: jsonStr }).catch(() => {}),
-            Preferences.set({ key: `_cap_${QUEUE_KEY}`, value: jsonStr }).catch(() => {}),
           ];
-          if (serverUrl) {
+          if (serverUrl && serverUrl !== lastNativeServerUrl) {
+            lastNativeServerUrl = serverUrl;
             prefPromises.push(Preferences.set({ key: 'alkarrar_backend_server_url', value: serverUrl }).catch(() => {}));
             prefPromises.push(Preferences.set({ key: 'CapacitorStorage.alkarrar_backend_server_url', value: serverUrl }).catch(() => {}));
           }
@@ -788,12 +836,25 @@ function notifyServiceWorker(msgType: string = 'QUEUE_UPDATED') {
   }
 }
 
-let addToQueueMutex: Promise<any> = Promise.resolve();
 let bgFlushTimer: any = null;
 let bgFlushScheduledAt = 0;
 let bgPersistTimer: any = null;
 let inFlightRetryTimer: any = null;
+const deferredDirectPersistCallbacks = new Map<string, () => void>();
+const deferredDirectPersistTimers = new Map<string, any>();
 const inFlightDirectActionIds = new Map<string, number>();
+
+export function flushDeferredDirectPersistence(): void {
+  if (deferredDirectPersistTimers.size === 0) return;
+  const entries = Array.from(deferredDirectPersistTimers.entries());
+  for (const [actionId, timerId] of entries) {
+    clearTimeout(timerId);
+    deferredDirectPersistTimers.delete(actionId);
+    const run = deferredDirectPersistCallbacks.get(actionId);
+    deferredDirectPersistCallbacks.delete(actionId);
+    if (run) run();
+  }
+}
 
 export function markActionInFlightDirect(id: string): void {
   if (id) inFlightDirectActionIds.set(id, Date.now());
@@ -935,8 +996,12 @@ export async function addToPendingQueue(
     console.warn('Fast local queue write notice:', e);
   }
 
-  // 2. Persist to IndexedDB & sync to native Android asynchronously (serialized via queuePersistChain)
-  setTimeout(async () => {
+  // 2. Persist to IndexedDB & sync to native Android asynchronously.
+  // For direct online saves while connected, defer heavy secondary IDB/Preferences writes by 650ms
+  // so fast REST completion (<400ms) skips double IDB + Preferences thrashing completely while keeping localStorage synchronous.
+  const persistSecondaryDurability = async () => {
+    deferredDirectPersistTimers.delete(action.id);
+    deferredDirectPersistCallbacks.delete(action.id);
     try {
       const permanentlySynced = getPermanentlySyncedIds();
       if (inMemorySyncedIds.has(action.id) || permanentlySynced.has(action.id)) {
@@ -956,7 +1021,21 @@ export async function addToPendingQueue(
     } catch (persistErr) {
       console.warn('Background persistence notice:', persistErr);
     }
-  }, 0);
+  };
+
+  if (options?.directOnlineAttempt && isOnline) {
+    deferredDirectPersistCallbacks.set(action.id, () => {
+      void persistSecondaryDurability();
+    });
+    const deferTimer = setTimeout(() => {
+      void persistSecondaryDurability();
+    }, 650);
+    deferredDirectPersistTimers.set(action.id, deferTimer);
+  } else {
+    setTimeout(() => {
+      void persistSecondaryDurability();
+    }, 0);
+  }
 
   // 3. Schedule fast background batch flush ONLY when offline or when there is no active direct REST attempt
   // (When directOnlineAttempt is active, saveToPostgres handles direct upload & triggers flushPendingQueue in 60ms on failure)
@@ -991,6 +1070,13 @@ export async function addToPendingQueue(
  */
 export async function removeFromPendingQueue(id: string): Promise<void> {
   try {
+    const wasDeferredBeforePersist = deferredDirectPersistTimers.has(id);
+    if (wasDeferredBeforePersist) {
+      clearTimeout(deferredDirectPersistTimers.get(id));
+      deferredDirectPersistTimers.delete(id);
+      deferredDirectPersistCallbacks.delete(id);
+    }
+
     inMemorySyncedIds.add(id);
     inFlightDirectActionIds.delete(id);
     markActionIdsAsPermanentlySynced([id]);
@@ -1019,6 +1105,12 @@ export async function removeFromPendingQueue(id: string): Promise<void> {
         clearTimeout(idleVerificationTimer);
         idleVerificationTimer = null;
       }
+    }
+
+    // Fast path: if this action completed via direct REST before secondary IDB/Preferences persistence ran
+    // and nothing else remains in the queue, skip redundant IndexedDB & native writes completely.
+    if (wasDeferredBeforePersist && rawCount === 0 && (!lastNativeSyncSignature || lastNativeSyncSignature.endsWith('|[]'))) {
+      return;
     }
 
     // Mirror removals to IndexedDB & native Android cleanly via serialized persistence chain
@@ -2589,6 +2681,8 @@ export function initBackgroundSync(syncCallback?: () => Promise<void>) {
       App.addListener('appStateChange', async (state) => {
         try {
           if (!state.isActive) {
+            // Flush any deferred secondary IDB/Preferences writes before entering background
+            flushDeferredDirectPersistence();
             // Immediate non-blocking exit beacon & service worker notification
             sendBeaconOnExit();
             notifyServiceWorker();
@@ -2655,8 +2749,12 @@ export function initBackgroundSync(syncCallback?: () => Promise<void>) {
       }).catch(() => {});
     }
 
-    // 3. Setup Lightweight Periodic Sync Check (every 15s when active)
-    const SYNC_INTERVAL_MS = 15 * 1000;
+    if (typeof window !== 'undefined') {
+      window.addEventListener('pagehide', flushDeferredDirectPersistence);
+    }
+
+    // 3. Setup Lightweight Periodic Sync Check (every 30s when active)
+    const SYNC_INTERVAL_MS = 30 * 1000;
     setInterval(async () => {
       if (typeof document !== 'undefined' && document.hidden) return;
       const queue = getPendingQueueSync();
@@ -2680,7 +2778,7 @@ export function initBackgroundSync(syncCallback?: () => Promise<void>) {
             hasNewNativePull = true;
           }
         }
-        if (!hasNewNativePull) {
+        if (!hasNewNativePull && isNativeOrApkEnvironment()) {
           const { value: prefTs } = await Preferences.get({ key: 'alkarrar_background_pulled_at' }).catch(() => ({ value: null }));
           const prefTsNum = Number(prefTs || 0) || 0;
           if (prefTsNum > 0 && prefTsNum > lastAppliedInMem) {

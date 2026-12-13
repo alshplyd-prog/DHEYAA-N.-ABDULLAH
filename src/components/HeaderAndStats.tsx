@@ -254,7 +254,7 @@ export const HeaderAndStats: React.FC<HeaderAndStatsProps> = ({
         await showBrowserNotification(
           isAr ? 'الكرار للتقسيط' : 'Al-Karrar Installments',
           isAr
-            ? 'تم تفعيل الإشعارات الخارجية على جهازك بنجاح! ستصلك تنبيهات المبيعات والمواعيد والتسديدات.'
+            ? 'تم تفعيل الإشعارات الخارجية على جهازك بنجاح! ستصلك تنبيهات المبيعات والمواعيد وتعارضات الدفعات.'
             : 'External device notifications enabled successfully!',
           { tag: `enable_notif_${Date.now()}` }
         );
@@ -511,26 +511,39 @@ export const HeaderAndStats: React.FC<HeaderAndStatsProps> = ({
     const listMap = new Map(customerLists.map((l) => [l.id, l.name]));
     const items: AppNotificationItem[] = [];
 
-    const isAddedByMe = (creatorName?: string) => {
-      const cleanCreator = (creatorName || '').trim().toLowerCase();
-      const isAdminCreator =
-        !cleanCreator ||
-        cleanCreator === 'admin' ||
-        cleanCreator === 'مدير' ||
-        cleanCreator === 'المسؤول' ||
-        cleanCreator === 'مدير النظام';
+    const normAr = (s?: string) =>
+      String(s || '').trim().toLowerCase().replace(/[إأآ]/g, 'ا').replace(/ة/g, 'ه').replace(/ى/g, 'ي');
 
-      if (!currentRep || currentRep.role === 'admin') {
-        if (isAdminCreator) return true;
-        if (currentRep && cleanCreator === currentRep.name.trim().toLowerCase()) return true;
-        return false;
-      }
+    // Pre-index contracts and payments in O(C + P) instead of O(C * P) nested .filter()/.find() scans
+    const contractById = new Map<string, InstallmentContract>();
+    const contractByNormName = new Map<string, InstallmentContract>();
+    for (const c of contracts) {
+      if (!c) continue;
+      if (c.id) contractById.set(c.id, c);
+      const nk = c.customerName ? c.customerName.trim().toLowerCase() : '';
+      if (nk && !contractByNormName.has(nk)) contractByNormName.set(nk, c);
+    }
 
-      if (cleanCreator === currentRep.name.trim().toLowerCase()) {
-        return true;
+    const paymentsByContractId = new Map<string, PaymentRecord[]>();
+    const paymentsByCustomerName = new Map<string, PaymentRecord[]>();
+    for (const p of payments) {
+      if (!p) continue;
+      if (p.contractId) {
+        let arr = paymentsByContractId.get(p.contractId);
+        if (!arr) {
+          arr = [];
+          paymentsByContractId.set(p.contractId, arr);
+        }
+        arr.push(p);
+      } else if (p.customerName) {
+        let arr = paymentsByCustomerName.get(p.customerName);
+        if (!arr) {
+          arr = [];
+          paymentsByCustomerName.set(p.customerName, arr);
+        }
+        arr.push(p);
       }
-      return false;
-    };
+    }
 
     // Strict list permission checker: anyone who can access a list sees every notification related to it
     const isRepAllowedList = (listId?: string | null, listName?: string | null): boolean => {
@@ -569,8 +582,6 @@ export const HeaderAndStats: React.FC<HeaderAndStatsProps> = ({
 
     // 2. Alert for employee debt (loan) or return debt (repay):
     // STRICTLY only show to the account owner (employee/rep himself)
-    const normAr = (s?: string) =>
-      String(s || '').trim().toLowerCase().replace(/[إأآ]/g, 'ا').replace(/ة/g, 'ه').replace(/ى/g, 'ي');
     const empMap = new Map(employees.map((e) => [e.id, e]));
     employeeTransactions.forEach((tx) => {
       const displayTxRepName =
@@ -616,11 +627,9 @@ export const HeaderAndStats: React.FC<HeaderAndStatsProps> = ({
 
     // 3. Payment Conflicts Alerts: shown to everyone opening the list ("والباقي لكل واحد فاتح القائمه")
     paymentConflicts.forEach((conflict) => {
-      const targetContract = contracts.find((con) =>
-        conflict.contractId
-          ? con.id === conflict.contractId
-          : Boolean(conflict.customerName && con.customerName && con.customerName.trim().toLowerCase() === conflict.customerName.trim().toLowerCase())
-      );
+      const targetContract = conflict.contractId
+        ? contractById.get(conflict.contractId)
+        : (conflict.customerName ? contractByNormName.get(conflict.customerName.trim().toLowerCase()) : undefined);
       const conflictListId = resolveEffectiveListId(conflict, contracts, customerLists);
       const conflictListName = (conflict as any).listName || targetContract?.listName;
       const isMyConflict = Boolean(currentRep && conflict.repName === currentRep.name);
@@ -666,47 +675,59 @@ export const HeaderAndStats: React.FC<HeaderAndStatsProps> = ({
       }
     });
 
-    // 4. Excess Payments Alerts (where remaining balance is 0 but recorded sum is excess)
+    // 4. Excess / Conflicting Payments Alerts (where recorded total exceeds contract net balance)
     contracts.forEach((c) => {
-      const contractPayments = payments.filter((p) => p.contractId === c.id || p.customerName === c.customerName);
-      if (contractPayments.length === 0) return;
+      const byId = paymentsByContractId.get(c.id);
+      const byName = c.customerName ? paymentsByCustomerName.get(c.customerName) : undefined;
+      if (!byId && !byName) return;
 
       const expectedInstallmentTotal = Math.max(0, (c.totalPrice || 0) - (c.advancePayment || 0));
-      const totalPaidPayments = contractPayments.reduce((sum, p) => sum + (Number(p.amountPaid) || 0), 0);
+      if (expectedInstallmentTotal <= 0) return;
+
+      let totalPaidPayments = 0;
+      let lastPayment: PaymentRecord | null = null;
+      let lastPaymentMs = -Infinity;
+
+      const processGroup = (arr?: PaymentRecord[]) => {
+        if (!arr) return;
+        for (const p of arr) {
+          totalPaidPayments += Number(p.amountPaid) || 0;
+          const tMs = p.paymentDate ? Date.parse(p.paymentDate) : 0;
+          if (!lastPayment || tMs > lastPaymentMs) {
+            lastPaymentMs = tMs;
+            lastPayment = p;
+          }
+        }
+      };
+      processGroup(byId);
+      processGroup(byName);
 
       const excessAmount = totalPaidPayments - expectedInstallmentTotal;
-
-      if (excessAmount > 0 && expectedInstallmentTotal > 0) {
-        const sortedPayments = [...contractPayments].sort(
-          (a, b) => new Date(b.paymentDate).getTime() - new Date(a.paymentDate).getTime()
-        );
-        const lastPayment = sortedPayments[0];
-        if (!lastPayment) return;
-
-        const otherPaymentsSum = totalPaidPayments - (Number(lastPayment.amountPaid) || 0);
+      if (excessAmount > 0 && lastPayment) {
+        const lp: PaymentRecord = lastPayment;
+        const otherPaymentsSum = totalPaidPayments - (Number(lp.amountPaid) || 0);
         const neededToZero = Math.max(0, expectedInstallmentTotal - otherPaymentsSum);
+        const repNameOfPayment = lp.repName || c.repName || (isAr ? 'المندوب' : 'Rep');
 
-        const repNameOfPayment = lastPayment.repName || c.repName || (isAr ? 'المندوب' : 'Rep');
-
-        const isMyContract = Boolean(currentRep && (c.repName === currentRep.name || lastPayment.repName === currentRep.name));
+        const isMyContract = Boolean(currentRep && (c.repName === currentRep.name || lp.repName === currentRep.name));
         const cListId = resolveEffectiveListId(c, undefined, customerLists);
         const hasAccess = isMyContract || isRepAllowedList(cListId, c.listName);
 
         if (hasAccess) {
           items.push({
-            id: `excess-payment-${c.id}-${lastPayment.id}`,
+            id: `excess-payment-${c.id}-${lp.id}`,
             type: 'excess_payment',
             title: isAr ? 'تنبيه: دفعة زائدة (الباقي 0)' : 'Alert: Excess Payment (Remaining 0)',
             message: isAr
               ? `الزبون "${c.customerName}" لديه دفعة زائدة بقيمة (${Number(excessAmount).toLocaleString('en-US')} د.ع). سجلها المندوب "${repNameOfPayment}". يرجى تسوية الدفعة لحذف الفائض (${Number(excessAmount).toLocaleString('en-US')} د.ع) وتصفير الحساب أو تعديلها.`
               : `Customer "${c.customerName}" has an excess payment of ${Number(excessAmount).toLocaleString('en-US')} IQD recorded by "${repNameOfPayment}". Please settle or edit this payment.`,
-            timestamp: lastPayment.createdAt || lastPayment.paymentDate || new Date().toISOString(),
-            dateObj: new Date(lastPayment.createdAt || lastPayment.paymentDate || Date.now()),
+            timestamp: lp.createdAt || lp.paymentDate || new Date().toISOString(),
+            dateObj: new Date(lp.createdAt || lp.paymentDate || Date.now()),
             customerName: c.customerName,
             contractId: c.id,
             repName: repNameOfPayment,
             amount: excessAmount,
-            paymentRecord: lastPayment,
+            paymentRecord: lp,
             contractRecord: c,
             neededAmount: neededToZero,
             expectedTotal: expectedInstallmentTotal,
@@ -716,13 +737,14 @@ export const HeaderAndStats: React.FC<HeaderAndStatsProps> = ({
       }
     });
 
-    // 4. Appointments due alerts (المواعيد المستحقة والتنبيهات: الأسبوعي والشهري دائمي، والمخصص يحذف بعد 3 أيام، وإذا الباقي 0 يحذف أي نوع)
+    // 5. Appointments due alerts
     if (appointments && appointments.length > 0) {
       const now = new Date();
 
       appointments.forEach((app) => {
-        // Check if representative has access to this appointment's contract/list
-        const matchedApptContract = contracts.find((c) => c.id === app.contractId || (app.customerName && c.customerName.trim().toLowerCase() === app.customerName.trim().toLowerCase()));
+        const matchedApptContract = app.contractId
+          ? contractById.get(app.contractId)
+          : (app.customerName ? contractByNormName.get(app.customerName.trim().toLowerCase()) : undefined);
         const apptListId = resolveEffectiveListId(app, contracts, customerLists);
         const apptListName = app.listName || matchedApptContract?.listName;
         const hasListAccess = isRepAllowedList(apptListId, apptListName);
@@ -747,7 +769,6 @@ export const HeaderAndStats: React.FC<HeaderAndStatsProps> = ({
       });
     }
 
-    // Filter out notifications older than 3 days (3 * 24 * 60 * 60 * 1000 ms), but keep all active pending conflicts & excess payments & due appointments
     const threeDaysMs = 3 * 24 * 60 * 60 * 1000;
     const nowMs = Date.now();
     const recentItems = items.filter((item) => {
@@ -786,10 +807,18 @@ export const HeaderAndStats: React.FC<HeaderAndStatsProps> = ({
 
   const listCounts = useMemo(() => {
     const counts: Record<string, number> = {};
+    const nameToListId = new Map<string, string>();
     for (const list of customerLists) {
-      counts[list.id] = customerBoxContracts.filter(
-        (c) => c.listId === list.id || (c.listName && c.listName.trim() === list.name.trim())
-      ).length;
+      counts[list.id] = 0;
+      if (list.name) nameToListId.set(list.name.trim(), list.id);
+    }
+    for (const c of customerBoxContracts) {
+      if (c.listId && Object.prototype.hasOwnProperty.call(counts, c.listId)) {
+        counts[c.listId]++;
+      } else if (c.listName) {
+        const lid = nameToListId.get(c.listName.trim());
+        if (lid) counts[lid]++;
+      }
     }
     return counts;
   }, [customerBoxContracts, customerLists]);

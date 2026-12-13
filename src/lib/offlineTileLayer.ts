@@ -98,13 +98,26 @@ export class OfflineTileLayer extends L.TileLayer {
   }
 }
 
+let lastTilePrecacheAt = 0;
+let isTilePrecacheRunning = false;
+const TILE_PRECACHE_COOLDOWN_MS = 30 * 60 * 1000;
+
 /**
- * Pre-cache map tiles for Iraq / Baghdad and all pinned customer locations in the background.
+ * Pre-cache map tiles for Iraq / Baghdad and pinned customer locations in the background (throttled every 30 min).
  */
 export async function precacheMapTilesForLocations(
   locations: Array<{ latitude?: number | null; longitude?: number | null }>
 ) {
   if (typeof window === 'undefined' || !('caches' in window)) return;
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+
+  const now = Date.now();
+  if (isTilePrecacheRunning || (lastTilePrecacheAt > 0 && now - lastTilePrecacheAt < TILE_PRECACHE_COOLDOWN_MS)) {
+    return;
+  }
+
+  isTilePrecacheRunning = true;
+  lastTilePrecacheAt = now;
 
   try {
     const cache = await caches.open(MAP_TILES_CACHE);
@@ -112,19 +125,20 @@ export async function precacheMapTilesForLocations(
       { lat: 33.3152, lng: 44.3661 }, // Baghdad / Iraq center
     ];
 
-    locations.forEach((loc) => {
+    for (let i = 0; i < locations.length && targetPoints.length < 20; i++) {
+      const loc = locations[i];
       const lat = Number(loc.latitude);
       const lng = Number(loc.longitude);
       if (!isNaN(lat) && !isNaN(lng) && lat !== 0 && lng !== 0) {
         targetPoints.push({ lat, lng });
       }
-    });
+    }
 
-    const zoomLevels = [11, 12, 13, 14, 15];
+    const zoomLevels = [12, 13, 14];
 
     // Calculate tile numbers for (lat, lng, zoom)
     const urlsToCache: string[] = [];
-    targetPoints.slice(0, 30).forEach((pt) => {
+    targetPoints.forEach((pt) => {
       zoomLevels.forEach((z) => {
         const n = Math.pow(2, z);
         const rad = (pt.lat * Math.PI) / 180;
@@ -133,25 +147,35 @@ export async function precacheMapTilesForLocations(
           ((1 - Math.log(Math.tan(rad) + 1 / Math.cos(rad)) / Math.PI) / 2) * n
         );
 
-        // Subdomain distribution
         const sub = ['a', 'b', 'c'][(x + y) % 3];
         urlsToCache.push(`https://${sub}.tile.openstreetmap.org/${z}/${x}/${y}.png`);
       });
     });
 
-    // Fetch and cache silently in background with throttling
+    // Fetch and cache silently in background in small batches of 3
     const uniqueUrls = Array.from(new Set(urlsToCache));
-    for (const url of uniqueUrls) {
-      const exists = await cache.match(url);
-      if (!exists) {
-        fetch(url, { mode: 'cors' })
-          .then((res) => {
-            if (res.ok) cache.put(url, res);
-          })
-          .catch(() => {});
+    const BATCH_SIZE = 3;
+    for (let i = 0; i < uniqueUrls.length; i += BATCH_SIZE) {
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) break;
+      const batch = uniqueUrls.slice(i, i + BATCH_SIZE);
+      await Promise.all(
+        batch.map(async (url) => {
+          try {
+            const exists = await cache.match(url);
+            if (!exists) {
+              const res = await fetch(url, { mode: 'cors' });
+              if (res.ok) await cache.put(url, res);
+            }
+          } catch (e) {}
+        })
+      );
+      if (i + BATCH_SIZE < uniqueUrls.length) {
+        await new Promise((r) => setTimeout(r, 120));
       }
     }
   } catch (err) {
     // Non-critical background task
+  } finally {
+    isTilePrecacheRunning = false;
   }
 }

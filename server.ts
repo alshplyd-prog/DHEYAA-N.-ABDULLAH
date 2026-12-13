@@ -54,6 +54,7 @@ import fs from "fs";
 import os from "os";
 import net from "net";
 import crypto from "crypto";
+import zlib from "zlib";
 import webpush from "web-push";
 
 const SERVER_INSTANCE_ID = `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
@@ -1985,6 +1986,31 @@ async function startServer() {
     next();
   });
 
+  // Gzip compression for large JSON API responses (/api/sync/all, /api/payments, /api/contracts, etc.)
+  app.use((req, res, next) => {
+    if (!req.path.startsWith('/api/')) return next();
+    const acceptEnc = String(req.headers['accept-encoding'] || '');
+    if (!acceptEnc.includes('gzip')) return next();
+    const origJson = res.json.bind(res);
+    res.json = function (body: any) {
+      try {
+        const jsonStr = JSON.stringify(body);
+        if (jsonStr && jsonStr.length > 16384 && !res.headersSent) {
+          const compressed = zlib.gzipSync(Buffer.from(jsonStr, 'utf8'), { level: 6 });
+          res.setHeader('Content-Type', 'application/json; charset=utf-8');
+          res.setHeader('Content-Encoding', 'gzip');
+          res.setHeader('Vary', 'Accept-Encoding');
+          res.setHeader('Content-Length', String(compressed.length));
+          return res.send(compressed);
+        }
+      } catch {
+        // Fallback to standard JSON response
+      }
+      return origJson(body);
+    };
+    next();
+  });
+
   app.use(express.json({ limit: '50mb' }));
   app.use(express.urlencoded({ extended: true, limit: '50mb' }));
   app.use(express.text({ type: ['text/*', 'text/plain', 'application/json'], limit: '50mb' }));
@@ -2019,7 +2045,7 @@ async function startServer() {
   });
 
   // Shared helpers for live representative location filtering & access control
-  const ONLINE_REP_TTL_SECONDS = 120;
+  const ONLINE_REP_TTL_SECONDS = 2400; // 40 minutes (> 30 min check-in interval)
 
   const normalizeRepNameText = (name: unknown): string =>
     String(name ?? "")

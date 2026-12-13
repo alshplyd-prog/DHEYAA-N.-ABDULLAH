@@ -2687,6 +2687,7 @@ var import_fs4 = __toESM(require("fs"), 1);
 var import_os2 = __toESM(require("os"), 1);
 var import_net = __toESM(require("net"), 1);
 var import_crypto3 = __toESM(require("crypto"), 1);
+var import_zlib = __toESM(require("zlib"), 1);
 var import_web_push = __toESM(require("web-push"), 1);
 import_dotenv2.default.config({ override: true });
 var globalSyncVersion = Date.now();
@@ -4419,6 +4420,28 @@ async function startServer() {
     }
     next();
   });
+  app.use((req, res, next) => {
+    if (!req.path.startsWith("/api/")) return next();
+    const acceptEnc = String(req.headers["accept-encoding"] || "");
+    if (!acceptEnc.includes("gzip")) return next();
+    const origJson = res.json.bind(res);
+    res.json = function(body) {
+      try {
+        const jsonStr = JSON.stringify(body);
+        if (jsonStr && jsonStr.length > 16384 && !res.headersSent) {
+          const compressed = import_zlib.default.gzipSync(Buffer.from(jsonStr, "utf8"), { level: 6 });
+          res.setHeader("Content-Type", "application/json; charset=utf-8");
+          res.setHeader("Content-Encoding", "gzip");
+          res.setHeader("Vary", "Accept-Encoding");
+          res.setHeader("Content-Length", String(compressed.length));
+          return res.send(compressed);
+        }
+      } catch {
+      }
+      return origJson(body);
+    };
+    next();
+  });
   app.use(import_express2.default.json({ limit: "50mb" }));
   app.use(import_express2.default.urlencoded({ extended: true, limit: "50mb" }));
   app.use(import_express2.default.text({ type: ["text/*", "text/plain", "application/json"], limit: "50mb" }));
@@ -4448,7 +4471,7 @@ async function startServer() {
     }
     next();
   });
-  const ONLINE_REP_TTL_SECONDS = 120;
+  const ONLINE_REP_TTL_SECONDS = 2400;
   const normalizeRepNameText = (name) => String(name ?? "").trim().replace(/\s+/g, " ").toLowerCase();
   const isAdminRepIdentity = (repId, repName, repRole, allReps = []) => {
     const cleanId = String(repId || "").trim();

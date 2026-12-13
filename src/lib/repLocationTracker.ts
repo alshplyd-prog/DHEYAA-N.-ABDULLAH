@@ -22,10 +22,8 @@ export interface RepLiveLocation {
   role?: string | null;
 }
 
-const ONLINE_TTL_SECONDS = 120;
-const MIN_UPLOAD_INTERVAL_MS = 15000;
-const MIN_RAPID_MOVE_INTERVAL_MS = 5000;
-const SIGNIFICANT_MOVE_METERS = 20;
+const ONLINE_TTL_SECONDS = 2400; // 40 minutes (> 30 min check-in interval)
+const REP_LOCATION_INTERVAL_MS = 30 * 60 * 1000; // Every 30 minutes (half hour)
 
 export function escapeHtml(input: string | null | undefined): string {
   const str = String(input ?? '');
@@ -74,20 +72,6 @@ export function isExcludedAdminOrSelfRep(
   }
 
   return false;
-}
-
-function calcDistanceMeters(lat1: number, lon1: number, lat2: number, lon2: number): number {
-  const R = 6371000;
-  const dLat = ((lat2 - lat1) * Math.PI) / 180;
-  const dLon = ((lon2 - lon1) * Math.PI) / 180;
-  const a =
-    Math.sin(dLat / 2) * Math.sin(dLat / 2) +
-    Math.cos((lat1 * Math.PI) / 180) *
-      Math.cos((lat2 * Math.PI) / 180) *
-      Math.sin(dLon / 2) *
-      Math.sin(dLon / 2);
-  const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
-  return R * c;
 }
 
 export function normalizeRepLiveLocation(raw: any): RepLiveLocation | null {
@@ -307,164 +291,94 @@ export async function markRepOffline(repId: string, useBeacon = false): Promise<
 }
 
 /**
- * Starts automatic live GPS location broadcasting for the logged-in representative
- * strictly while internet connectivity is active. Returns a cleanup function.
+ * Starts automatic periodic GPS location reporting for the logged-in representative
+ * once every 30 minutes without keeping a continuous high-accuracy GPS stream open.
  */
 export function startRepLiveLocationBroadcast(rep: SalesRepresentative): () => void {
   if (!rep?.id || isExcludedAdminOrSelfRep({ repId: rep.id, repName: rep.name, role: rep.role })) {
     return () => {};
   }
 
+  const storageKey = `alkarrar_rep_last_loc_upload_${rep.id}`;
+  const readPersistedLastUploadAt = (): number => {
+    try {
+      if (typeof localStorage !== 'undefined') {
+        const val = Number(localStorage.getItem(storageKey) || '0');
+        return Number.isFinite(val) ? val : 0;
+      }
+    } catch {}
+    return 0;
+  };
+  const writePersistedLastUploadAt = (ts: number) => {
+    try {
+      if (typeof localStorage !== 'undefined') {
+        localStorage.setItem(storageKey, String(ts));
+      }
+    } catch {}
+  };
+
   let stopped = false;
-  let lastUploadedAt = 0;
-  let lastUploadedCoords: { lat: number; lng: number } | null = null;
-  let latestCoords: { latitude: number; longitude: number; accuracy?: number | null; speed?: number | null } | null = null;
+  let lastUploadedAt = readPersistedLastUploadAt();
   let isUploading = false;
-  let webWatchId: number | null = null;
-  let nativeWatchId: string | null = null;
   let networkListenerHandle: any = null;
   let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+  let initialDelayTimer: ReturnType<typeof setTimeout> | null = null;
 
-  const maybeUpload = async (
-    coords: { latitude: number; longitude: number; accuracy?: number | null; speed?: number | null },
-    force = false
-  ) => {
+  const captureAndUploadIfDue = async () => {
     if (stopped || isUploading) return;
+    const now = Date.now();
+    const lastTs = Math.max(lastUploadedAt, readPersistedLastUploadAt());
+    if (lastTs > 0 && now - lastTs < REP_LOCATION_INTERVAL_MS) {
+      return;
+    }
+
     const connected = await isNetworkConnected();
     if (!connected || stopped) return;
 
-    const now = Date.now();
-    const elapsed = now - lastUploadedAt;
-    const movedMeters = lastUploadedCoords
-      ? calcDistanceMeters(lastUploadedCoords.lat, lastUploadedCoords.lng, coords.latitude, coords.longitude)
-      : 9999;
-
-    const shouldUpload =
-      force ||
-      lastUploadedAt === 0 ||
-      elapsed >= MIN_UPLOAD_INTERVAL_MS ||
-      (movedMeters >= SIGNIFICANT_MOVE_METERS && elapsed >= MIN_RAPID_MOVE_INTERVAL_MS);
-
-    if (!shouldUpload) return;
+    const perm = await checkGeolocationPermission().catch(() => 'prompt' as const);
+    if (perm === 'denied' || stopped) return;
 
     isUploading = true;
     try {
-      const ok = await sendRepLiveLocation(rep, coords);
-      if (ok && !stopped) {
-        lastUploadedAt = Date.now();
-        lastUploadedCoords = { lat: coords.latitude, lng: coords.longitude };
+      const res = await captureDeviceLocation();
+      if (res.location && !stopped) {
+        const ok = await sendRepLiveLocation(rep, {
+          latitude: res.location.latitude,
+          longitude: res.location.longitude,
+          accuracy: res.location.accuracy ?? null,
+          speed: null,
+        });
+        if (ok && !stopped) {
+          const uploadedNow = Date.now();
+          lastUploadedAt = uploadedNow;
+          writePersistedLastUploadAt(uploadedNow);
+        }
       }
     } finally {
       isUploading = false;
     }
   };
 
-  const captureAndUploadNow = async (force = false) => {
-    if (stopped) return;
-    const connected = await isNetworkConnected();
-    if (!connected || stopped) return;
+  // Defer startup capture slightly so initial UI render stays 100% smooth
+  initialDelayTimer = setTimeout(() => {
+    void captureAndUploadIfDue();
+  }, 4000);
 
-    const perm = await checkGeolocationPermission().catch(() => 'prompt' as const);
-    if (perm === 'denied') return;
-
-    const res = await captureDeviceLocation();
-    if (res.location && !stopped) {
-      const coords = {
-        latitude: res.location.latitude,
-        longitude: res.location.longitude,
-        accuracy: res.location.accuracy ?? null,
-        speed: null,
-      };
-      latestCoords = coords;
-      await maybeUpload(coords, force);
-    }
-  };
-
-  const startWatchers = async () => {
-    if (stopped) return;
-    const perm = await checkGeolocationPermission().catch(() => 'prompt' as const);
-    if (perm === 'denied') return;
-
-    // Initial immediate capture if online
-    await captureAndUploadNow(true);
-    if (stopped) return;
-
-    if (Capacitor.isNativePlatform()) {
-      try {
-        nativeWatchId = await Geolocation.watchPosition(
-          {
-            enableHighAccuracy: true,
-            timeout: 15000,
-            maximumAge: 10000,
-          },
-          (pos, err) => {
-            if (stopped || err || !pos) return;
-            const coords = {
-              latitude: pos.coords.latitude,
-              longitude: pos.coords.longitude,
-              accuracy: pos.coords.accuracy ?? null,
-              speed: pos.coords.speed ?? null,
-            };
-            latestCoords = coords;
-            void maybeUpload(coords, false);
-          }
-        );
-      } catch {
-        // Fallback to web geolocation below
-      }
-    }
-
-    if (!nativeWatchId && typeof navigator !== 'undefined' && navigator.geolocation) {
-      try {
-        webWatchId = navigator.geolocation.watchPosition(
-          (pos) => {
-            if (stopped) return;
-            const coords = {
-              latitude: pos.coords.latitude,
-              longitude: pos.coords.longitude,
-              accuracy: pos.coords.accuracy ?? null,
-              speed: pos.coords.speed ?? null,
-            };
-            latestCoords = coords;
-            void maybeUpload(coords, false);
-          },
-          () => {
-            // Ignore transient GPS watch warnings; heartbeat will retry
-          },
-          {
-            enableHighAccuracy: true,
-            maximumAge: 10000,
-            timeout: 15000,
-          }
-        );
-      } catch {
-        // ignore
-      }
-    }
-  };
-
-  void startWatchers();
-
-  // Periodic heartbeat while online & active so stationary online reps stay marked live
+  // Check and broadcast once every 30 minutes
   heartbeatTimer = setInterval(() => {
     if (stopped) return;
-    if (typeof document !== 'undefined' && document.hidden) return;
-    if (latestCoords) {
-      void maybeUpload(latestCoords, false);
-    } else {
-      void captureAndUploadNow(false);
-    }
-  }, 18000);
+    void captureAndUploadIfDue();
+  }, REP_LOCATION_INTERVAL_MS);
 
   const handleOnline = () => {
     if (stopped) return;
-    void captureAndUploadNow(true);
+    void captureAndUploadIfDue();
   };
 
   const handleVisibility = () => {
     if (stopped) return;
     if (document.visibilityState === 'visible') {
-      void captureAndUploadNow(false);
+      void captureAndUploadIfDue();
     }
   };
 
@@ -486,7 +400,7 @@ export function startRepLiveLocationBroadcast(rep: SalesRepresentative): () => v
     if (Network && typeof Network.addListener === 'function') {
       Network.addListener('networkStatusChange', (status) => {
         if (!stopped && status.connected) {
-          void captureAndUploadNow(true);
+          void captureAndUploadIfDue();
         }
       })
         .then((handle) => {
@@ -504,21 +418,13 @@ export function startRepLiveLocationBroadcast(rep: SalesRepresentative): () => v
 
   return () => {
     stopped = true;
+    if (initialDelayTimer) {
+      clearTimeout(initialDelayTimer);
+      initialDelayTimer = null;
+    }
     if (heartbeatTimer) {
       clearInterval(heartbeatTimer);
       heartbeatTimer = null;
-    }
-    if (webWatchId !== null && typeof navigator !== 'undefined' && navigator.geolocation) {
-      try {
-        navigator.geolocation.clearWatch(webWatchId);
-      } catch {}
-      webWatchId = null;
-    }
-    if (nativeWatchId !== null) {
-      try {
-        void Geolocation.clearWatch({ id: nativeWatchId });
-      } catch {}
-      nativeWatchId = null;
     }
     if (networkListenerHandle && typeof networkListenerHandle.remove === 'function') {
       try {

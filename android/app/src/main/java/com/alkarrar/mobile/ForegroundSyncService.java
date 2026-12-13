@@ -1328,12 +1328,6 @@ public class ForegroundSyncService extends Service {
                         if (c != null && !c.optString("id", "").isEmpty()) notifiedIds.add(c.optString("id"));
                     }
                 }
-                if (payments != null) {
-                    for (int i = 0; i < payments.length(); i++) {
-                        JSONObject p = payments.optJSONObject(i);
-                        if (p != null && !p.optString("id", "").isEmpty()) notifiedIds.add(p.optString("id"));
-                    }
-                }
                 if (appointments != null) {
                     for (int i = 0; i < appointments.length(); i++) {
                         JSONObject a = appointments.optJSONObject(i);
@@ -1514,18 +1508,7 @@ public class ForegroundSyncService extends Service {
                 }
             }
 
-            // 2. Installment Payments notifications disabled per user preference
-            if (payments != null) {
-                for (int i = 0; i < payments.length(); i++) {
-                    JSONObject p = payments.optJSONObject(i);
-                    if (p == null) continue;
-                    String pid = p.optString("id", "");
-                    if (!pid.isEmpty() && !notifiedIds.contains(pid)) {
-                        notifiedIds.add(pid);
-                        changed = true;
-                    }
-                }
-            }
+            // 2. Regular installment payment notifications are completely disabled (only payment conflicts in section 4 are notified)
 
             // 3. New Appointments -> Anyone who has access to the customer's list
             if (appointments != null) {
