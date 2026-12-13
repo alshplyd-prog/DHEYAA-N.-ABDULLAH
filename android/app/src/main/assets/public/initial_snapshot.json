@@ -1,5 +1,5 @@
 {
-  "timestamp": 1797141222022,
+  "timestamp": 1797142617252,
   "contracts": [
     {
       "id": "contract_1790065355001_6tpr7",
@@ -2086,15 +2086,15 @@
       "listName": "كربلاء الاولى",
       "totalPrice": 2720000,
       "advancePayment": 0,
-      "remainingBalance": 30000,
+      "remainingBalance": 6000,
       "dailyInstallment": 24000,
       "startDate": "2026-12-08",
       "notes": "",
       "status": "active",
       "lastPaymentDate": "2026-12-13",
-      "totalPaid": 2690000,
+      "totalPaid": 2714000,
       "excessAmount": 0,
-      "rawTotalPaid": 2690000,
+      "rawTotalPaid": 2714000,
       "repName": "ضياء المحاسب",
       "latitude": 32.6046483,
       "longitude": 43.9858626,
@@ -7785,13 +7785,13 @@
     {
       "id": "contract_1796682682229_90_0lacq",
       "recordNumber": 185,
-      "customerName": "خضر مؤنس كنعان",
+      "customerName": "خضر مؤنس كنعان 2",
       "customerPhone": "07716849857",
       "customerAddress": "",
-      "itemId": null,
-      "itemName": "( اجهزة مبايل 175 ( 20 )  )",
-      "itemQuantity": 1,
-      "purchasePrice": 0,
+      "itemId": "item_1790065183357_qgfnm",
+      "itemName": "اجهزه 175 (عدد 20)",
+      "itemQuantity": 20,
+      "purchasePrice": 125000,
       "listId": "list-1",
       "listName": "كربلاء الثانية",
       "totalPrice": 3500000,
@@ -7880,6 +7880,19 @@
     }
   ],
   "payments": [
+    {
+      "id": "pay_53cd0e30-0827-4497-a789-70ac84684df1",
+      "contractId": "contract_1796681932954_0_beqja",
+      "customerName": "زهره عبد هاني جبير",
+      "amountPaid": 24000,
+      "paymentDate": "2026-12-13",
+      "repName": "ضياء المحاسب",
+      "note": "",
+      "fundId": "fund_1787412692389_0x4u5",
+      "updatedAt": null,
+      "createdAt": "2026-12-13T06:06:22.424Z",
+      "isEdited": false
+    },
     {
       "id": "pay_54b57552-f1c8-4de3-8669-e1bca0f7542a",
       "contractId": "contract_1796681932954_0_beqja",
@@ -34488,7 +34501,7 @@
     {
       "id": "fund_1787412692389_0x4u5",
       "name": "صندوق كربلاء الاولى",
-      "balance": 96000,
+      "balance": 120000,
       "description": "",
       "orderIndex": 6,
       "createdAt": "2026-08-22T15:31:32.391Z"

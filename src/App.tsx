@@ -176,7 +176,7 @@ import {
 } from './lib/postgresClient';
 
 import { universalApiFetch } from './lib/apiConfig';
-import { subscribeToQueueChange, getPendingQueue, getPendingQueueSync, flushPendingQueue, scheduleIdleVerification, isUserActivelyTypingOrInputFocused } from './lib/offlineQueue';
+import { subscribeToQueueChange, getPendingQueue, getPendingQueueSync, getVisiblePendingCount, flushPendingQueue, scheduleIdleVerification, isUserActivelyTypingOrInputFocused } from './lib/offlineQueue';
 import { hasDuplicateName, deduplicateEntitiesByName, normalizeEntityName } from './lib/nameHelpers';
 import { assignListOrderedRecordNumbers } from './lib/recordNumbers';
 import { normalizePin } from './lib/pinUtils';
@@ -599,8 +599,8 @@ export default function App() {
             lastResumeSyncAtRef.current = now;
             try {
               const queue = getPendingQueueSync();
-              const hasPending = queue.some((i) => i.status !== 'synced');
-              if (hasPending) {
+              const hasVisiblePending = getVisiblePendingCount(queue) > 0;
+              if (hasVisiblePending) {
                 const flushRes = await flushPendingQueue();
                 if (flushRes && typeof flushRes.remaining === 'number') {
                   setPendingCount(flushRes.remaining);
@@ -644,10 +644,10 @@ export default function App() {
 
     const handleOnline = async () => {
       setSyncError(false);
-      // Always flush outbound uploads immediately if there are actually unsynced items
+      // Always flush outbound uploads immediately if there are visible pending items
       const queue = getPendingQueueSync();
-      const hasPending = queue.some((i) => i.status !== 'synced');
-      if (hasPending) {
+      const hasVisiblePending = getVisiblePendingCount(queue) > 0;
+      if (hasVisiblePending) {
         try {
           const res = await flushPendingQueue();
           if (res && typeof res.remaining === 'number') {
@@ -765,7 +765,7 @@ export default function App() {
       if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
       if (typeof document !== 'undefined' && document.hidden) return;
       const queue = getPendingQueueSync();
-      if (queue.some((i) => i.status !== 'synced')) {
+      if (getVisiblePendingCount(queue) > 0) {
         flushPendingQueue()
           .then((res) => {
             if (res && typeof res.remaining === 'number') {
@@ -790,7 +790,7 @@ export default function App() {
 
       // Always flush pending outbound uploads even if user has a search bar or form focused
       const queue = getPendingQueueSync();
-      const hasUnsynced = queue.some((i) => i.status !== 'synced');
+      const hasUnsynced = getVisiblePendingCount(queue) > 0;
 
       if (hasUnsynced) {
         try {
@@ -937,7 +937,7 @@ export default function App() {
         enableForegroundService().catch(() => {});
         // Start immediate upload & cached background pull concurrently with single authoritative pull
         const [flushRes] = await Promise.all([
-          flushPendingQueue().catch(() => ({ flushed: 0, remaining: getPendingQueueSync().filter((i) => i.status !== 'synced').length })),
+          flushPendingQueue().catch(() => ({ flushed: 0, remaining: getVisiblePendingCount(getPendingQueueSync()) })),
           checkNativeBackgroundPulledSnapshot(false).catch(() => false),
         ]);
         if (flushRes && typeof flushRes.remaining === 'number') {
@@ -4643,7 +4643,7 @@ export default function App() {
               setPendingCount(flushRes.remaining);
             }
             const res = await reconcileAllLocalWithDatabase({ force: true, forcePushAll: true, skipFlush: true });
-            const latestQueueLen = getPendingQueueSync().filter((i) => i.status !== 'synced').length;
+            const latestQueueLen = getVisiblePendingCount(getPendingQueueSync());
             setPendingCount(latestQueueLen);
             if (res.success) {
               setSyncError(false);

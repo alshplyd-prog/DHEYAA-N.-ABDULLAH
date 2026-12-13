@@ -34,8 +34,27 @@ addEventListener('syncOfflineQueue', async (resolve, reject, args) => {
       } catch (e) {}
     }
     
+    const fetchWithTimeout = (url, options, timeoutMs = 9500) => {
+      return Promise.race([
+        fetch(url, options),
+        new Promise((_, reject) => setTimeout(() => reject(new Error('BackgroundRunner fetch timeout')), timeoutMs)),
+      ]);
+    };
+
     let queue = [];
+    const syncedSet = new Set();
     if (typeof CapacitorKV !== 'undefined') {
+      try {
+        const rawSynced = await CapacitorKV.get('alkarrar_native_synced_ids');
+        if (rawSynced && typeof rawSynced === 'string' && rawSynced.startsWith('[')) {
+          const parsedSynced = JSON.parse(rawSynced);
+          if (Array.isArray(parsedSynced)) {
+            for (const sid of parsedSynced) {
+              if (sid) syncedSet.add(String(sid));
+            }
+          }
+        }
+      } catch (e) {}
       try {
         const raw = await CapacitorKV.get('alkarrar_offline_pending_queue');
         if (raw && typeof raw === 'string') {
@@ -47,7 +66,7 @@ addEventListener('syncOfflineQueue', async (resolve, reject, args) => {
     }
 
     const pendingActions = Array.isArray(queue)
-      ? queue.filter(item => item && item.status !== 'synced' && !item.id?.startsWith('__meta_'))
+      ? queue.filter(item => item && item.id && item.status !== 'synced' && !item.id.startsWith('__meta_') && !syncedSet.has(item.id))
       : [];
 
     const processedIds = [];
@@ -60,11 +79,11 @@ addEventListener('syncOfflineQueue', async (resolve, reject, args) => {
       for (const sUrl of candidateServers) {
         if (processedIds.length > 0) break;
         try {
-          const batchResp = await fetch(`${sUrl}/api/sync/batch`, {
+          const batchResp = await fetchWithTimeout(`${sUrl}/api/sync/batch`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
             body: JSON.stringify({ actions: pendingActions, timestamp: Date.now() }),
-          });
+          }, 9500);
           if (batchResp && batchResp.ok) {
             const ct = (batchResp.headers && typeof batchResp.headers.get === 'function' ? batchResp.headers.get('content-type') || '' : '').toLowerCase();
             if (ct.includes('text/html')) continue;
@@ -123,8 +142,8 @@ addEventListener('syncOfflineQueue', async (resolve, reject, args) => {
 
           const body = !isDelete ? JSON.stringify(payload) : undefined;
 
-          const resp = await fetch(url, { method, headers, body });
-          if (resp && (resp.ok || resp.status < 400)) {
+          const resp = await fetchWithTimeout(url, { method, headers, body }, 8500);
+          if (resp && ((resp.ok && resp.status < 400) || resp.status === 409 || (isDelete && (resp.status === 404 || resp.status === 410)))) {
             processedIds.push(action.id);
           }
         } catch (err) {
@@ -134,7 +153,14 @@ addEventListener('syncOfflineQueue', async (resolve, reject, args) => {
 
       if (processedIds.length > 0 && typeof CapacitorKV !== 'undefined') {
         try {
-          const updatedQueue = queue.filter(item => !processedIds.includes(item.id));
+          for (const pid of processedIds) {
+            if (pid) syncedSet.add(String(pid));
+          }
+          const mergedSynced = Array.from(syncedSet);
+          const trimmedSynced = mergedSynced.length > 2000 ? mergedSynced.slice(mergedSynced.length - 2000) : mergedSynced;
+          await CapacitorKV.set('alkarrar_native_synced_ids', JSON.stringify(trimmedSynced));
+
+          const updatedQueue = queue.filter(item => item && item.id && !processedIds.includes(item.id) && !syncedSet.has(item.id));
           await CapacitorKV.set('alkarrar_offline_pending_queue', JSON.stringify(updatedQueue));
         } catch (e) {}
       }
@@ -145,10 +171,10 @@ addEventListener('syncOfflineQueue', async (resolve, reject, args) => {
     const pullCandidates = [activeWorkingServer, ...candidateServers.filter(u => u !== activeWorkingServer)];
     for (const sUrl of pullCandidates) {
       try {
-        const pullResp = await fetch(`${sUrl}/api/sync/all`, {
+        const pullResp = await fetchWithTimeout(`${sUrl}/api/sync/all`, {
           method: 'GET',
           headers: { 'Accept': 'application/json' },
-        });
+        }, 12000);
         if (pullResp && pullResp.ok) {
           const ct = (pullResp.headers && typeof pullResp.headers.get === 'function' ? pullResp.headers.get('content-type') || '' : '').toLowerCase();
           if (ct.includes('text/html')) continue;

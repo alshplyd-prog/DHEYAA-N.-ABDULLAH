@@ -4578,7 +4578,7 @@ async function startServer() {
       }
       const isVersionCheck = req.path === "/api/sync/version";
       const isHeavyRoute = req.path.startsWith("/api/sync/batch") || req.path.startsWith("/api/sync/reconcile") || req.path.startsWith("/api/sync/all") || req.path.startsWith("/api/sync/verify-match") || req.path.startsWith("/api/sync/beacon");
-      const timeoutMs = isVersionCheck ? 3e3 : isHeavyRoute ? 14e3 : 8500;
+      const timeoutMs = isVersionCheck ? 5500 : isHeavyRoute ? 14e3 : 8500;
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), timeoutMs);
       const method = (req.method || "GET").toUpperCase();
@@ -12909,6 +12909,11 @@ async function startServer() {
       const clientFundIds = Array.isArray(payload.fundIds) ? payload.fundIds.filter(Boolean).map(String) : [];
       const clientCustomerListIds = Array.isArray(payload.customerListIds) ? payload.customerListIds.filter(Boolean).map(String) : [];
       const clientEmployeeIds = Array.isArray(payload.employeeIds) ? payload.employeeIds.filter(Boolean).map(String) : [];
+      const clientAppointmentIds = Array.isArray(payload.appointmentIds) ? payload.appointmentIds.filter(Boolean).map(String) : [];
+      const clientFundTxIds = Array.isArray(payload.fundTxIds) ? payload.fundTxIds.filter(Boolean).map(String) : [];
+      const clientEmployeeTxIds = Array.isArray(payload.employeeTxIds) ? payload.employeeTxIds.filter(Boolean).map(String) : [];
+      const clientCustomerIds = Array.isArray(payload.customerIds) ? payload.customerIds.filter(Boolean).map(String) : [];
+      const clientPaymentConflictIds = Array.isArray(payload.paymentConflictIds) ? payload.paymentConflictIds.filter(Boolean).map(String) : [];
       const [
         existingContracts,
         existingPayments,
@@ -12917,6 +12922,11 @@ async function startServer() {
         existingFunds,
         existingCustomerLists,
         existingEmployees,
+        existingAppointments,
+        existingFundTxs,
+        existingEmployeeTxs,
+        existingCustomers,
+        existingPaymentConflicts,
         deletedRecordsRows
       ] = await Promise.all([
         clientContractIds.length > 0 ? executePg(`SELECT id FROM sales WHERE id = ANY($1)`, [clientContractIds]).catch(() => []) : Promise.resolve([]),
@@ -12926,6 +12936,11 @@ async function startServer() {
         clientFundIds.length > 0 ? executePg(`SELECT id FROM cash_funds WHERE id = ANY($1)`, [clientFundIds]).catch(() => []) : Promise.resolve([]),
         clientCustomerListIds.length > 0 ? executePg(`SELECT id FROM customer_lists WHERE id = ANY($1)`, [clientCustomerListIds]).catch(() => []) : Promise.resolve([]),
         clientEmployeeIds.length > 0 ? executePg(`SELECT id FROM employees WHERE id = ANY($1)`, [clientEmployeeIds]).catch(() => []) : Promise.resolve([]),
+        clientAppointmentIds.length > 0 ? executePg(`SELECT id FROM appointments WHERE id = ANY($1)`, [clientAppointmentIds]).catch(() => []) : Promise.resolve([]),
+        clientFundTxIds.length > 0 ? executePg(`SELECT id FROM fund_transactions WHERE id = ANY($1)`, [clientFundTxIds]).catch(() => []) : Promise.resolve([]),
+        clientEmployeeTxIds.length > 0 ? executePg(`SELECT id FROM employee_transactions WHERE id = ANY($1)`, [clientEmployeeTxIds]).catch(() => []) : Promise.resolve([]),
+        clientCustomerIds.length > 0 ? executePg(`SELECT id FROM customers WHERE id = ANY($1)`, [clientCustomerIds]).catch(() => []) : Promise.resolve([]),
+        clientPaymentConflictIds.length > 0 ? executePg(`SELECT id FROM payment_conflicts WHERE id = ANY($1)`, [clientPaymentConflictIds]).catch(() => []) : Promise.resolve([]),
         executePg(`SELECT record_id FROM deleted_records`).catch(() => [])
       ]);
       const deletedSet = new Set((deletedRecordsRows || []).map((r) => String(r.record_id)));
@@ -12936,6 +12951,11 @@ async function startServer() {
       const foundFundSet = new Set((existingFunds || []).map((r) => String(r.id)));
       const foundCustomerListSet = new Set((existingCustomerLists || []).map((r) => String(r.id)));
       const foundEmployeeSet = new Set((existingEmployees || []).map((r) => String(r.id)));
+      const foundAppointmentSet = new Set((existingAppointments || []).map((r) => String(r.id)));
+      const foundFundTxSet = new Set((existingFundTxs || []).map((r) => String(r.id)));
+      const foundEmployeeTxSet = new Set((existingEmployeeTxs || []).map((r) => String(r.id)));
+      const foundCustomerSet = new Set((existingCustomers || []).map((r) => String(r.id)));
+      const foundPaymentConflictSet = new Set((existingPaymentConflicts || []).map((r) => String(r.id)));
       const fileDbContracts = new Set((fileDb.get("contracts") || []).map((c) => String(c.id)));
       const fileDbPayments = new Set((fileDb.get("payments") || []).map((p) => String(p.id)));
       const fileDbInventory = new Set((fileDb.get("inventory_items") || fileDb.get("inventory") || []).map((i) => String(i.id)));
@@ -12943,6 +12963,11 @@ async function startServer() {
       const fileDbFunds = new Set((fileDb.get("cash_funds") || fileDb.get("funds") || []).map((f) => String(f.id)));
       const fileDbCustomerLists = new Set((fileDb.get("customer_lists") || []).map((cl) => String(cl.id)));
       const fileDbEmployees = new Set((fileDb.get("employees") || []).map((e) => String(e.id)));
+      const fileDbAppointments = new Set((fileDb.get("appointments") || []).map((a) => String(a.id)));
+      const fileDbFundTxs = new Set((fileDb.get("fund_transactions") || []).map((ft) => String(ft.id)));
+      const fileDbEmployeeTxs = new Set((fileDb.get("employee_transactions") || []).map((et) => String(et.id)));
+      const fileDbCustomers = new Set((fileDb.get("customers") || []).map((cu) => String(cu.id)));
+      const fileDbPaymentConflicts = new Set((fileDb.get("payment_conflicts") || []).map((pc) => String(pc.id)));
       for (const id of clientContractIds) {
         if (!foundContractSet.has(id) && fileDbContracts.has(id)) {
           foundContractSet.add(id);
@@ -12978,6 +13003,31 @@ async function startServer() {
           foundEmployeeSet.add(id);
         }
       }
+      for (const id of clientAppointmentIds) {
+        if (!foundAppointmentSet.has(id) && fileDbAppointments.has(id)) {
+          foundAppointmentSet.add(id);
+        }
+      }
+      for (const id of clientFundTxIds) {
+        if (!foundFundTxSet.has(id) && fileDbFundTxs.has(id)) {
+          foundFundTxSet.add(id);
+        }
+      }
+      for (const id of clientEmployeeTxIds) {
+        if (!foundEmployeeTxSet.has(id) && fileDbEmployeeTxs.has(id)) {
+          foundEmployeeTxSet.add(id);
+        }
+      }
+      for (const id of clientCustomerIds) {
+        if (!foundCustomerSet.has(id) && fileDbCustomers.has(id)) {
+          foundCustomerSet.add(id);
+        }
+      }
+      for (const id of clientPaymentConflictIds) {
+        if (!foundPaymentConflictSet.has(id) && fileDbPaymentConflicts.has(id)) {
+          foundPaymentConflictSet.add(id);
+        }
+      }
       const missingContractIds = clientContractIds.filter((id) => !foundContractSet.has(id) && !deletedSet.has(id));
       const missingPaymentIds = clientPaymentIds.filter((id) => !foundPaymentSet.has(id) && !deletedSet.has(id));
       const missingInventoryIds = clientInventoryIds.filter((id) => !foundInventorySet.has(id) && !deletedSet.has(id));
@@ -12985,7 +13035,12 @@ async function startServer() {
       const missingFundIds = clientFundIds.filter((id) => !foundFundSet.has(id) && !deletedSet.has(id));
       const missingCustomerListIds = clientCustomerListIds.filter((id) => !foundCustomerListSet.has(id) && !deletedSet.has(id));
       const missingEmployeeIds = clientEmployeeIds.filter((id) => !foundEmployeeSet.has(id) && !deletedSet.has(id));
-      const totalMissing = missingContractIds.length + missingPaymentIds.length + missingInventoryIds.length + missingRepIds.length + missingFundIds.length + missingCustomerListIds.length + missingEmployeeIds.length;
+      const missingAppointmentIds = clientAppointmentIds.filter((id) => !foundAppointmentSet.has(id) && !deletedSet.has(id));
+      const missingFundTxIds = clientFundTxIds.filter((id) => !foundFundTxSet.has(id) && !deletedSet.has(id));
+      const missingEmployeeTxIds = clientEmployeeTxIds.filter((id) => !foundEmployeeTxSet.has(id) && !deletedSet.has(id));
+      const missingCustomerIds = clientCustomerIds.filter((id) => !foundCustomerSet.has(id) && !deletedSet.has(id));
+      const missingPaymentConflictIds = clientPaymentConflictIds.filter((id) => !foundPaymentConflictSet.has(id) && !deletedSet.has(id));
+      const totalMissing = missingContractIds.length + missingPaymentIds.length + missingInventoryIds.length + missingRepIds.length + missingFundIds.length + missingCustomerListIds.length + missingEmployeeIds.length + missingAppointmentIds.length + missingFundTxIds.length + missingEmployeeTxIds.length + missingCustomerIds.length + missingPaymentConflictIds.length;
       const matched = totalMissing === 0;
       const clientCustomerCount = payload.customerCount != null ? Number(payload.customerCount) : null;
       let serverContractCount = Math.max(foundContractSet.size, fileDbContracts.size);
@@ -13023,6 +13078,11 @@ async function startServer() {
         missingFundIds,
         missingCustomerListIds,
         missingEmployeeIds,
+        missingAppointmentIds,
+        missingFundTxIds,
+        missingEmployeeTxIds,
+        missingCustomerIds,
+        missingPaymentConflictIds,
         confirmedContractCount: foundContractSet.size,
         confirmedPaymentCount: foundPaymentSet.size,
         serverContractCount,

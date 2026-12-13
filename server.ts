@@ -2211,7 +2211,7 @@ async function startServer() {
         req.path.startsWith("/api/sync/all") ||
         req.path.startsWith("/api/sync/verify-match") ||
         req.path.startsWith("/api/sync/beacon");
-      const timeoutMs = isVersionCheck ? 3000 : (isHeavyRoute ? 14000 : 8500);
+      const timeoutMs = isVersionCheck ? 5500 : (isHeavyRoute ? 14000 : 8500);
 
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -11064,6 +11064,11 @@ async function startServer() {
       const clientFundIds: string[] = Array.isArray(payload.fundIds) ? payload.fundIds.filter(Boolean).map(String) : [];
       const clientCustomerListIds: string[] = Array.isArray(payload.customerListIds) ? payload.customerListIds.filter(Boolean).map(String) : [];
       const clientEmployeeIds: string[] = Array.isArray(payload.employeeIds) ? payload.employeeIds.filter(Boolean).map(String) : [];
+      const clientAppointmentIds: string[] = Array.isArray(payload.appointmentIds) ? payload.appointmentIds.filter(Boolean).map(String) : [];
+      const clientFundTxIds: string[] = Array.isArray(payload.fundTxIds) ? payload.fundTxIds.filter(Boolean).map(String) : [];
+      const clientEmployeeTxIds: string[] = Array.isArray(payload.employeeTxIds) ? payload.employeeTxIds.filter(Boolean).map(String) : [];
+      const clientCustomerIds: string[] = Array.isArray(payload.customerIds) ? payload.customerIds.filter(Boolean).map(String) : [];
+      const clientPaymentConflictIds: string[] = Array.isArray(payload.paymentConflictIds) ? payload.paymentConflictIds.filter(Boolean).map(String) : [];
 
       // Query PostgreSQL to find which IDs exist
       const [
@@ -11074,6 +11079,11 @@ async function startServer() {
         existingFunds,
         existingCustomerLists,
         existingEmployees,
+        existingAppointments,
+        existingFundTxs,
+        existingEmployeeTxs,
+        existingCustomers,
+        existingPaymentConflicts,
         deletedRecordsRows,
       ] = await Promise.all([
         clientContractIds.length > 0
@@ -11097,6 +11107,21 @@ async function startServer() {
         clientEmployeeIds.length > 0
           ? executePg(`SELECT id FROM employees WHERE id = ANY($1)`, [clientEmployeeIds]).catch(() => [])
           : Promise.resolve([]),
+        clientAppointmentIds.length > 0
+          ? executePg(`SELECT id FROM appointments WHERE id = ANY($1)`, [clientAppointmentIds]).catch(() => [])
+          : Promise.resolve([]),
+        clientFundTxIds.length > 0
+          ? executePg(`SELECT id FROM fund_transactions WHERE id = ANY($1)`, [clientFundTxIds]).catch(() => [])
+          : Promise.resolve([]),
+        clientEmployeeTxIds.length > 0
+          ? executePg(`SELECT id FROM employee_transactions WHERE id = ANY($1)`, [clientEmployeeTxIds]).catch(() => [])
+          : Promise.resolve([]),
+        clientCustomerIds.length > 0
+          ? executePg(`SELECT id FROM customers WHERE id = ANY($1)`, [clientCustomerIds]).catch(() => [])
+          : Promise.resolve([]),
+        clientPaymentConflictIds.length > 0
+          ? executePg(`SELECT id FROM payment_conflicts WHERE id = ANY($1)`, [clientPaymentConflictIds]).catch(() => [])
+          : Promise.resolve([]),
         executePg(`SELECT record_id FROM deleted_records`).catch(() => []),
       ]);
 
@@ -11109,6 +11134,11 @@ async function startServer() {
       const foundFundSet = new Set((existingFunds || []).map((r: any) => String(r.id)));
       const foundCustomerListSet = new Set((existingCustomerLists || []).map((r: any) => String(r.id)));
       const foundEmployeeSet = new Set((existingEmployees || []).map((r: any) => String(r.id)));
+      const foundAppointmentSet = new Set((existingAppointments || []).map((r: any) => String(r.id)));
+      const foundFundTxSet = new Set((existingFundTxs || []).map((r: any) => String(r.id)));
+      const foundEmployeeTxSet = new Set((existingEmployeeTxs || []).map((r: any) => String(r.id)));
+      const foundCustomerSet = new Set((existingCustomers || []).map((r: any) => String(r.id)));
+      const foundPaymentConflictSet = new Set((existingPaymentConflicts || []).map((r: any) => String(r.id)));
 
       // Check fileDb backup as well if pg was temporarily cold
       const fileDbContracts = new Set((fileDb.get<any>("contracts") || []).map((c: any) => String(c.id)));
@@ -11118,6 +11148,11 @@ async function startServer() {
       const fileDbFunds = new Set((fileDb.get<any>("cash_funds") || fileDb.get<any>("funds") || []).map((f: any) => String(f.id)));
       const fileDbCustomerLists = new Set((fileDb.get<any>("customer_lists") || []).map((cl: any) => String(cl.id)));
       const fileDbEmployees = new Set((fileDb.get<any>("employees") || []).map((e: any) => String(e.id)));
+      const fileDbAppointments = new Set((fileDb.get<any>("appointments") || []).map((a: any) => String(a.id)));
+      const fileDbFundTxs = new Set((fileDb.get<any>("fund_transactions") || []).map((ft: any) => String(ft.id)));
+      const fileDbEmployeeTxs = new Set((fileDb.get<any>("employee_transactions") || []).map((et: any) => String(et.id)));
+      const fileDbCustomers = new Set((fileDb.get<any>("customers") || []).map((cu: any) => String(cu.id)));
+      const fileDbPaymentConflicts = new Set((fileDb.get<any>("payment_conflicts") || []).map((pc: any) => String(pc.id)));
 
       for (const id of clientContractIds) {
         if (!foundContractSet.has(id) && fileDbContracts.has(id)) {
@@ -11154,6 +11189,31 @@ async function startServer() {
           foundEmployeeSet.add(id);
         }
       }
+      for (const id of clientAppointmentIds) {
+        if (!foundAppointmentSet.has(id) && fileDbAppointments.has(id)) {
+          foundAppointmentSet.add(id);
+        }
+      }
+      for (const id of clientFundTxIds) {
+        if (!foundFundTxSet.has(id) && fileDbFundTxs.has(id)) {
+          foundFundTxSet.add(id);
+        }
+      }
+      for (const id of clientEmployeeTxIds) {
+        if (!foundEmployeeTxSet.has(id) && fileDbEmployeeTxs.has(id)) {
+          foundEmployeeTxSet.add(id);
+        }
+      }
+      for (const id of clientCustomerIds) {
+        if (!foundCustomerSet.has(id) && fileDbCustomers.has(id)) {
+          foundCustomerSet.add(id);
+        }
+      }
+      for (const id of clientPaymentConflictIds) {
+        if (!foundPaymentConflictSet.has(id) && fileDbPaymentConflicts.has(id)) {
+          foundPaymentConflictSet.add(id);
+        }
+      }
 
       // Filter out deleted records so they don't count as missing
       const missingContractIds = clientContractIds.filter((id) => !foundContractSet.has(id) && !deletedSet.has(id));
@@ -11163,6 +11223,11 @@ async function startServer() {
       const missingFundIds = clientFundIds.filter((id) => !foundFundSet.has(id) && !deletedSet.has(id));
       const missingCustomerListIds = clientCustomerListIds.filter((id) => !foundCustomerListSet.has(id) && !deletedSet.has(id));
       const missingEmployeeIds = clientEmployeeIds.filter((id) => !foundEmployeeSet.has(id) && !deletedSet.has(id));
+      const missingAppointmentIds = clientAppointmentIds.filter((id) => !foundAppointmentSet.has(id) && !deletedSet.has(id));
+      const missingFundTxIds = clientFundTxIds.filter((id) => !foundFundTxSet.has(id) && !deletedSet.has(id));
+      const missingEmployeeTxIds = clientEmployeeTxIds.filter((id) => !foundEmployeeTxSet.has(id) && !deletedSet.has(id));
+      const missingCustomerIds = clientCustomerIds.filter((id) => !foundCustomerSet.has(id) && !deletedSet.has(id));
+      const missingPaymentConflictIds = clientPaymentConflictIds.filter((id) => !foundPaymentConflictSet.has(id) && !deletedSet.has(id));
 
       const totalMissing =
         missingContractIds.length +
@@ -11171,7 +11236,12 @@ async function startServer() {
         missingRepIds.length +
         missingFundIds.length +
         missingCustomerListIds.length +
-        missingEmployeeIds.length;
+        missingEmployeeIds.length +
+        missingAppointmentIds.length +
+        missingFundTxIds.length +
+        missingEmployeeTxIds.length +
+        missingCustomerIds.length +
+        missingPaymentConflictIds.length;
 
       const matched = totalMissing === 0;
 
@@ -11218,6 +11288,11 @@ async function startServer() {
         missingFundIds,
         missingCustomerListIds,
         missingEmployeeIds,
+        missingAppointmentIds,
+        missingFundTxIds,
+        missingEmployeeTxIds,
+        missingCustomerIds,
+        missingPaymentConflictIds,
         confirmedContractCount: foundContractSet.size,
         confirmedPaymentCount: foundPaymentSet.size,
         serverContractCount,

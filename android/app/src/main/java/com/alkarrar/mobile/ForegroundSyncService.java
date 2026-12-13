@@ -544,11 +544,41 @@ public class ForegroundSyncService extends Service {
     public static synchronized void persistPendingQueueFromWeb(Context context, String queueJson, String serverUrl) {
         if (context == null || queueJson == null) return;
         try {
+            // Strip any IDs already recorded as synced natively so WebView snapshots cannot resurrect them
+            String filteredQueueJson = queueJson;
+            try {
+                SharedPreferences alkPrefs = context.getSharedPreferences(PREFS_ALKARRAR, Context.MODE_PRIVATE);
+                String rawSynced = alkPrefs.getString(KEY_NATIVE_SYNCED_IDS, "[]");
+                if (rawSynced != null && rawSynced.startsWith("[") && !rawSynced.equals("[]")) {
+                    JSONArray syncedArr = new JSONArray(rawSynced);
+                    if (syncedArr.length() > 0 && queueJson.trim().startsWith("[")) {
+                        java.util.HashSet<String> syncedSet = new java.util.HashSet<>();
+                        for (int i = 0; i < syncedArr.length(); i++) {
+                            String sid = syncedArr.optString(i, "");
+                            if (!sid.isEmpty()) syncedSet.add(sid);
+                        }
+                        JSONArray rawQueueArr = new JSONArray(queueJson);
+                        JSONArray cleanQueueArr = new JSONArray();
+                        for (int i = 0; i < rawQueueArr.length(); i++) {
+                            JSONObject obj = rawQueueArr.optJSONObject(i);
+                            if (obj != null) {
+                                String oid = obj.optString("id", "");
+                                String st = obj.optString("status", "pending");
+                                if (!syncedSet.contains(oid) && !"synced".equals(st)) {
+                                    cleanQueueArr.put(obj);
+                                }
+                            }
+                        }
+                        filteredQueueJson = cleanQueueArr.toString();
+                    }
+                }
+            } catch (Throwable ignored) {}
+
             // 1. Write atomically to internal files directory
             File file = new File(context.getFilesDir(), FILE_NAME_QUEUE);
             File tempFile = new File(context.getFilesDir(), FILE_NAME_QUEUE + ".tmp");
             try (FileOutputStream fos = new FileOutputStream(tempFile)) {
-                fos.write(queueJson.getBytes("UTF-8"));
+                fos.write(filteredQueueJson.getBytes("UTF-8"));
                 fos.flush();
             }
             if (tempFile.exists()) {
@@ -569,7 +599,7 @@ public class ForegroundSyncService extends Service {
                     SharedPreferences prefs = context.getSharedPreferences(pName, Context.MODE_PRIVATE);
                     SharedPreferences.Editor editor = prefs.edit();
                     for (String k : keyNames) {
-                        editor.putString(k, queueJson);
+                        editor.putString(k, filteredQueueJson);
                     }
                     if (serverUrl != null && !serverUrl.trim().isEmpty()) {
                         editor.putString(KEY_SERVER_URL, serverUrl.trim());
@@ -881,17 +911,47 @@ public class ForegroundSyncService extends Service {
 
                                 int sCode = sConn.getResponseCode();
                                 String sCt = sConn.getContentType();
+                                sConn.disconnect();
                                 if ((sCode >= 200 && sCode < 300 && (sCt == null || !sCt.toLowerCase().contains("text/html")))
+                                        || sCode == 409
                                         || (isDelete && (sCode == 404 || sCode == 410))) {
                                     if (actionId != null) {
                                         chunkVerifiedIds.add(actionId);
                                     }
+                                } else if (isUpdate && (sCode == 404 || sCode == 405) && customEp == null) {
+                                    // Fallback PUT -> POST once if update target doesn't exist yet on server
+                                    HttpURLConnection postConn = null;
+                                    try {
+                                        URL postUrl = new URL(primaryBaseUrl + "/api/" + table);
+                                        postConn = (HttpURLConnection) postUrl.openConnection();
+                                        postConn.setRequestMethod("POST");
+                                        postConn.setRequestProperty("Content-Type", "application/json; charset=UTF-8");
+                                        postConn.setRequestProperty("Accept", "application/json");
+                                        postConn.setConnectTimeout(5000);
+                                        postConn.setReadTimeout(8000);
+                                        postConn.setDoOutput(true);
+                                        byte[] rowBytes = payload.toString().getBytes("UTF-8");
+                                        OutputStream pOs = postConn.getOutputStream();
+                                        pOs.write(rowBytes);
+                                        pOs.flush();
+                                        pOs.close();
+                                        int pCode = postConn.getResponseCode();
+                                        String pCt = postConn.getContentType();
+                                        if ((pCode >= 200 && pCode < 300 && (pCt == null || !pCt.toLowerCase().contains("text/html"))) || pCode == 409) {
+                                            if (actionId != null) {
+                                                chunkVerifiedIds.add(actionId);
+                                            }
+                                        }
+                                        postConn.disconnect();
+                                    } catch (Throwable pErr) {
+                                        if (postConn != null) {
+                                            try { postConn.disconnect(); } catch (Throwable ignored) {}
+                                        }
+                                    }
                                 } else if (sCode == 502 || sCode == 503 || sCode == 504) {
                                     networkUnreachable = true;
-                                    sConn.disconnect();
                                     break;
                                 }
-                                sConn.disconnect();
                             } catch (Throwable sErr) {
                                 if (sConn != null) {
                                     try { sConn.disconnect(); } catch (Throwable ignored) {}

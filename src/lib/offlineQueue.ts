@@ -149,131 +149,166 @@ function getMetaPayloadForSw() {
   return { origins, serverUrl };
 }
 
+// Monotonic serialized task chain so out-of-order IDB / Preferences writes can NEVER resurrect removed actions
+let queuePersistChain: Promise<void> = Promise.resolve();
+function enqueuePersistTask(task: () => Promise<void>): Promise<void> {
+  const next = queuePersistChain.then(task, task).catch(() => {});
+  queuePersistChain = next;
+  return next;
+}
+
 /**
  * Save an action to IndexedDB (and mirror to secondary DB)
  */
 export async function saveActionToIndexedDb(action: PendingAction): Promise<void> {
-  const metaPayload = getMetaPayloadForSw();
-  const savePrimary = async () => {
-    try {
-      const db = await openIndexedDb(DB_NAME, STORE_NAME);
-      const tx = db.transaction(STORE_NAME, 'readwrite');
-      const store = tx.objectStore(STORE_NAME);
-      store.put(action);
-
-      // Save server URL metadata for background service worker
+  return enqueuePersistTask(async () => {
+    if (!action || !action.id || inMemorySyncedIds.has(action.id) || getPermanentlySyncedIds().has(action.id)) {
+      return;
+    }
+    const metaPayload = getMetaPayloadForSw();
+    const savePrimary = async () => {
       try {
-        store.put({ id: '__meta_server_url__', type: '__META_CONFIG__', payload: metaPayload, timestamp: Date.now(), status: 'synced' });
+        const db = await openIndexedDb(DB_NAME, STORE_NAME);
+        const tx = db.transaction(STORE_NAME, 'readwrite');
+        const store = tx.objectStore(STORE_NAME);
+        store.put(action);
+
+        try {
+          store.put({ id: '__meta_server_url__', type: '__META_CONFIG__', payload: metaPayload, timestamp: Date.now(), status: 'synced' });
+        } catch (e) {}
+
+        await new Promise((resolve) => {
+          tx.oncomplete = resolve;
+          tx.onerror = resolve;
+          tx.onabort = resolve;
+        });
       } catch (e) {}
+    };
 
-      await new Promise((resolve) => {
-        tx.oncomplete = resolve;
-        tx.onerror = resolve;
-        tx.onabort = resolve;
-      });
-    } catch (e) {}
-  };
-
-  const saveSecondary = async () => {
-    try {
-      const db2 = await openIndexedDb(SECONDARY_DB_NAME, SECONDARY_STORE_NAME);
-      const tx2 = db2.transaction(SECONDARY_STORE_NAME, 'readwrite');
-      const store2 = tx2.objectStore(SECONDARY_STORE_NAME);
-      store2.put(action);
+    const saveSecondary = async () => {
       try {
-        store2.put({ id: '__meta_server_url__', type: '__META_CONFIG__', payload: metaPayload, timestamp: Date.now(), status: 'synced' });
+        const db2 = await openIndexedDb(SECONDARY_DB_NAME, SECONDARY_STORE_NAME);
+        const tx2 = db2.transaction(SECONDARY_STORE_NAME, 'readwrite');
+        const store2 = tx2.objectStore(SECONDARY_STORE_NAME);
+        store2.put(action);
+        try {
+          store2.put({ id: '__meta_server_url__', type: '__META_CONFIG__', payload: metaPayload, timestamp: Date.now(), status: 'synced' });
+        } catch (e) {}
+        await new Promise((resolve) => {
+          tx2.oncomplete = resolve;
+          tx2.onerror = resolve;
+          tx2.onabort = resolve;
+        });
       } catch (e) {}
-      await new Promise((resolve) => {
-        tx2.oncomplete = resolve;
-        tx2.onerror = resolve;
-        tx2.onabort = resolve;
-      });
-    } catch (e) {}
-  };
+    };
 
-  await withTimeout(Promise.all([savePrimary(), saveSecondary()]), 2500, null);
+    await withTimeout(Promise.all([savePrimary(), saveSecondary()]), 2500, null);
+  });
+}
+
+/**
+ * Remove one or multiple actions by ID from IndexedDB cleanly inside serialized chain
+ */
+export async function deleteActionsFromIndexedDb(ids: string[]): Promise<void> {
+  if (!Array.isArray(ids) || ids.length === 0) return;
+  return enqueuePersistTask(async () => {
+    const delPrimary = async () => {
+      try {
+        const db = await openIndexedDb(DB_NAME, STORE_NAME);
+        const tx = db.transaction(STORE_NAME, 'readwrite');
+        const store = tx.objectStore(STORE_NAME);
+        for (const id of ids) {
+          if (id) store.delete(id);
+        }
+        await new Promise((resolve) => {
+          tx.oncomplete = resolve;
+          tx.onerror = resolve;
+          tx.onabort = resolve;
+        });
+      } catch (e) {}
+    };
+
+    const delSecondary = async () => {
+      try {
+        const db2 = await openIndexedDb(SECONDARY_DB_NAME, SECONDARY_STORE_NAME);
+        const tx2 = db2.transaction(SECONDARY_STORE_NAME, 'readwrite');
+        const store2 = tx2.objectStore(SECONDARY_STORE_NAME);
+        for (const id of ids) {
+          if (id) store2.delete(id);
+        }
+        await new Promise((resolve) => {
+          tx2.oncomplete = resolve;
+          tx2.onerror = resolve;
+          tx2.onabort = resolve;
+        });
+      } catch (e) {}
+    };
+
+    await withTimeout(Promise.all([delPrimary(), delSecondary()]), 2500, null);
+  });
 }
 
 /**
  * Remove an action by ID from IndexedDB
  */
 export async function deleteActionFromIndexedDb(id: string): Promise<void> {
-  const delPrimary = async () => {
-    try {
-      const db = await openIndexedDb(DB_NAME, STORE_NAME);
-      const tx = db.transaction(STORE_NAME, 'readwrite');
-      tx.objectStore(STORE_NAME).delete(id);
-      await new Promise((resolve) => {
-        tx.oncomplete = resolve;
-        tx.onerror = resolve;
-        tx.onabort = resolve;
-      });
-    } catch (e) {}
-  };
-
-  const delSecondary = async () => {
-    try {
-      const db2 = await openIndexedDb(SECONDARY_DB_NAME, SECONDARY_STORE_NAME);
-      const tx2 = db2.transaction(SECONDARY_STORE_NAME, 'readwrite');
-      tx2.objectStore(SECONDARY_STORE_NAME).delete(id);
-      await new Promise((resolve) => {
-        tx2.oncomplete = resolve;
-        tx2.onerror = resolve;
-        tx2.onabort = resolve;
-      });
-    } catch (e) {}
-  };
-
-  await withTimeout(Promise.all([delPrimary(), delSecondary()]), 2500, null);
+  if (!id) return;
+  return deleteActionsFromIndexedDb([id]);
 }
 
 /**
  * Sync entire memory/localStorage queue snapshot to IndexedDB
  */
 async function syncQueueToIndexedDb(queue: PendingAction[]): Promise<void> {
-  const metaPayload = getMetaPayloadForSw();
-  const syncPrimary = async () => {
-    try {
-      const db = await openIndexedDb(DB_NAME, STORE_NAME);
-      const tx = db.transaction(STORE_NAME, 'readwrite');
-      const store = tx.objectStore(STORE_NAME);
-      store.clear();
-      for (const item of queue) {
-        store.put(item);
-      }
+  return enqueuePersistTask(async () => {
+    const permSet = getPermanentlySyncedIds();
+    const cleanQueue = (Array.isArray(queue) ? queue : []).filter(
+      (item) => item && item.id && item.status !== 'synced' && !inMemorySyncedIds.has(item.id) && !permSet.has(item.id)
+    );
+    const metaPayload = getMetaPayloadForSw();
+    const syncPrimary = async () => {
       try {
-        store.put({ id: '__meta_server_url__', type: '__META_CONFIG__', payload: metaPayload, timestamp: Date.now(), status: 'synced' });
-      } catch (e) {}
+        const db = await openIndexedDb(DB_NAME, STORE_NAME);
+        const tx = db.transaction(STORE_NAME, 'readwrite');
+        const store = tx.objectStore(STORE_NAME);
+        store.clear();
+        for (const item of cleanQueue) {
+          store.put(item);
+        }
+        try {
+          store.put({ id: '__meta_server_url__', type: '__META_CONFIG__', payload: metaPayload, timestamp: Date.now(), status: 'synced' });
+        } catch (e) {}
 
-      await new Promise((resolve) => {
-        tx.oncomplete = resolve;
-        tx.onerror = resolve;
-        tx.onabort = resolve;
-      });
-    } catch (err) {}
-  };
+        await new Promise((resolve) => {
+          tx.oncomplete = resolve;
+          tx.onerror = resolve;
+          tx.onabort = resolve;
+        });
+      } catch (err) {}
+    };
 
-  const syncSecondary = async () => {
-    try {
-      const db2 = await openIndexedDb(SECONDARY_DB_NAME, SECONDARY_STORE_NAME);
-      const tx2 = db2.transaction(SECONDARY_STORE_NAME, 'readwrite');
-      const store2 = tx2.objectStore(SECONDARY_STORE_NAME);
-      store2.clear();
-      for (const item of queue) {
-        store2.put(item);
-      }
+    const syncSecondary = async () => {
       try {
-        store2.put({ id: '__meta_server_url__', type: '__META_CONFIG__', payload: metaPayload, timestamp: Date.now(), status: 'synced' });
+        const db2 = await openIndexedDb(SECONDARY_DB_NAME, SECONDARY_STORE_NAME);
+        const tx2 = db2.transaction(SECONDARY_STORE_NAME, 'readwrite');
+        const store2 = tx2.objectStore(SECONDARY_STORE_NAME);
+        store2.clear();
+        for (const item of cleanQueue) {
+          store2.put(item);
+        }
+        try {
+          store2.put({ id: '__meta_server_url__', type: '__META_CONFIG__', payload: metaPayload, timestamp: Date.now(), status: 'synced' });
+        } catch (e) {}
+        await new Promise((resolve) => {
+          tx2.oncomplete = resolve;
+          tx2.onerror = resolve;
+          tx2.onabort = resolve;
+        });
       } catch (e) {}
-      await new Promise((resolve) => {
-        tx2.oncomplete = resolve;
-        tx2.onerror = resolve;
-        tx2.onabort = resolve;
-      });
-    } catch (e) {}
-  };
+    };
 
-  await withTimeout(Promise.all([syncPrimary(), syncSecondary()]), 3000, null);
+    await withTimeout(Promise.all([syncPrimary(), syncSecondary()]), 3000, null);
+  });
 }
 
 let lastUserInteractionTime = 0;
@@ -323,13 +358,40 @@ export function isUserActivelyTypingOrInputFocused(): boolean {
 
 let queueListeners: Array<(count: number) => void> = [];
 let lastNotifiedQueueCount: number = -1;
+const DIRECT_INFLIGHT_WINDOW_MS = 6500;
+
+export function getVisiblePendingCount(queue?: PendingAction[]): number {
+  const list = Array.isArray(queue) ? queue : getPendingQueueSync();
+  const now = Date.now();
+  const isOnline = typeof navigator === 'undefined' ? true : navigator.onLine !== false;
+  let visible = 0;
+  for (const item of list) {
+    if (!item || item.status === 'synced') continue;
+    if (isOnline) {
+      const inFlightAt = inFlightDirectActionIds.get(item.id);
+      if (inFlightAt && now - inFlightAt < DIRECT_INFLIGHT_WINDOW_MS) {
+        continue;
+      }
+    }
+    visible++;
+  }
+  return visible;
+}
 
 export function subscribeToQueueChange(listener: (count: number) => void): () => void {
   queueListeners.push(listener);
+  // Emit synchronously first so UI badge matches localStorage immediately without waiting for IDB/Preferences
+  try {
+    const syncCount = getVisiblePendingCount(getPendingQueueSync());
+    lastNotifiedQueueCount = syncCount;
+    listener(syncCount);
+  } catch (e) {}
   getPendingQueue().then((q) => {
-    const activeCount = q.filter((i) => i.status !== 'synced').length;
-    lastNotifiedQueueCount = activeCount;
-    listener(activeCount);
+    const activeCount = getVisiblePendingCount(q);
+    if (lastNotifiedQueueCount !== activeCount) {
+      lastNotifiedQueueCount = activeCount;
+      listener(activeCount);
+    }
   });
   return () => {
     queueListeners = queueListeners.filter((l) => l !== listener);
@@ -512,16 +574,36 @@ export async function getPendingQueue(): Promise<PendingAction[]> {
       }
     } catch (e) {}
 
+    // Also consume any synced IDs recorded by Capacitor BackgroundRunner (alkarrar_native_synced_ids)
+    if (isNativeOrApkEnvironment()) {
+      try {
+        const { value: runnerSyncedRaw } = await withTimeout(
+          Preferences.get({ key: 'alkarrar_native_synced_ids' }),
+          300,
+          { value: null } as any
+        );
+        if (runnerSyncedRaw && runnerSyncedRaw.startsWith('[') && runnerSyncedRaw.endsWith(']')) {
+          const runnerArr = JSON.parse(runnerSyncedRaw);
+          if (Array.isArray(runnerArr) && runnerArr.length > 0) {
+            nativeSyncedIds.push(...runnerArr.filter(Boolean));
+            Preferences.set({ key: 'alkarrar_native_synced_ids', value: '[]' }).catch(() => {});
+          }
+        }
+      } catch (e) {}
+    }
+
     if (nativeSyncedIds.length > 0 || swSyncedIds.length > 0) {
       markActionIdsAsPermanentlySynced([...swSyncedIds, ...nativeSyncedIds]);
     }
     const permanentlySyncedSet = getPermanentlySyncedIds();
 
     let prefList: any[] = [];
-    try {
-      const { value } = await Preferences.get({ key: QUEUE_KEY });
-      if (value) prefList = JSON.parse(value);
-    } catch (e) {}
+    if (isNativeOrApkEnvironment()) {
+      try {
+        const { value } = await withTimeout(Preferences.get({ key: QUEUE_KEY }), 300, { value: null } as any);
+        if (value) prefList = JSON.parse(value);
+      } catch (e) {}
+    }
 
     let localList: any[] = [];
     try {
@@ -609,52 +691,65 @@ let lastNativeSyncSignature = '';
 
 export async function syncToNativeAndroidAsync(queue: PendingAction[], triggerImmediateService = false): Promise<void> {
   if (typeof window === 'undefined') return;
-  try {
-    const cleanQueue = Array.isArray(queue)
-      ? queue.filter((i) => i && i.status !== 'synced' && !inMemorySyncedIds.has(i.id))
-      : [];
-    const jsonStr = JSON.stringify(cleanQueue);
-    const serverUrl = getApiBaseUrl() || (isNativeOrApkEnvironment() ? CANDIDATE_SERVERS[0] : window.location.origin);
-    const signature = `${serverUrl}|${jsonStr}`;
-    if (!triggerImmediateService && signature === lastNativeSyncSignature) {
-      return;
-    }
-    lastNativeSyncSignature = signature;
-
-    // 1. Direct Native JavascriptInterface Bridge
-    const bridge =
-      (window as any).AndroidInterface ||
-      (window as any).AndroidPrinter ||
-      (window as any).Android ||
-      (window as any).AndroidBridge;
-
-    if (bridge) {
-      if (triggerImmediateService && cleanQueue.length > 0 && typeof bridge.triggerImmediateCloseSync === 'function') {
-        bridge.triggerImmediateCloseSync(jsonStr, serverUrl);
-      } else if (typeof bridge.syncPendingQueueToNative === 'function') {
-        bridge.syncPendingQueueToNative(jsonStr, serverUrl);
-      } else if (typeof bridge.triggerImmediateCloseSync === 'function' && cleanQueue.length > 0) {
-        bridge.triggerImmediateCloseSync(jsonStr, serverUrl);
+  return enqueuePersistTask(async () => {
+    try {
+      const permSet = getPermanentlySyncedIds();
+      // Always re-filter against permanentlySynced & inMemorySyncedIds AND intersect with current localStorage snapshot
+      // so stale background snapshots never overwrite a freshly cleared queue
+      const latestSyncSet = new Set(getPendingQueueSync().map((i) => i.id));
+      const cleanQueue = Array.isArray(queue)
+        ? queue.filter(
+            (i) =>
+              i &&
+              i.status !== 'synced' &&
+              !inMemorySyncedIds.has(i.id) &&
+              !permSet.has(i.id) &&
+              (latestSyncSet.size === 0 ? false : latestSyncSet.has(i.id))
+          )
+        : [];
+      const jsonStr = JSON.stringify(cleanQueue);
+      const serverUrl = getApiBaseUrl() || (isNativeOrApkEnvironment() ? CANDIDATE_SERVERS[0] : window.location.origin);
+      const signature = `${serverUrl}|${jsonStr}`;
+      if (!triggerImmediateService && signature === lastNativeSyncSignature) {
+        return;
       }
-    }
+      lastNativeSyncSignature = signature;
 
-    // 2. Multi-prefix Capacitor Preferences storage (only needed on Native APK where Java reads SharedPreferences)
-    if (isNativeOrApkEnvironment()) {
-      try {
-        const prefPromises: Promise<any>[] = [
-          Preferences.set({ key: QUEUE_KEY, value: jsonStr }).catch(() => {}),
-          Preferences.set({ key: `CapacitorStorage.${QUEUE_KEY}`, value: jsonStr }).catch(() => {}),
-          Preferences.set({ key: `CapacitorPreferences.${QUEUE_KEY}`, value: jsonStr }).catch(() => {}),
-          Preferences.set({ key: `_cap_${QUEUE_KEY}`, value: jsonStr }).catch(() => {}),
-        ];
-        if (serverUrl) {
-          prefPromises.push(Preferences.set({ key: 'alkarrar_backend_server_url', value: serverUrl }).catch(() => {}));
-          prefPromises.push(Preferences.set({ key: 'CapacitorStorage.alkarrar_backend_server_url', value: serverUrl }).catch(() => {}));
+      // 1. Direct Native JavascriptInterface Bridge
+      const bridge =
+        (window as any).AndroidInterface ||
+        (window as any).AndroidPrinter ||
+        (window as any).Android ||
+        (window as any).AndroidBridge;
+
+      if (bridge) {
+        if (triggerImmediateService && cleanQueue.length > 0 && typeof bridge.triggerImmediateCloseSync === 'function') {
+          bridge.triggerImmediateCloseSync(jsonStr, serverUrl);
+        } else if (typeof bridge.syncPendingQueueToNative === 'function') {
+          bridge.syncPendingQueueToNative(jsonStr, serverUrl);
+        } else if (typeof bridge.triggerImmediateCloseSync === 'function' && cleanQueue.length > 0) {
+          bridge.triggerImmediateCloseSync(jsonStr, serverUrl);
         }
-        await withTimeout(Promise.allSettled(prefPromises), 500, null);
-      } catch (e) {}
-    }
-  } catch (e) {}
+      }
+
+      // 2. Multi-prefix Capacitor Preferences storage (only needed on Native APK where Java reads SharedPreferences)
+      if (isNativeOrApkEnvironment()) {
+        try {
+          const prefPromises: Promise<any>[] = [
+            Preferences.set({ key: QUEUE_KEY, value: jsonStr }).catch(() => {}),
+            Preferences.set({ key: `CapacitorStorage.${QUEUE_KEY}`, value: jsonStr }).catch(() => {}),
+            Preferences.set({ key: `CapacitorPreferences.${QUEUE_KEY}`, value: jsonStr }).catch(() => {}),
+            Preferences.set({ key: `_cap_${QUEUE_KEY}`, value: jsonStr }).catch(() => {}),
+          ];
+          if (serverUrl) {
+            prefPromises.push(Preferences.set({ key: 'alkarrar_backend_server_url', value: serverUrl }).catch(() => {}));
+            prefPromises.push(Preferences.set({ key: 'CapacitorStorage.alkarrar_backend_server_url', value: serverUrl }).catch(() => {}));
+          }
+          await withTimeout(Promise.allSettled(prefPromises), 500, null);
+        } catch (e) {}
+      }
+    } catch (e) {}
+  });
 }
 
 /**
@@ -704,8 +799,80 @@ export function markActionInFlightDirect(id: string): void {
   if (id) inFlightDirectActionIds.set(id, Date.now());
 }
 
-export function clearActionInFlightDirect(id: string): void {
-  if (id) inFlightDirectActionIds.delete(id);
+export function clearActionInFlightDirect(id: string, revealIfStillPending = false): void {
+  if (!id) return;
+  inFlightDirectActionIds.delete(id);
+  if (revealIfStillPending) {
+    const visibleCount = getVisiblePendingCount(getPendingQueueSync());
+    notifyQueueListeners(visibleCount, true);
+  }
+}
+
+const CREATE_ACTION_TYPES_BY_TABLE: Record<string, string[]> = {
+  contracts: ['CREATE_CONTRACT', 'ADD_SALE'],
+  payments: ['CREATE_PAYMENT', 'RECORD_PAYMENT', 'ADD_PAYMENT'],
+  inventory: ['CREATE_INVENTORY'],
+  reps: ['CREATE_REP'],
+  funds: ['CREATE_FUND'],
+  customer_lists: ['CREATE_CUSTOMER_LIST'],
+  customers: ['CREATE_CUSTOMER'],
+  employees: ['CREATE_EMPLOYEE'],
+  fund_transactions: ['CREATE_FUND_TX', 'CREATE_FUND_TRANSACTION'],
+  employee_transactions: ['CREATE_EMPLOYEE_TX', 'CREATE_EMPLOYEE_TRANSACTION'],
+  payment_conflicts: ['CREATE_PAYMENT_CONFLICT'],
+  appointments: ['CREATE_APPOINTMENT', 'APPOINTMENT_CREATE'],
+};
+
+/**
+ * Synchronously retire pending CREATE actions whose entity IDs were already confirmed present on PostgreSQL
+ */
+export function clearPendingActionsForServerConfirmedIds(tableName: string, serverIds: Set<string>): number {
+  if (!tableName || !serverIds || serverIds.size === 0) return 0;
+  const actionTypes = CREATE_ACTION_TYPES_BY_TABLE[tableName];
+  if (!actionTypes || actionTypes.length === 0) return 0;
+
+  try {
+    const raw = localStorage.getItem(QUEUE_KEY);
+    if (!raw) return 0;
+    const list = JSON.parse(raw);
+    if (!Array.isArray(list) || list.length === 0) return 0;
+
+    const typeSet = new Set(actionTypes);
+    const now = Date.now();
+    const confirmedActionIds: string[] = [];
+    const remaining: PendingAction[] = [];
+
+    for (const item of list) {
+      if (!item || !item.id) continue;
+      const eid = String(typeof item.payload === 'string' ? item.payload : (item.payload?.id || ''));
+      const ageMs = now - (Number(item.timestamp) || 0);
+      const isActiveDirect = inFlightDirectActionIds.has(item.id) && ageMs < DIRECT_INFLIGHT_WINDOW_MS;
+      if (!isActiveDirect && eid && typeSet.has(item.type) && serverIds.has(eid)) {
+        confirmedActionIds.push(item.id);
+        inMemorySyncedIds.add(item.id);
+        inFlightDirectActionIds.delete(item.id);
+      } else if (!inMemorySyncedIds.has(item.id)) {
+        remaining.push(item);
+      }
+    }
+
+    if (confirmedActionIds.length === 0) return 0;
+
+    markActionIdsAsPermanentlySynced(confirmedActionIds);
+    localStorage.setItem(QUEUE_KEY, JSON.stringify(remaining));
+    notifyQueueListeners(getVisiblePendingCount(remaining), true);
+
+    void (async () => {
+      try {
+        await deleteActionsFromIndexedDb(confirmedActionIds);
+        await syncToNativeAndroidAsync(remaining, false);
+      } catch (e) {}
+    })();
+
+    return confirmedActionIds.length;
+  } catch {
+    return 0;
+  }
 }
 
 /**
@@ -714,7 +881,7 @@ export function clearActionInFlightDirect(id: string): void {
 export async function addToPendingQueue(
   type: string,
   payload: any,
-  options?: { deferFlushMs?: number; skipIdleVerify?: boolean }
+  options?: { deferFlushMs?: number; skipIdleVerify?: boolean; directOnlineAttempt?: boolean }
 ): Promise<PendingAction> {
   const action: PendingAction = {
     id: `${Date.now()}_${Math.random().toString(36).substr(2, 9)}`,
@@ -727,6 +894,12 @@ export async function addToPendingQueue(
     syncedAt: null,
     lastAttemptAt: null,
   };
+
+  const isOnline = typeof navigator === 'undefined' ? true : navigator.onLine !== false;
+  if (options?.directOnlineAttempt && isOnline) {
+    // Register in-flight BEFORE notifying listeners so online saves never flash "معلق (1)" while uploading cleanly
+    inFlightDirectActionIds.set(action.id, Date.now());
+  }
 
   // 1. Instantaneous sub-millisecond synchronous commit to localStorage & memory snapshot
   let currentSyncQueue: PendingAction[] = [];
@@ -757,16 +930,14 @@ export async function addToPendingQueue(
     currentSyncQueue.push(action);
     localStorage.setItem(QUEUE_KEY, JSON.stringify(currentSyncQueue));
 
-    const pendingCount = currentSyncQueue.filter((i) => i.status !== 'synced').length;
-    notifyQueueListeners(pendingCount);
+    notifyQueueListeners(getVisiblePendingCount(currentSyncQueue));
   } catch (e) {
     console.warn('Fast local queue write notice:', e);
   }
 
-  // 2. Persist to IndexedDB & sync to native Android asynchronously after allowing immediate REST saves to settle cleanly
+  // 2. Persist to IndexedDB & sync to native Android asynchronously (serialized via queuePersistChain)
   setTimeout(async () => {
     try {
-      // Prevent resurrection race if saveToPostgres/removeFromPendingQueue already removed this action before timeout ran
       const permanentlySynced = getPermanentlySyncedIds();
       if (inMemorySyncedIds.has(action.id) || permanentlySynced.has(action.id)) {
         const freshList = getPendingQueueSync();
@@ -787,12 +958,12 @@ export async function addToPendingQueue(
     }
   }, 0);
 
-  // 3. Trigger fast background network flush fallback if online without starving older queued items
-  if (typeof navigator !== 'undefined' && navigator.onLine !== false) {
-    const requestedDelay = typeof options?.deferFlushMs === 'number' ? options.deferFlushMs : 250;
+  // 3. Schedule fast background batch flush ONLY when offline or when there is no active direct REST attempt
+  // (When directOnlineAttempt is active, saveToPostgres handles direct upload & triggers flushPendingQueue in 60ms on failure)
+  if (isOnline && !options?.directOnlineAttempt) {
+    const requestedDelay = typeof options?.deferFlushMs === 'number' ? options.deferFlushMs : 200;
     const flushDelay = Math.max(80, Math.min(requestedDelay, 450));
     const nowTimer = Date.now();
-    // Do NOT push an already-scheduled timer forward if it is due soon
     if (!bgFlushTimer || nowTimer - bgFlushScheduledAt > 600) {
       if (bgFlushTimer) clearTimeout(bgFlushTimer);
       bgFlushScheduledAt = nowTimer;
@@ -823,7 +994,8 @@ export async function removeFromPendingQueue(id: string): Promise<void> {
     inMemorySyncedIds.add(id);
     inFlightDirectActionIds.delete(id);
     markActionIdsAsPermanentlySynced([id]);
-    let remainingCount = 0;
+    let visibleCount = 0;
+    let rawCount = 0;
     try {
       const raw = localStorage.getItem(QUEUE_KEY);
       if (raw) {
@@ -831,13 +1003,14 @@ export async function removeFromPendingQueue(id: string): Promise<void> {
         if (Array.isArray(parsed)) {
           const updatedList = parsed.filter((item: any) => item && item.id !== id && !inMemorySyncedIds.has(item.id));
           localStorage.setItem(QUEUE_KEY, JSON.stringify(updatedList));
-          remainingCount = updatedList.filter((i: any) => i.status !== 'synced').length;
-          notifyQueueListeners(remainingCount, true);
+          rawCount = updatedList.filter((i: any) => i.status !== 'synced').length;
+          visibleCount = getVisiblePendingCount(updatedList);
+          notifyQueueListeners(visibleCount, true);
         }
       }
     } catch (e) {}
 
-    if (remainingCount === 0) {
+    if (rawCount === 0) {
       if (bgFlushTimer) {
         clearTimeout(bgFlushTimer);
         bgFlushTimer = null;
@@ -848,7 +1021,7 @@ export async function removeFromPendingQueue(id: string): Promise<void> {
       }
     }
 
-    // Mirror removals to IndexedDB & native Android without blocking the caller
+    // Mirror removals to IndexedDB & native Android cleanly via serialized persistence chain
     void (async () => {
       try {
         await deleteActionFromIndexedDb(id).catch(() => {});
@@ -872,12 +1045,16 @@ export async function clearPendingQueue(): Promise<void> {
     const existing = await getPendingQueue().catch(() => getPendingQueueSync());
     const allIds = existing.map((a) => a.id).filter(Boolean);
     if (allIds.length > 0) {
+      allIds.forEach((id) => {
+        inMemorySyncedIds.add(id);
+        inFlightDirectActionIds.delete(id);
+      });
       markActionIdsAsPermanentlySynced(allIds);
     }
     localStorage.removeItem(QUEUE_KEY);
-    await syncToNativeAndroidAsync([], false);
-    await syncQueueToIndexedDb([]);
     notifyQueueListeners(0, true);
+    await syncQueueToIndexedDb([]);
+    await syncToNativeAndroidAsync([], false);
     notifyServiceWorker();
   } catch (e) {}
 }
@@ -890,15 +1067,20 @@ export async function clearPendingActionsByFilter(predicate: (action: PendingAct
     const queue = await getPendingQueue();
     const toRemove = queue.filter(predicate);
     const toKeep = queue.filter((a) => !predicate(a));
-    for (const a of toRemove) {
-      markActionIdsAsPermanentlySynced([a.id]);
-      await deleteActionFromIndexedDb(a.id).catch(() => {});
+    const removedIds = toRemove.map((a) => a.id).filter(Boolean);
+    if (removedIds.length > 0) {
+      removedIds.forEach((id) => {
+        inMemorySyncedIds.add(id);
+        inFlightDirectActionIds.delete(id);
+      });
+      markActionIdsAsPermanentlySynced(removedIds);
     }
     const jsonStr = JSON.stringify(toKeep);
     localStorage.setItem(QUEUE_KEY, jsonStr);
-    await syncToNativeAndroidAsync(toKeep, false);
+    notifyQueueListeners(getVisiblePendingCount(toKeep), true);
+    await deleteActionsFromIndexedDb(removedIds).catch(() => {});
     await syncQueueToIndexedDb(toKeep).catch(() => {});
-    notifyQueueListeners(toKeep.filter((i) => i.status !== 'synced').length, true);
+    await syncToNativeAndroidAsync(toKeep, false);
     notifyServiceWorker();
   } catch (e) {}
 }
@@ -1161,22 +1343,29 @@ async function executeActionViaRestEndpoint(action: PendingAction): Promise<bool
       return true;
     }
 
-    // If PUT failed (e.g. record not yet created on server) and we have a POST upsert fallback, try POST
-    if ((!res || !res.ok) && method === 'PUT' && fallbackPostEndpoint && typeof payload === 'object') {
+    // If PUT got an actual 404/405/400 response from the server (NOT a network timeout/5xx) and we have a POST upsert fallback, try POST once
+    if (
+      res &&
+      !res.ok &&
+      (res.status === 404 || res.status === 405 || res.status === 400) &&
+      method === 'PUT' &&
+      fallbackPostEndpoint &&
+      typeof payload === 'object'
+    ) {
       res = await fetchWithFallback(fallbackPostEndpoint, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: bodyJson,
-      }, 8000);
+      }, 7000);
     }
 
     // For REJECT_PAYMENT_CONFLICT if PUT returned 404/405, fallback to DELETE
-    if ((!res || !res.ok) && type === 'REJECT_PAYMENT_CONFLICT' && endpoint) {
-      res = await fetchWithFallback(endpoint, { method: 'DELETE' }, 8000);
+    if (res && !res.ok && (res.status === 404 || res.status === 405) && type === 'REJECT_PAYMENT_CONFLICT' && endpoint) {
+      res = await fetchWithFallback(endpoint, { method: 'DELETE' }, 7000);
       if (res && (res.status === 404 || res.status === 410)) return true;
     }
 
-    if (!res || !res.ok || res.status < 200 || res.status >= 300) {
+    if (!res) {
       return false;
     }
     if (res.url && res.url.includes('accounts.google.com')) {
@@ -1184,6 +1373,15 @@ async function executeActionViaRestEndpoint(action: PendingAction): Promise<bool
     }
     const ct = (res.headers?.get('content-type') || '').toLowerCase();
     if (ct.includes('text/html')) {
+      return false;
+    }
+
+    // Duplicate already exists (409) or deleting missing target (404/410) -> confirmed synced
+    if (res.status === 409 || (method === 'DELETE' && (res.status === 404 || res.status === 410))) {
+      return true;
+    }
+
+    if (!res.ok || res.status < 200 || res.status >= 300) {
       return false;
     }
     if (res.status === 204) {
@@ -1241,6 +1439,23 @@ async function getPendingQueueFastForUpload(): Promise<PendingAction[]> {
         }
       }
     } catch (e) {}
+
+    if (isNativeOrApkEnvironment()) {
+      try {
+        const { value: runnerSyncedRaw } = await withTimeout(
+          Preferences.get({ key: 'alkarrar_native_synced_ids' }),
+          250,
+          { value: null } as any
+        );
+        if (runnerSyncedRaw && runnerSyncedRaw.startsWith('[') && runnerSyncedRaw.endsWith(']')) {
+          const runnerArr = JSON.parse(runnerSyncedRaw);
+          if (Array.isArray(runnerArr) && runnerArr.length > 0) {
+            nativeSyncedIds.push(...runnerArr.filter(Boolean));
+            Preferences.set({ key: 'alkarrar_native_synced_ids', value: '[]' }).catch(() => {});
+          }
+        }
+      } catch (e) {}
+    }
 
     if (nativeSyncedIds.length > 0) {
       markActionIdsAsPermanentlySynced(nativeSyncedIds);
@@ -1318,33 +1533,36 @@ export async function flushPendingQueue(): Promise<{ flushed: number; remaining:
     try {
       const queue = await getPendingQueueFastForUpload();
 
-      // 1. Select ALL un-synced actions, skipping ones just sent directly (< 1s old) so REST + batch don't duplicate
+      // 1. Select ALL un-synced actions, skipping ones actively in direct REST upload (< 6.5s) so REST + batch never collide
       const nowCheck = Date.now();
       let skippedInFlightCount = 0;
+      let maxRemainingGraceMs = 0;
       const actionsToSync = queue.filter((item) => {
         if (item.status === 'synced') return false;
         const inFlightAt = inFlightDirectActionIds.get(item.id);
-        if (inFlightAt && nowCheck - inFlightAt < 1000) {
+        const elapsed = inFlightAt ? nowCheck - inFlightAt : DIRECT_INFLIGHT_WINDOW_MS;
+        if (inFlightAt && elapsed < DIRECT_INFLIGHT_WINDOW_MS) {
           skippedInFlightCount++;
+          const remGrace = DIRECT_INFLIGHT_WINDOW_MS - elapsed;
+          if (remGrace > maxRemainingGraceMs) maxRemainingGraceMs = remGrace;
           return false;
         }
         return true;
       });
 
       if (actionsToSync.length === 0) {
-        const actualPending = queue.filter((i) => i.status !== 'synced').length;
-        if (actualPending === 0) {
-          notifyQueueListeners(0);
-        } else if (skippedInFlightCount > 0 && typeof navigator !== 'undefined' && navigator.onLine !== false) {
+        const visiblePending = getVisiblePendingCount(queue);
+        notifyQueueListeners(visiblePending);
+        if (skippedInFlightCount > 0 && typeof navigator !== 'undefined' && navigator.onLine !== false) {
           if (inFlightRetryTimer) clearTimeout(inFlightRetryTimer);
           inFlightRetryTimer = setTimeout(() => {
             inFlightRetryTimer = null;
             if (getPendingQueueSync().length > 0) {
               flushPendingQueue().catch(() => {});
             }
-          }, 950);
+          }, Math.max(250, maxRemainingGraceMs + 150));
         }
-        return { flushed: 0, remaining: actualPending };
+        return { flushed: 0, remaining: visiblePending };
       }
 
       console.log(`[Offline Sync Engine] Initiating immediate upload for ${actionsToSync.length} offline actions...`);
@@ -1487,18 +1705,28 @@ export async function flushPendingQueue(): Promise<{ flushed: number; remaining:
           const fundIds: string[] = [];
           const customerListIds: string[] = [];
           const employeeIds: string[] = [];
+          const appointmentIds: string[] = [];
+          const fundTxIds: string[] = [];
+          const employeeTxIds: string[] = [];
+          const customerIds: string[] = [];
+          const paymentConflictIds: string[] = [];
 
           for (const a of stillUnverified) {
             const eid = typeof a.payload === 'string' ? a.payload : a.payload?.id;
             if (!eid) continue;
             const sid = String(eid);
-            if (a.type.includes('CONTRACT') || a.type.includes('SALE')) contractIds.push(sid);
-            else if (a.type.includes('PAYMENT') && !a.type.includes('CONFLICT')) paymentIds.push(sid);
+            if (a.type.includes('APPOINTMENT')) appointmentIds.push(sid);
+            else if (a.type.includes('CONTRACT') || a.type.includes('SALE')) contractIds.push(sid);
+            else if (a.type.includes('PAYMENT') && a.type.includes('CONFLICT')) paymentConflictIds.push(sid);
+            else if (a.type.includes('PAYMENT')) paymentIds.push(sid);
             else if (a.type.includes('INVENTORY')) inventoryIds.push(sid);
             else if (a.type.includes('REP')) repIds.push(sid);
-            else if (a.type.includes('FUND') && !a.type.includes('TX') && !a.type.includes('TRANSACTION')) fundIds.push(sid);
+            else if (a.type.includes('FUND_TX') || a.type.includes('FUND_TRANSACTION')) fundTxIds.push(sid);
+            else if (a.type.includes('FUND')) fundIds.push(sid);
             else if (a.type.includes('CUSTOMER_LIST')) customerListIds.push(sid);
-            else if (a.type.includes('EMPLOYEE') && !a.type.includes('TX') && !a.type.includes('TRANSACTION')) employeeIds.push(sid);
+            else if (a.type.includes('CUSTOMER')) customerIds.push(sid);
+            else if (a.type.includes('EMPLOYEE_TX') || a.type.includes('EMPLOYEE_TRANSACTION')) employeeTxIds.push(sid);
+            else if (a.type.includes('EMPLOYEE')) employeeIds.push(sid);
           }
 
           const hasVerifiableIds =
@@ -1508,7 +1736,12 @@ export async function flushPendingQueue(): Promise<{ flushed: number; remaining:
               repIds.length +
               fundIds.length +
               customerListIds.length +
-              employeeIds.length >
+              employeeIds.length +
+              appointmentIds.length +
+              fundTxIds.length +
+              employeeTxIds.length +
+              customerIds.length +
+              paymentConflictIds.length >
             0;
 
           if (hasVerifiableIds) {
@@ -1525,9 +1758,14 @@ export async function flushPendingQueue(): Promise<{ flushed: number; remaining:
                   fundIds,
                   customerListIds,
                   employeeIds,
+                  appointmentIds,
+                  fundTxIds,
+                  employeeTxIds,
+                  customerIds,
+                  paymentConflictIds,
                 }),
               },
-              4000
+              4500
             ).catch(() => null);
 
             if (vRes && vRes.ok) {
@@ -1541,25 +1779,27 @@ export async function flushPendingQueue(): Promise<{ flushed: number; remaining:
                   ...(vData.missingFundIds || []),
                   ...(vData.missingCustomerListIds || []),
                   ...(vData.missingEmployeeIds || []),
+                  ...(vData.missingAppointmentIds || []),
+                  ...(vData.missingFundTxIds || []),
+                  ...(vData.missingEmployeeTxIds || []),
+                  ...(vData.missingCustomerIds || []),
+                  ...(vData.missingPaymentConflictIds || []),
                 ]);
                 const serverDeleted = new Set<string>(Array.isArray(vData.deletedRecordIds) ? vData.deletedRecordIds.map(String) : []);
 
                 for (const a of stillUnverified) {
                   const eid = String(typeof a.payload === 'string' ? a.payload : (a.payload?.id || ''));
                   let confirmedByServer = false;
-                  if (a.type.startsWith('DELETE_') && (!eid || serverDeleted.has(eid))) {
+                  if ((a.type.startsWith('DELETE_') || a.type.endsWith('_DELETE')) && (!eid || serverDeleted.has(eid))) {
                     confirmedByServer = true;
-                  } else if (a.type.startsWith('CREATE_') || a.type === 'ADD_SALE' || a.type === 'RECORD_PAYMENT' || a.type === 'ADD_PAYMENT') {
-                    const isVerifiedTable =
-                      a.type.includes('CONTRACT') ||
-                      a.type.includes('SALE') ||
-                      (a.type.includes('PAYMENT') && !a.type.includes('CONFLICT')) ||
-                      a.type.includes('INVENTORY') ||
-                      a.type.includes('REP') ||
-                      (a.type.includes('FUND') && !a.type.includes('TX') && !a.type.includes('TRANSACTION')) ||
-                      a.type.includes('CUSTOMER_LIST') ||
-                      (a.type.includes('EMPLOYEE') && !a.type.includes('TX') && !a.type.includes('TRANSACTION'));
-                    if (isVerifiedTable && eid && (!missingAll.has(eid) || serverDeleted.has(eid))) {
+                  } else if (
+                    a.type.startsWith('CREATE_') ||
+                    a.type === 'ADD_SALE' ||
+                    a.type === 'RECORD_PAYMENT' ||
+                    a.type === 'ADD_PAYMENT' ||
+                    a.type === 'APPOINTMENT_CREATE'
+                  ) {
+                    if (eid && (!missingAll.has(eid) || serverDeleted.has(eid))) {
                       confirmedByServer = true;
                     }
                   } else if (eid && serverDeleted.has(eid)) {
@@ -1585,6 +1825,7 @@ export async function flushPendingQueue(): Promise<{ flushed: number; remaining:
       for (const act of actionsToSync) {
         if (verifiedSet.has(act.id)) {
           inMemorySyncedIds.add(act.id);
+          inFlightDirectActionIds.delete(act.id);
           const eid = typeof act.payload === 'string' ? act.payload : act.payload?.id;
           if (eid) verifiedEntityIds.add(String(eid));
         }
@@ -1604,12 +1845,20 @@ export async function flushPendingQueue(): Promise<{ flushed: number; remaining:
       }
       const remainingQueue = Array.from(mergedAfterMap.values()).sort((a, b) => Number(a.timestamp || 0) - Number(b.timestamp || 0));
       localStorage.setItem(QUEUE_KEY, JSON.stringify(remainingQueue));
-      activeRemaining = remainingQueue.length;
+      activeRemaining = getVisiblePendingCount(remainingQueue);
       notifyQueueListeners(activeRemaining, true);
 
       if (verifiedSyncedIds.length > 0) {
         console.log(`[Offline Sync Engine] Successfully synchronized & uploaded ${verifiedSyncedIds.length} records.`);
-        const cacheKeysToClean = ['sami_offline_payments', 'sami_cache_payments', 'sami_cache_contracts', 'sami_cache_appointments'];
+        const cacheKeysToClean = [
+          'sami_offline_payments',
+          'sami_cache_payments',
+          'sami_cache_contracts',
+          'sami_cache_appointments',
+          'sami_cache_customers',
+          'sami_cache_fund_transactions',
+          'sami_cache_employee_transactions',
+        ];
         for (const cacheKey of cacheKeysToClean) {
           try {
             const raw = localStorage.getItem(cacheKey);
@@ -1635,16 +1884,23 @@ export async function flushPendingQueue(): Promise<{ flushed: number; remaining:
         notifySyncSuccessListeners();
       }
 
-      // Mirror queue cleanup to IndexedDB & Native Android asynchronously so flush returns immediately
+      // Mirror queue cleanup to IndexedDB & Native Android asynchronously via serialized chain
       void (async () => {
         try {
-          await syncToNativeAndroidAsync(remainingQueue, false).catch(() => {});
+          if (verifiedSyncedIds.length > 0) {
+            await deleteActionsFromIndexedDb(verifiedSyncedIds).catch(() => {});
+          }
           await syncQueueToIndexedDb(remainingQueue).catch(() => {});
+          await syncToNativeAndroidAsync(remainingQueue, false).catch(() => {});
         } catch (e) {}
       })();
 
       // Schedule follow-up only when progress was made or new actions arrived mid-flight (avoid spinning when offline)
-      if (remainingQueue.length > 0 && !networkUnreachable && (verifiedSyncedIds.length > 0 || pendingFollowUpFlush)) {
+      const nonDirectRemaining = remainingQueue.filter((item) => {
+        const inFlightAt = inFlightDirectActionIds.get(item.id);
+        return !(inFlightAt && Date.now() - inFlightAt < DIRECT_INFLIGHT_WINDOW_MS);
+      });
+      if (nonDirectRemaining.length > 0 && !networkUnreachable && (verifiedSyncedIds.length > 0 || pendingFollowUpFlush)) {
         pendingFollowUpFlush = false;
         setTimeout(() => {
           flushPendingQueue().catch(() => {});
@@ -1659,9 +1915,9 @@ export async function flushPendingQueue(): Promise<{ flushed: number; remaining:
           i.status === 'syncing' ? { ...i, status: 'pending' as const } : i
         );
         localStorage.setItem(QUEUE_KEY, JSON.stringify(curQueue));
-        activeRemaining = curQueue.filter((i) => i.status !== 'synced').length;
+        activeRemaining = getVisiblePendingCount(curQueue);
       } catch {
-        activeRemaining = getPendingQueueSync().filter((i) => i.status !== 'synced').length;
+        activeRemaining = getVisiblePendingCount(getPendingQueueSync());
       }
       notifyQueueListeners(activeRemaining, true);
     } finally {

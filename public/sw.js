@@ -323,7 +323,7 @@ async function uploadSingleActionViaRest(action, origins) {
     try {
       const url = `${origin}${endpointPath}`;
       const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 12000);
+      const timer = setTimeout(() => controller.abort(), 8500);
       const res = await fetch(url, {
         method,
         headers: { 'Content-Type': 'application/json' },
@@ -331,9 +331,10 @@ async function uploadSingleActionViaRest(action, origins) {
         signal: controller.signal,
       });
       clearTimeout(timer);
-      if (res && res.ok && res.status >= 200 && res.status < 300) {
+      if (res && ((res.ok && res.status >= 200 && res.status < 300) || res.status === 409 || (method === 'DELETE' && (res.status === 404 || res.status === 410)))) {
         const ct = (res.headers ? res.headers.get('content-type') || '' : '').toLowerCase();
         if (!ct.includes('text/html')) {
+          if (res.status === 409 || (method === 'DELETE' && (res.status === 404 || res.status === 410))) return true;
           const data = await res.json().catch(() => null);
           if (data && !data.error) return true;
         }
@@ -366,16 +367,19 @@ async function flushPendingActionsInBackground() {
 
     // Path 1: Try batch sync endpoint in chunks of 200
     const SW_BATCH_CHUNK = 200;
+    let networkUnreachable = false;
     for (let i = 0; i < actions.length; i += SW_BATCH_CHUNK) {
+      if (networkUnreachable) break;
       const chunkActions = actions.slice(i, i + SW_BATCH_CHUNK);
       let chunkDone = false;
+      let anyOriginConnected = false;
 
       for (const origin of origins) {
         if (chunkDone) break;
         try {
           const batchUrl = `${origin}/api/sync/batch`;
           const controller = new AbortController();
-          const timer = setTimeout(() => controller.abort(), 15000);
+          const timer = setTimeout(() => controller.abort(), 10000);
           const attempt = await fetch(batchUrl, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
@@ -383,6 +387,9 @@ async function flushPendingActionsInBackground() {
             signal: controller.signal,
           });
           clearTimeout(timer);
+          if (attempt && attempt.status < 500) {
+            anyOriginConnected = true;
+          }
           if (attempt && attempt.ok && attempt.status >= 200 && attempt.status < 300) {
             const ct = (attempt.headers ? attempt.headers.get('content-type') || '' : '').toLowerCase();
             if (!ct.includes('text/html')) {
@@ -398,10 +405,14 @@ async function flushPendingActionsInBackground() {
           }
         } catch (err) {}
       }
+
+      if (!chunkDone && !anyOriginConnected) {
+        networkUnreachable = true;
+      }
     }
 
-    // Path 2: Individual REST endpoints fallback for any remaining actions in parallel chunks of 8
-    const remainingAfterBatch = actions.filter((a) => !processedIds.includes(a.id));
+    // Path 2: Individual REST endpoints fallback only if server was reachable and left specific items unprocessed
+    const remainingAfterBatch = networkUnreachable ? [] : actions.filter((a) => !processedIds.includes(a.id));
     const PARALLEL_CHUNK = 8;
     for (let i = 0; i < remainingAfterBatch.length; i += PARALLEL_CHUNK) {
       const parallelBatch = remainingAfterBatch.slice(i, i + PARALLEL_CHUNK);
@@ -417,14 +428,14 @@ async function flushPendingActionsInBackground() {
       );
     }
 
-    // Path 3: Direct PostgreSQL Beacon fallback for any remaining actions
-    const remainingAfterRest = actions.filter((a) => !processedIds.includes(a.id));
+    // Path 3: Direct PostgreSQL Beacon fallback only if server was reachable
+    const remainingAfterRest = networkUnreachable ? [] : actions.filter((a) => !processedIds.includes(a.id));
     if (remainingAfterRest.length > 0) {
       for (const origin of origins) {
         try {
           const beaconUrl = `${origin}/api/sync/beacon`;
           const controller = new AbortController();
-          const timer = setTimeout(() => controller.abort(), 15000);
+          const timer = setTimeout(() => controller.abort(), 10000);
           const bAttempt = await fetch(beaconUrl, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
