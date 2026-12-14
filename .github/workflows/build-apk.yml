@@ -133,20 +133,30 @@ jobs:
           OTA_UPLOAD_URL: ${{ secrets.OTA_UPLOAD_URL }}
           OTA_UPLOAD_TOKEN: ${{ secrets.OTA_UPLOAD_TOKEN }}
         run: |
-          if [ -z "$OTA_UPLOAD_URL" ] || [ -z "$OTA_UPLOAD_TOKEN" ]; then
+          CLEAN_URL="$(printf '%s' "$OTA_UPLOAD_URL" | tr -d '[:space:]')"
+          CLEAN_TOKEN="$(printf '%s' "$OTA_UPLOAD_TOKEN" | tr -d '[:space:]')"
+
+          if [ -z "$CLEAN_URL" ] || [ -z "$CLEAN_TOKEN" ]; then
             echo "OTA_UPLOAD_URL or OTA_UPLOAD_TOKEN is not set; skipping OTA upload."
             exit 0
           fi
 
-          UPLOAD_ENDPOINT="${OTA_UPLOAD_URL%/}"
-          case "$UPLOAD_ENDPOINT" in
-            */api/app-update/upload) ;;
-            *) UPLOAD_ENDPOINT="${UPLOAD_ENDPOINT}/api/app-update/upload" ;;
+          CLEAN_URL="${CLEAN_URL%/}"
+          case "$CLEAN_URL" in
+            */api/app-update/upload) UPLOAD_ENDPOINT="$CLEAN_URL" ;;
+            *) UPLOAD_ENDPOINT="${CLEAN_URL}/api/app-update/upload" ;;
           esac
 
-          curl -fSL -X POST "$UPLOAD_ENDPOINT" \
-            -H "x-upload-token: $OTA_UPLOAD_TOKEN" \
+          APK_FILE="android/app/build/outputs/apk/release/alkarrar-release.apk"
+          if [ ! -f "$APK_FILE" ]; then
+            echo "Signed APK not found at: $APK_FILE"
+            exit 1
+          fi
+
+          echo "Uploading APK to: $UPLOAD_ENDPOINT"
+          curl -fsSL -X POST "$UPLOAD_ENDPOINT" \
+            -H "x-upload-token: $CLEAN_TOKEN" \
             -H "Content-Type: application/octet-stream" \
             -H "x-app-version: ${{ github.run_number }}.0" \
             -H "x-file-name: release/alkarrar-release.apk" \
-            --data-binary "@android/app/build/outputs/apk/release/alkarrar-release.apk"
+            --data-binary "@${APK_FILE}"
