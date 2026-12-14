@@ -130,7 +130,7 @@ jobs:
 
       - name: Upload signed APK via HTTP POST to OTA endpoint
         env:
-          OTA_UPLOAD_URL: ${{ secrets.OTA_UPLOAD_URL }}
+          OTA_UPLOAD_URL: ${{ secrets.SERVER_OTA_URL }}
           OTA_UPLOAD_TOKEN: ${{ secrets.OTA_UPLOAD_TOKEN }}
         run: |
           CLEAN_URL="$(printf '%s' "$OTA_UPLOAD_URL" | tr -d '[:space:]')"
