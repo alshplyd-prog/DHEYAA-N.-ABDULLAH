@@ -51,130 +51,252 @@ interface RepReceiptModalProps {
   autoTriggerPrint?: boolean;
 }
 
+function getCleanPaymentNote(note?: string): string {
+  if (!note) return '';
+  const trimmed = note.trim();
+  if (
+    !trimmed ||
+    trimmed.includes('قسط يومي') ||
+    trimmed === 'تسديد قسط' ||
+    trimmed === 'Daily installment payment'
+  ) {
+    return '';
+  }
+  return trimmed;
+}
+
+function wrapTextLines(
+  ctx: CanvasRenderingContext2D,
+  text: string,
+  maxWidth: number
+): string[] {
+  const words = String(text || '').split(/\s+/).filter(Boolean);
+  if (words.length === 0) return [''];
+  const lines: string[] = [];
+  let currentLine = '';
+
+  for (const word of words) {
+    const testLine = currentLine ? `${currentLine} ${word}` : word;
+    if (ctx.measureText(testLine).width <= maxWidth) {
+      currentLine = testLine;
+    } else {
+      if (currentLine) lines.push(currentLine);
+      currentLine = word;
+    }
+  }
+  if (currentLine) lines.push(currentLine);
+  return lines;
+}
+
+function fitSingleLineFontSize(
+  ctx: CanvasRenderingContext2D,
+  textLeft: string,
+  textRight: string,
+  maxTotalWidth: number,
+  startSize: number = 14,
+  minSize: number = 10
+): number {
+  for (let size = startSize; size >= minSize; size -= 0.5) {
+    ctx.font = `bold ${size}px system-ui, Arial, sans-serif`;
+    const totalW = ctx.measureText(textLeft).width + ctx.measureText(textRight).width;
+    if (totalW <= maxTotalWidth) {
+      return size;
+    }
+  }
+  return minSize;
+}
+
 /**
  * Format plain text for clipboard & RawBT Intent
- * Displays: وصل تسديدات, اسم المندوب, الفترة, قائمة التسديدات المحددة, والمجموع بنهاية الشريط
+ * - Summary mode (no paymentsList): اسم الجابي، من تاريخ إلى تاريخ بسطر واحد، إجمالي التحصيلات، تاريخ الطباعة
+ * - Detailed mode (with paymentsList): اسم الجابي، من تاريخ إلى تاريخ بسطر واحد، كل التسديدات، المجموع بالنهاية، تحته تاريخ الطباعة
  */
 export function formatRepReceiptAsPlainText(receipt: RepReceiptData): string {
+  const hasPayments = Boolean(receipt.paymentsList && receipt.paymentsList.length > 0);
+  const hasAllReps = Boolean(receipt.isAllRepsSummary && receipt.allRepsSummaryList && receipt.allRepsSummaryList.length > 0);
   const amountWords = receipt.amountInWords || numberToArabicWords(receipt.totalCollected);
   const totalMoney = `${Number(receipt.totalCollected || 0).toLocaleString('en-US')} د.ع`;
+  const count = receipt.paymentsCount || receipt.paymentsList?.length || 0;
 
-  let paymentsText = '';
-  if (receipt.paymentsList && receipt.paymentsList.length > 0) {
-    paymentsText = receipt.paymentsList
-      .map((p, idx) => {
-        const cleanNote = p.note && !p.note.includes('قسط يومي') && p.note !== 'تسديد قسط' && p.note !== 'Daily installment payment' ? p.note.trim() : '';
-        const line1 = `${idx + 1}. ${p.customerName} : ${Number(p.amount || 0).toLocaleString('en-US')} د.ع`;
-        const line2 = p.timeStr ? `   (${p.dateStr} - ${p.timeStr})` : `   (${p.dateStr})`;
-        const line3 = cleanNote ? `   ملاحظة: ${cleanNote}` : '';
-        return [line1, line2, line3].filter(Boolean).join('\n');
-      })
+  if (hasAllReps && receipt.allRepsSummaryList) {
+    const repsLines = receipt.allRepsSummaryList
+      .map(
+        (r, idx) =>
+          `${idx + 1}. ${r.repName} (${r.paymentsCount} تسديد) : ${Number(r.totalCollected || 0).toLocaleString('en-US')} د.ع`
+      )
       .join('\n--------------------------------\n');
+
+    return `كشف تحصيلات الجباة
+================================
+من: ${receipt.fromDateStr}  إلى: ${receipt.toDateStr}
+================================
+${repsLines}
+================================
+المجموع (${count} تسديد): ${totalMoney}
+(${amountWords})
+تاريخ الطباعة: ${receipt.dateStr} - ${receipt.timeStr}
+\n\n\n`;
   }
 
-  return `وصل تسديدات
+  if (!hasPayments) {
+    return `وصل تسديدات
 ================================
-اسم المندوب: ${receipt.repName}
-من تاريخ: ${receipt.fromDateStr}
-إلى تاريخ: ${receipt.toDateStr}
-عدد التسديدات: ${receipt.paymentsCount || (receipt.paymentsList?.length ?? 0)}
+اسم الجابي: ${receipt.repName}
+من: ${receipt.fromDateStr}  إلى: ${receipt.toDateStr}
 ================================
-${paymentsText ? `قائمة التسديدات المحددة:\n--------------------------------\n${paymentsText}\n================================\n` : ''}اجمالي التحصيلات: ${totalMoney}
+إجمالي التحصيلات: ${totalMoney}
+تاريخ الطباعة: ${receipt.dateStr} - ${receipt.timeStr}
+\n\n\n`;
+  }
+
+  const paymentsText = receipt.paymentsList!
+    .map((p, idx) => {
+      const cleanNote = getCleanPaymentNote(p.note);
+      const line1 = `${idx + 1}. ${p.customerName} : ${Number(p.amount || 0).toLocaleString('en-US')} د.ع`;
+      const line2 = p.timeStr ? `   (${p.dateStr} - ${p.timeStr})` : `   (${p.dateStr})`;
+      const line3 = cleanNote ? `   ملاحظة: ${cleanNote}` : '';
+      return [line1, line2, line3].filter(Boolean).join('\n');
+    })
+    .join('\n--------------------------------\n');
+
+  return `وصل تسديد
+================================
+اسم الجابي: ${receipt.repName}
+من: ${receipt.fromDateStr}  إلى: ${receipt.toDateStr}
+================================
+${paymentsText}
+================================
+المجموع (${count} تسديد): ${totalMoney}
 (${amountWords})
 تاريخ الطباعة: ${receipt.dateStr} - ${receipt.timeStr}
 \n\n\n`;
 }
 
 /**
- * Opens dedicated 58mm thermal print window
- * Prints all itemized payments and summary box at the end with doubled font sizes for maximum readability
+ * Opens dedicated 57mm thermal print window
+ * - Summary mode (without viewing payments): اسم الجابي، من تاريخ إلى تاريخ بسطر واحد، إجمالي التحصيلات، تاريخ الطباعة
+ * - Detailed mode (inside rep details "وصل تسديد"): 57mm strip with اسم الجابي، من تاريخ إلى تاريخ بسطر واحد، كل التسديدات، المجموع، وتحته تاريخ الطباعة
  */
 export function openRepReceiptThermalPrintWindow(receipt: RepReceiptData) {
+  const hasPayments = Boolean(receipt.paymentsList && receipt.paymentsList.length > 0);
+  const hasAllReps = Boolean(receipt.isAllRepsSummary && receipt.allRepsSummaryList && receipt.allRepsSummaryList.length > 0);
   const amountWords = receipt.amountInWords || numberToArabicWords(receipt.totalCollected);
   const totalMoney = `${Number(receipt.totalCollected || 0).toLocaleString('en-US')} د.ع`;
+  const count = receipt.paymentsCount || receipt.paymentsList?.length || 0;
 
-  let paymentsRowsHtml = '';
-  if (receipt.paymentsList && receipt.paymentsList.length > 0) {
-    paymentsRowsHtml = receipt.paymentsList
+  let bodyRowsHtml = '';
+  if (hasAllReps && receipt.allRepsSummaryList) {
+    const repsRows = receipt.allRepsSummaryList
+      .map(
+        (r, idx) => `
+        <div style="padding: 4px 0; border-bottom: 1px dashed #cbd5e1; display: flex; justify-content: space-between; align-items: baseline; gap: 4px;">
+          <span style="color: #0f172a; font-size: 11px; font-weight: 900; flex: 1; min-width: 0; word-break: break-word;">${idx + 1}. ${r.repName} (${r.paymentsCount})</span>
+          <span style="color: #047857; font-size: 12px; font-weight: 900; direction: ltr; white-space: nowrap; flex-shrink: 0;">${Number(r.totalCollected || 0).toLocaleString('en-US')} د.ع</span>
+        </div>`
+      )
+      .join('');
+
+    bodyRowsHtml = `
+      <div style="margin-bottom: 6px;">
+        <div style="background: #f1f5f9; padding: 3px 5px; border-radius: 4px; font-size: 10.5px; font-weight: 900; color: #1e293b; display: flex; justify-content: space-between; margin-bottom: 2px;">
+          <span>الجابي</span>
+          <span>التحصيل</span>
+        </div>
+        ${repsRows}
+      </div>
+    `;
+  } else if (hasPayments && receipt.paymentsList) {
+    const paymentsRowsHtml = receipt.paymentsList
       .map((p, idx) => {
-        const cleanNote = p.note && !p.note.includes('قسط يومي') && p.note !== 'تسديد قسط' && p.note !== 'Daily installment payment' ? p.note.trim() : '';
+        const cleanNote = getCleanPaymentNote(p.note);
         return `
-        <div style="padding: 8px 0; border-bottom: 1.5px dashed #cbd5e1;">
-          <div style="display: flex; justify-content: space-between; align-items: center; font-weight: 900;">
-            <span style="color: #0f172a; font-size: 18px; max-width: 60%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">${idx + 1}. ${p.customerName}</span>
-            <span style="color: #047857; font-size: 22px; font-weight: 900; direction: ltr;">${Number(p.amount || 0).toLocaleString('en-US')} د.ع</span>
+        <div style="padding: 4px 0; border-bottom: 1px dashed #cbd5e1;">
+          <div style="display: flex; justify-content: space-between; align-items: baseline; gap: 4px; font-weight: 900;">
+            <span style="color: #0f172a; font-size: 11px; flex: 1; min-width: 0; word-break: break-word; line-height: 1.25;">${idx + 1}. ${p.customerName}</span>
+            <span style="color: #047857; font-size: 12px; font-weight: 900; direction: ltr; white-space: nowrap; flex-shrink: 0;">${Number(p.amount || 0).toLocaleString('en-US')} د.ع</span>
           </div>
-          <div style="display: flex; justify-content: space-between; color: #475569; font-size: 14px; font-weight: 700; margin-top: 3px;">
-            <span>${p.dateStr}${p.timeStr ? ' - ' + p.timeStr : ''}</span>
-            ${cleanNote ? `<span style="color: #334155; max-width: 50%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">${cleanNote}</span>` : ''}
+          <div style="display: flex; justify-content: space-between; gap: 4px; color: #475569; font-size: 9.5px; font-weight: 700; margin-top: 2px;">
+            <span style="white-space: nowrap;">${p.dateStr}${p.timeStr ? ' - ' + p.timeStr : ''}</span>
+            ${cleanNote ? `<span style="color: #334155; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">${cleanNote}</span>` : ''}
           </div>
         </div>
       `;
       })
       .join('');
+
+    bodyRowsHtml = `
+      <div style="margin-bottom: 6px;">
+        <div style="background: #f1f5f9; padding: 3px 5px; border-radius: 4px; font-size: 10.5px; font-weight: 900; color: #1e293b; display: flex; justify-content: space-between; margin-bottom: 2px;">
+          <span>الزبون</span>
+          <span>المبلغ</span>
+        </div>
+        ${paymentsRowsHtml}
+      </div>
+    `;
   }
 
+  const titleText = hasAllReps
+    ? 'كشف تحصيلات الجباة'
+    : hasPayments
+    ? 'وصل تسديد'
+    : 'وصل تسديدات';
+
+  const totalLabel = hasPayments || hasAllReps ? 'المجموع:' : 'إجمالي التحصيلات:';
+
   const htmlContent = `
-    <div style="width: 58mm; max-width: 58mm; margin: 0 auto; padding: 2mm 1mm; font-family: system-ui, -apple-system, sans-serif; direction: rtl; text-align: right; color: #000; box-sizing: border-box; font-size: 15px; line-height: 1.4;">
-      <div style="background: #ffffff; border: 2.5px solid #000000; border-radius: 10px; padding: 10px; box-sizing: border-box;">
+    <div style="width: 57mm; max-width: 57mm; margin: 0 auto; padding: 1mm 1mm; font-family: system-ui, -apple-system, 'Noto Sans Arabic', Tahoma, sans-serif; direction: rtl; text-align: right; color: #000; box-sizing: border-box; font-size: 11px; line-height: 1.35;">
+      <div style="background: #ffffff; border: 2px solid #000000; border-radius: 7px; padding: 6px 5px; box-sizing: border-box;">
         <!-- Title -->
-        <div style="text-align: center; font-size: 24px; font-weight: 900; color: #000; padding-bottom: 6px; margin-bottom: 8px; border-bottom: 2.5px solid #000;">
-          وصل تسديدات
+        <div style="text-align: center; font-size: 16px; font-weight: 900; color: #000; padding-bottom: 4px; margin-bottom: 5px; border-bottom: 2px solid #000;">
+          ${titleText}
         </div>
 
-        <!-- Delegate Name -->
-        <div style="margin-bottom: 8px; font-size: 16px; font-weight: 900; display: flex; justify-content: space-between; align-items: center; border-bottom: 1.5px dashed #94a3b8; padding-bottom: 6px;">
-          <span style="color: #334155;">اسم المندوب:</span>
-          <span style="color: #000; font-size: 22px; font-weight: 900;">${receipt.repName}</span>
-        </div>
-
-        <!-- Date Range: من تاريخ إلى تاريخ -->
-        <div style="background: #f8fafc; border: 1.5px solid #cbd5e1; border-radius: 8px; padding: 6px 10px; margin-bottom: 10px; font-size: 15px; font-weight: 800; color: #0f172a;">
-          <div style="display: flex; justify-content: space-between; margin-bottom: 4px;">
-            <span>من تاريخ:</span>
-            <span style="font-size: 16px; font-weight: 900; direction: ltr;">${receipt.fromDateStr}</span>
-          </div>
-          <div style="display: flex; justify-content: space-between;">
-            <span>إلى تاريخ:</span>
-            <span style="font-size: 16px; font-weight: 900; direction: ltr;">${receipt.toDateStr}</span>
-          </div>
-        </div>
-
-        <!-- Payments Details List (جميع التسديدات المحددة - خط مضاعف للزبائن) -->
         ${
-          receipt.paymentsList && receipt.paymentsList.length > 0
+          !hasAllReps
             ? `
-          <div style="margin-bottom: 10px;">
-            <div style="background: #f1f5f9; padding: 5px 8px; border-radius: 6px; font-size: 15px; font-weight: 900; color: #1e293b; display: flex; justify-content: space-between; margin-bottom: 4px;">
-              <span>الزبون</span>
-              <span>المبلغ</span>
-            </div>
-            ${paymentsRowsHtml}
-          </div>
+        <!-- Collector Name: اسم الجابي -->
+        <div style="margin-bottom: 5px; font-size: 12px; font-weight: 900; display: flex; justify-content: space-between; align-items: center; gap: 4px; border-bottom: 1px dashed #94a3b8; padding-bottom: 4px;">
+          <span style="color: #334155; white-space: nowrap; flex-shrink: 0;">اسم الجابي:</span>
+          <span style="color: #000; font-size: 13.5px; font-weight: 900; text-align: left; word-break: break-word;">${receipt.repName}</span>
+        </div>
         `
             : ''
         }
 
-        <!-- Total Collected Box at the end of the strip (حجم خط اجمالي تسديدات مضاعف) -->
-        <div style="background: #e6f9f0; border: 2.5px solid #059669; border-radius: 10px; padding: 10px; text-align: center; margin-top: 6px;">
-          <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 4px;">
-            <span style="font-size: 18px; font-weight: 900; color: #064e3b;">إجمالي التحصيلات:</span>
-            <span style="font-size: 14px; font-weight: 900; color: #047857; background: #a7f3d0; padding: 2px 8px; border-radius: 6px;">
-              ${receipt.paymentsCount || receipt.paymentsList?.length || 0} تسديد
-            </span>
+        <!-- Date Range Packed on ONE Single Line: من تاريخ إلى تاريخ -->
+        <div style="background: #f8fafc; border: 1.5px solid #cbd5e1; border-radius: 5px; padding: 4px 5px; margin-bottom: 6px; font-size: 10px; font-weight: 900; color: #0f172a; display: flex; align-items: center; justify-content: space-between; gap: 3px; white-space: nowrap; flex-wrap: nowrap; overflow: hidden;">
+          <span style="white-space: nowrap;">من: <span dir="ltr" style="font-weight: 900;">${receipt.fromDateStr}</span></span>
+          <span style="color: #94a3b8;">|</span>
+          <span style="white-space: nowrap;">إلى: <span dir="ltr" style="font-weight: 900;">${receipt.toDateStr}</span></span>
+        </div>
+
+        <!-- Detailed Payments List (only in Detailed Mode) -->
+        ${bodyRowsHtml}
+
+        <!-- Total Box at the end -->
+        <div style="background: #e6f9f0; border: 2px solid #059669; border-radius: 7px; padding: 6px 5px; text-align: center; margin-top: 4px;">
+          <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 2px;">
+            <span style="font-size: 12px; font-weight: 900; color: #064e3b;">${totalLabel}</span>
+            ${
+              hasPayments || hasAllReps
+                ? `<span style="font-size: 10px; font-weight: 900; color: #047857; background: #a7f3d0; padding: 1px 5px; border-radius: 4px; white-space: nowrap;">${count} تسديد</span>`
+                : ''
+            }
           </div>
-          <div style="font-size: 32px; font-weight: 900; color: #047857; direction: ltr; margin: 4px 0; line-height: 1.1;">
+          <div style="font-size: 20px; font-weight: 900; color: #047857; direction: ltr; margin: 2px 0; line-height: 1.15;">
             ${totalMoney}
           </div>
-          <div style="font-size: 14px; font-weight: 800; color: #065f46;">
-            (${amountWords})
-          </div>
+          ${
+            hasPayments || hasAllReps
+              ? `<div style="font-size: 10px; font-weight: 800; color: #065f46; line-height: 1.25;">(${amountWords})</div>`
+              : ''
+          }
         </div>
       </div>
 
-      <!-- Small Footer Timestamp -->
-      <div style="text-align: center; font-size: 12px; font-weight: bold; color: #64748b; margin-top: 8px;">
-        تاريخ الطباعة: ${receipt.dateStr} - ${receipt.timeStr}
+      <!-- Print Timestamp directly underneath -->
+      <div style="text-align: center; font-size: 10px; font-weight: 800; color: #475569; margin-top: 5px; direction: rtl;">
+        تاريخ الطباعة: <span dir="ltr">${receipt.dateStr} - ${receipt.timeStr}</span>
       </div>
     </div>
   `;
@@ -182,7 +304,9 @@ export function openRepReceiptThermalPrintWindow(receipt: RepReceiptData) {
   openUniversalPdfPrintWindow(
     htmlContent,
     true,
-    `وصل تسديدات - ${receipt.repName}`
+    `${titleText} - ${receipt.repName}`,
+    undefined,
+    57
   );
 }
 
@@ -206,44 +330,99 @@ function drawCanvasRoundRect(
 }
 
 /**
- * Builds HTML5 Canvas strictly matching user requirements with doubled font sizes:
- * 1. العنوان: وصل تسديدات (حجم مضاعف)
- * 2. اسم المندوب
- * 3. التاريخ: من تاريخ إلى تاريخ
- * 4. جميع التسديدات المحددة (اسم الزبون والمبلغ والتاريخ بخط كبير واضح)
- * 5. اجمالي التحصيلات بنهاية الشريط بخط ضخم ومميز
+ * Builds 57mm thermal HTML5 Canvas (384px ESC/POS width):
+ * - Summary mode (no paymentsList): اسم الجابي، من تاريخ إلى تاريخ بسطر واحد، إجمالي التحصيلات، تاريخ الطباعة
+ * - Detailed mode (with paymentsList): اسم الجابي، من تاريخ إلى تاريخ بسطر واحد، كل التسديدات، المجموع، تحته تاريخ الطباعة
  */
 export function buildRepReceiptCanvas(receipt: RepReceiptData): HTMLCanvasElement {
-  const width = 384; // Standard 58mm thermal width
+  const width = 384; // 57mm-58mm 203DPI thermal bitmap width
+  const hasPayments = Boolean(receipt.paymentsList && receipt.paymentsList.length > 0);
+  const hasAllReps = Boolean(receipt.isAllRepsSummary && receipt.allRepsSummaryList && receipt.allRepsSummaryList.length > 0);
   const payments = receipt.paymentsList || [];
-  const paymentsCount = payments.length;
+  const allReps = receipt.allRepsSummaryList || [];
+  const count = receipt.paymentsCount || payments.length;
 
-  // Calculate dynamic canvas height for doubled font heights
-  const baseHeaderHeight = 175;
-  const itemsSectionHeaderHeight = paymentsCount > 0 ? 40 : 0;
-  const itemsHeight = paymentsCount * 68;
-  const summaryBoxHeight = 125;
-  const footerHeight = 45;
-  const paddingBottom = 20;
+  const amountWords = receipt.amountInWords || numberToArabicWords(receipt.totalCollected);
+  const totalMoney = `${Number(receipt.totalCollected || 0).toLocaleString('en-US')} د.ع`;
 
-  const totalHeight = baseHeaderHeight + itemsSectionHeaderHeight + itemsHeight + summaryBoxHeight + footerHeight + paddingBottom;
+  // Measurement canvas pass so lines never overlap or clip
+  const measureCanvas = document.createElement('canvas');
+  measureCanvas.width = width;
+  measureCanvas.height = 100;
+  const mCtx = measureCanvas.getContext('2d')!;
+
+  interface PreparedPaymentLayout {
+    nameLines: string[];
+    amountText: string;
+    subtitle: string;
+    rowHeight: number;
+  }
+
+  const preparedPayments: PreparedPaymentLayout[] = [];
+  if (hasPayments) {
+    payments.forEach((p, idx) => {
+      const amountText = `${Number(p.amount || 0).toLocaleString('en-US')} د.ع`;
+      mCtx.font = 'bold 18px system-ui, Arial, sans-serif';
+      const amountW = mCtx.measureText(amountText).width;
+      const maxCustW = Math.max(130, 332 - amountW - 14);
+
+      mCtx.font = 'bold 16px system-ui, Arial, sans-serif';
+      const nameLines = wrapTextLines(mCtx, `${idx + 1}. ${p.customerName}`, maxCustW);
+
+      const cleanNote = getCleanPaymentNote(p.note);
+      const subtitle = `${p.dateStr}${p.timeStr ? ' - ' + p.timeStr : ''}${cleanNote ? ' | ' + cleanNote : ''}`;
+
+      const nameBlockH = Math.max(24, nameLines.length * 22);
+      const rowHeight = nameBlockH + 28; // subtitle + divider padding
+      preparedPayments.push({ nameLines, amountText, subtitle, rowHeight });
+    });
+  }
+
+  interface PreparedRepSummaryLayout {
+    nameLines: string[];
+    amountText: string;
+    rowHeight: number;
+  }
+  const preparedReps: PreparedRepSummaryLayout[] = [];
+  if (hasAllReps) {
+    allReps.forEach((r, idx) => {
+      const amountText = `${Number(r.totalCollected || 0).toLocaleString('en-US')} د.ع`;
+      mCtx.font = 'bold 17px system-ui, Arial, sans-serif';
+      const amountW = mCtx.measureText(amountText).width;
+      const maxNameW = Math.max(130, 332 - amountW - 14);
+
+      mCtx.font = 'bold 15px system-ui, Arial, sans-serif';
+      const nameLines = wrapTextLines(mCtx, `${idx + 1}. ${r.repName} (${r.paymentsCount})`, maxNameW);
+      const rowHeight = Math.max(24, nameLines.length * 20) + 12;
+      preparedReps.push({ nameLines, amountText, rowHeight });
+    });
+  }
+
+  mCtx.font = 'bold 13px system-ui, Arial, sans-serif';
+  const wordsLines = (hasPayments || hasAllReps) ? wrapTextLines(mCtx, `(${amountWords})`, 324) : [];
+
+  const headerSectionH = hasAllReps ? 112 : 148;
+  const listHeaderH = (hasPayments || hasAllReps) ? 36 : 0;
+  const itemsTotalH =
+    preparedPayments.reduce((sum, item) => sum + item.rowHeight, 0) +
+    preparedReps.reduce((sum, item) => sum + item.rowHeight, 0);
+  const totalBoxH = (hasPayments || hasAllReps)
+    ? 78 + wordsLines.length * 18
+    : 82;
+  const outerBoxHeight = headerSectionH + listHeaderH + itemsTotalH + totalBoxH + 14;
+  const totalHeight = 8 + outerBoxHeight + 76; // 8 top margin + box + footer + ~45px roll margin
 
   const canvas = document.createElement('canvas');
   canvas.width = width;
   canvas.height = totalHeight;
-
   const ctx = canvas.getContext('2d');
   if (!ctx) return canvas;
-
-  const amountWords = receipt.amountInWords || numberToArabicWords(receipt.totalCollected);
-  const totalMoney = `${Number(receipt.totalCollected || 0).toLocaleString('en-US')} د.ع`;
 
   // White background
   ctx.fillStyle = '#ffffff';
   ctx.fillRect(0, 0, width, totalHeight);
 
-  // Outer border box
-  const outerBoxHeight = totalHeight - footerHeight - 10;
+  // Outer frame
   drawCanvasRoundRect(ctx, 8, 8, 368, outerBoxHeight, 10);
   ctx.fillStyle = '#ffffff';
   ctx.fill();
@@ -251,145 +430,196 @@ export function buildRepReceiptCanvas(receipt: RepReceiptData): HTMLCanvasElemen
   ctx.lineWidth = 2.5;
   ctx.stroke();
 
-  // Title: وصل تسديدات (Doubled font size)
+  const titleText = hasAllReps
+    ? 'كشف تحصيلات الجباة'
+    : hasPayments
+    ? 'وصل تسديد'
+    : 'وصل تسديدات';
+
+  // Title
   ctx.textAlign = 'center';
   ctx.fillStyle = '#000000';
-  ctx.font = 'bold 26px system-ui, Arial, sans-serif';
-  ctx.fillText('وصل تسديدات', 192, 40);
+  ctx.font = 'bold 24px system-ui, Arial, sans-serif';
+  ctx.fillText(titleText, 192, 38);
 
-  // Title divider line
+  // Title divider
   ctx.beginPath();
-  ctx.moveTo(18, 52);
-  ctx.lineTo(366, 52);
+  ctx.moveTo(18, 50);
+  ctx.lineTo(366, 50);
   ctx.strokeStyle = '#000000';
   ctx.lineWidth = 2;
   ctx.stroke();
 
-  // Delegate Name
-  ctx.textAlign = 'right';
-  ctx.fillStyle = '#334155';
-  ctx.font = 'bold 16px system-ui, Arial, sans-serif';
-  ctx.fillText('اسم المندوب:', 354, 82);
+  let cursorY = 58;
 
-  ctx.fillStyle = '#000000';
-  ctx.font = 'bold 22px system-ui, Arial, sans-serif';
-  ctx.fillText(receipt.repName, 240, 82);
+  if (!hasAllReps) {
+    // اسم الجابي
+    ctx.textAlign = 'right';
+    ctx.fillStyle = '#334155';
+    ctx.font = 'bold 16px system-ui, Arial, sans-serif';
+    const labelText = 'اسم الجابي:';
+    const labelWidth = ctx.measureText(labelText).width;
+    ctx.fillText(labelText, 354, cursorY + 22);
 
-  // Date Range Box: من تاريخ إلى تاريخ
-  drawCanvasRoundRect(ctx, 18, 98, 348, 52, 8);
+    // Rep Name on left/after label with maxWidth so zero collision
+    const maxNameWidth = Math.max(120, 354 - labelWidth - 36);
+    ctx.textAlign = 'left';
+    ctx.fillStyle = '#000000';
+    ctx.font = 'bold 20px system-ui, Arial, sans-serif';
+    ctx.fillText(receipt.repName, 26, cursorY + 22, maxNameWidth);
+
+    cursorY += 36;
+  }
+
+  // Date Range Box: من تاريخ إلى تاريخ على سطر واحد
+  drawCanvasRoundRect(ctx, 18, cursorY, 348, 38, 7);
   ctx.fillStyle = '#f8fafc';
   ctx.fill();
   ctx.strokeStyle = '#cbd5e1';
   ctx.lineWidth = 1.5;
   ctx.stroke();
 
+  const fromTxt = `من: ${receipt.fromDateStr}`;
+  const toTxt = `إلى: ${receipt.toDateStr}`;
+  const fittedDateSize = fitSingleLineFontSize(ctx, fromTxt, toTxt, 316, 14, 10);
+
   ctx.fillStyle = '#0f172a';
-  ctx.font = 'bold 15px system-ui, Arial, sans-serif';
+  ctx.font = `bold ${fittedDateSize}px system-ui, Arial, sans-serif`;
   ctx.textAlign = 'right';
-  ctx.fillText(`من تاريخ: ${receipt.fromDateStr}`, 354, 122);
+  ctx.fillText(fromTxt, 354, cursorY + 24);
   ctx.textAlign = 'left';
-  ctx.fillText(`إلى تاريخ: ${receipt.toDateStr}`, 28, 122);
+  ctx.fillText(toTxt, 28, cursorY + 24);
 
-  let currentY = 162;
+  cursorY += 48;
 
-  // Render Payment Items if present (خط مضاعف لتسديدات الزبائن)
-  if (paymentsCount > 0) {
-    // Items header
-    drawCanvasRoundRect(ctx, 18, currentY, 348, 30, 6);
+  // Render All-Reps Summary Rows if applicable
+  if (hasAllReps) {
+    drawCanvasRoundRect(ctx, 18, cursorY, 348, 28, 6);
     ctx.fillStyle = '#f1f5f9';
     ctx.fill();
 
     ctx.fillStyle = '#1e293b';
-    ctx.font = 'bold 16px system-ui, Arial, sans-serif';
+    ctx.font = 'bold 15px system-ui, Arial, sans-serif';
     ctx.textAlign = 'right';
-    ctx.fillText('الزبون', 354, currentY + 21);
+    ctx.fillText('الجابي', 354, cursorY + 20);
     ctx.textAlign = 'left';
-    ctx.fillText('المبلغ', 28, currentY + 21);
+    ctx.fillText('التحصيل', 28, cursorY + 20);
+    cursorY += 34;
 
-    currentY += 36;
-
-    // Draw each payment item with doubled fonts
-    payments.forEach((p, idx) => {
-      // Customer name on right (doubled size)
-      ctx.textAlign = 'right';
-      ctx.fillStyle = '#0f172a';
-      ctx.font = 'bold 18px system-ui, Arial, sans-serif';
-      const custText = `${idx + 1}. ${p.customerName}`;
-      ctx.fillText(custText, 354, currentY + 20);
-
-      // Amount on left (doubled bold size)
+    preparedReps.forEach((item) => {
       ctx.textAlign = 'left';
       ctx.fillStyle = '#047857';
-      ctx.font = 'bold 22px system-ui, Arial, sans-serif';
-      ctx.fillText(`${Number(p.amount || 0).toLocaleString('en-US')} د.ع`, 28, currentY + 20);
+      ctx.font = 'bold 17px system-ui, Arial, sans-serif';
+      ctx.fillText(item.amountText, 28, cursorY + 18);
 
-      // Date / Time subtitle
       ctx.textAlign = 'right';
-      ctx.fillStyle = '#475569';
-      ctx.font = 'bold 13px system-ui, Arial, sans-serif';
-      const cleanNote = p.note && !p.note.includes('قسط يومي') && p.note !== 'تسديد قسط' && p.note !== 'Daily installment payment' ? p.note.trim() : '';
-      const timeInfo = `${p.dateStr}${p.timeStr ? ' - ' + p.timeStr : ''}${cleanNote ? ' | ' + cleanNote : ''}`;
-      ctx.fillText(timeInfo, 354, currentY + 44);
+      ctx.fillStyle = '#0f172a';
+      ctx.font = 'bold 15px system-ui, Arial, sans-serif';
+      item.nameLines.forEach((line, lIdx) => {
+        ctx.fillText(line, 354, cursorY + 18 + lIdx * 20);
+      });
 
-      // Item divider
       ctx.beginPath();
-      ctx.moveTo(18, currentY + 56);
-      ctx.lineTo(366, currentY + 56);
+      ctx.moveTo(18, cursorY + item.rowHeight - 4);
+      ctx.lineTo(366, cursorY + item.rowHeight - 4);
       ctx.strokeStyle = '#cbd5e1';
-      ctx.lineWidth = 1.5;
+      ctx.lineWidth = 1;
       ctx.stroke();
 
-      currentY += 68;
+      cursorY += item.rowHeight;
     });
   }
 
-  // Total Collected Box at the end of the strip (حجم خط اجمالي تسديدات مضاعف ومميز)
-  currentY += 8;
-  drawCanvasRoundRect(ctx, 18, currentY, 348, 115, 10);
+  // Render Itemized Payments List (Detailed Mode)
+  if (hasPayments) {
+    drawCanvasRoundRect(ctx, 18, cursorY, 348, 28, 6);
+    ctx.fillStyle = '#f1f5f9';
+    ctx.fill();
+
+    ctx.fillStyle = '#1e293b';
+    ctx.font = 'bold 15px system-ui, Arial, sans-serif';
+    ctx.textAlign = 'right';
+    ctx.fillText('الزبون', 354, cursorY + 20);
+    ctx.textAlign = 'left';
+    ctx.fillText('المبلغ', 28, cursorY + 20);
+
+    cursorY += 34;
+
+    preparedPayments.forEach((item) => {
+      // Amount on left
+      ctx.textAlign = 'left';
+      ctx.fillStyle = '#047857';
+      ctx.font = 'bold 18px system-ui, Arial, sans-serif';
+      ctx.fillText(item.amountText, 28, cursorY + 18);
+
+      // Customer name wrapped cleanly on right
+      ctx.textAlign = 'right';
+      ctx.fillStyle = '#0f172a';
+      ctx.font = 'bold 16px system-ui, Arial, sans-serif';
+      item.nameLines.forEach((line, lIdx) => {
+        ctx.fillText(line, 354, cursorY + 18 + lIdx * 22);
+      });
+
+      const subY = cursorY + Math.max(24, item.nameLines.length * 22) + 14;
+      ctx.textAlign = 'right';
+      ctx.fillStyle = '#475569';
+      ctx.font = 'bold 12px system-ui, Arial, sans-serif';
+      ctx.fillText(item.subtitle, 354, subY, 326);
+
+      ctx.beginPath();
+      ctx.moveTo(18, cursorY + item.rowHeight - 5);
+      ctx.lineTo(366, cursorY + item.rowHeight - 5);
+      ctx.strokeStyle = '#cbd5e1';
+      ctx.lineWidth = 1;
+      ctx.stroke();
+
+      cursorY += item.rowHeight;
+    });
+  }
+
+  // Total Box at the end
+  cursorY += 4;
+  drawCanvasRoundRect(ctx, 18, cursorY, 348, totalBoxH, 9);
   ctx.fillStyle = '#e6f9f0';
   ctx.fill();
   ctx.strokeStyle = '#059669';
   ctx.lineWidth = 2.5;
   ctx.stroke();
 
+  const totalLabel = (hasPayments || hasAllReps) ? 'المجموع:' : 'إجمالي التحصيلات:';
   ctx.textAlign = 'right';
   ctx.fillStyle = '#064e3b';
-  ctx.font = 'bold 18px system-ui, Arial, sans-serif';
-  ctx.fillText('إجمالي التحصيلات:', 354, currentY + 28);
+  ctx.font = 'bold 17px system-ui, Arial, sans-serif';
+  ctx.fillText(totalLabel, 354, cursorY + 25);
 
-  ctx.textAlign = 'left';
-  ctx.fillStyle = '#047857';
-  ctx.font = 'bold 15px system-ui, Arial, sans-serif';
-  ctx.fillText(`${receipt.paymentsCount || paymentsCount} تسديد`, 28, currentY + 28);
+  if (hasPayments || hasAllReps) {
+    ctx.textAlign = 'left';
+    ctx.fillStyle = '#047857';
+    ctx.font = 'bold 14px system-ui, Arial, sans-serif';
+    ctx.fillText(`${count} تسديد`, 28, cursorY + 25);
+  }
 
-  // Total Money in big bold doubled text
+  // Large bold total amount
   ctx.textAlign = 'center';
   ctx.fillStyle = '#047857';
-  ctx.font = 'bold 32px system-ui, Arial, sans-serif';
-  ctx.fillText(totalMoney, 192, currentY + 68);
+  ctx.font = 'bold 28px system-ui, Arial, sans-serif';
+  ctx.fillText(totalMoney, 192, cursorY + 60);
 
-  // Amount in words
-  ctx.fillStyle = '#065f46';
-  ctx.font = 'bold 14px system-ui, Arial, sans-serif';
-  ctx.fillText(`(${amountWords})`, 192, currentY + 96);
+  // Amount in words in detailed/all-reps mode
+  if (wordsLines.length > 0) {
+    ctx.fillStyle = '#065f46';
+    ctx.font = 'bold 13px system-ui, Arial, sans-serif';
+    wordsLines.forEach((wLine, wIdx) => {
+      ctx.fillText(wLine, 192, cursorY + 84 + wIdx * 18);
+    });
+  }
 
-  // Footer timestamp
-  ctx.fillStyle = '#64748b';
+  // Print timestamp directly underneath outer box
+  const footerY = 8 + outerBoxHeight + 22;
+  ctx.fillStyle = '#475569';
   ctx.font = 'bold 12px system-ui, Arial, sans-serif';
   ctx.textAlign = 'center';
-  const footerTimestampY = currentY + 130;
-  ctx.fillText(`تاريخ الطباعة: ${receipt.dateStr} - ${receipt.timeStr}`, 192, footerTimestampY);
-
-  // Trim canvas height to end of text + 1cm (80 dots = 10mm on 203 DPI thermal printer)
-  const trimmedHeight = Math.min(canvas.height, footerTimestampY + 80);
-  const trimmedCanvas = document.createElement('canvas');
-  trimmedCanvas.width = width;
-  trimmedCanvas.height = trimmedHeight;
-  const tCtx = trimmedCanvas.getContext('2d');
-  if (tCtx) {
-    tCtx.drawImage(canvas, 0, 0);
-    return trimmedCanvas;
-  }
+  ctx.fillText(`تاريخ الطباعة: ${receipt.dateStr} - ${receipt.timeStr}`, 192, footerY);
 
   return canvas;
 }
@@ -403,6 +633,19 @@ export async function directPrintRepReceipt(
 ): Promise<{ success: boolean; message?: string }> {
   const config = getSavedPrinterConfig();
   const printerDisplayName = config.deviceName || config.deviceId || 'طابعة البلوتوث المباشرة';
+
+  // 0. Dedicated RawBT Mode
+  if (config.printMethod === 'rawbt') {
+    if (onProgress) {
+      onProgress('جاري إرسال الوصل للطباعة المباشرة عبر تطبيق RawBT...');
+    }
+    try {
+      sendRepReceiptToRawBTDirectly(receipt);
+      return { success: true, message: 'تم إرسال الوصل للطباعة المباشرة عبر تطبيق RawBT' };
+    } catch (e) {
+      console.warn('RawBT rep receipt failed:', e);
+    }
+  }
 
   // 1. Direct Bluetooth ESC/POS Mode
   if (config.printMethod === 'direct_bluetooth') {
@@ -418,7 +661,7 @@ export async function directPrintRepReceipt(
     const res = await printCustomEscPosViaBluetooth(escPosBytes, fallbackText, onProgress);
     if (res.success) return res;
 
-    // Direct RawBT Intent
+    // Direct RawBT Intent fallback on Android
     if (Platform.isAndroid || Platform.isAPK) {
       try {
         sendRepReceiptToRawBTDirectly(receipt);
@@ -429,7 +672,7 @@ export async function directPrintRepReceipt(
     }
   }
 
-  // 2. Direct Thermal Print Window
+  // 2. Direct 57mm Thermal Print Window
   openRepReceiptThermalPrintWindow(receipt);
   return { success: true, message: 'تم إرسال الوصل للطباعة بنجاح' };
 }
@@ -460,8 +703,8 @@ export function downloadRepReceiptPdf(receipt: RepReceiptData) {
   try {
     const canvas = buildRepReceiptCanvas(receipt);
     const canvasDataUrl = canvas.toDataURL('image/png');
-    const pdfWidthMm = 58;
-    const pdfHeightMm = Math.max(50, Math.round(pdfWidthMm * (canvas.height / canvas.width)));
+    const pdfWidthMm = 57; // Exact 57mm thermal strip width
+    const pdfHeightMm = Math.max(45, Math.round(pdfWidthMm * (canvas.height / canvas.width)));
 
     const pdf = new jsPDF({
       orientation: 'portrait',
@@ -471,7 +714,7 @@ export function downloadRepReceiptPdf(receipt: RepReceiptData) {
     });
 
     pdf.addImage(canvasDataUrl, 'PNG', 0, 0, pdfWidthMm, pdfHeightMm);
-    const title = `وصل_تسديدات_${receipt.repName}`;
+    const title = `وصل_تسديد_${receipt.repName}`;
     pdf.save(`${title}_${receipt.dateStr}.pdf`);
   } catch (err) {
     console.error('Error downloading rep receipt PDF:', err);
@@ -483,7 +726,7 @@ export function downloadRepReceiptImage(receipt: RepReceiptData) {
     const canvas = buildRepReceiptCanvas(receipt);
     const dataUrl = canvas.toDataURL('image/png');
     const link = document.createElement('a');
-    const title = `وصل_تسديدات_${receipt.repName}`;
+    const title = `وصل_تسديد_${receipt.repName}`;
     link.download = `${title}_${receipt.dateStr}.png`;
     link.href = dataUrl;
     link.click();
@@ -496,7 +739,7 @@ export async function shareRepReceiptImage(receipt: RepReceiptData) {
   try {
     const canvas = buildRepReceiptCanvas(receipt);
     const dataUrl = canvas.toDataURL('image/png');
-    const title = `وصل_تسديدات_${receipt.repName}`;
+    const title = `وصل_تسديد_${receipt.repName}`;
 
     if (navigator.share) {
       const res = await fetch(dataUrl);
@@ -505,8 +748,8 @@ export async function shareRepReceiptImage(receipt: RepReceiptData) {
       if (navigator.canShare && navigator.canShare({ files: [file] })) {
         await navigator.share({
           files: [file],
-          title: 'وصل تسديدات',
-          text: `وصل تسديدات: ${receipt.repName}`,
+          title: 'وصل تسديد',
+          text: `وصل تسديد: ${receipt.repName}`,
         });
         return;
       }
@@ -548,8 +791,11 @@ export const RepReceiptModal: React.FC<RepReceiptModalProps> = ({
 
   if (!isOpen || !receipt) return null;
 
+  const hasPayments = Boolean(receipt.paymentsList && receipt.paymentsList.length > 0);
+  const hasAllReps = Boolean(receipt.isAllRepsSummary && receipt.allRepsSummaryList && receipt.allRepsSummaryList.length > 0);
   const amountInWords = receipt.amountInWords || numberToArabicWords(receipt.totalCollected);
   const totalMoney = `${Number(receipt.totalCollected || 0).toLocaleString('en-US')} د.ع`;
+  const count = receipt.paymentsCount || receipt.paymentsList?.length || 0;
 
   const handleCopyText = () => {
     const txt = formatRepReceiptAsPlainText(receipt);
@@ -557,6 +803,12 @@ export const RepReceiptModal: React.FC<RepReceiptModalProps> = ({
     setCopied(true);
     setTimeout(() => setCopied(false), 2000);
   };
+
+  const titleText = hasAllReps
+    ? 'كشف تحصيلات الجباة'
+    : hasPayments
+    ? 'وصل تسديد'
+    : 'وصل تسديدات';
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-slate-900/85 backdrop-blur-md animate-in fade-in duration-200 dir-rtl">
@@ -568,7 +820,7 @@ export const RepReceiptModal: React.FC<RepReceiptModalProps> = ({
         <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/60 flex items-center justify-between shrink-0">
           <div className="flex items-center gap-2 text-slate-800 dark:text-slate-200 font-black text-sm">
             <Printer className="w-4 h-4 text-blue-600" />
-            <span>وصل تسديدات</span>
+            <span>{titleText} (57mm)</span>
           </div>
           <button
             onClick={onClose}
@@ -580,74 +832,98 @@ export const RepReceiptModal: React.FC<RepReceiptModalProps> = ({
 
         {/* Scrollable Receipt Body */}
         <div className="p-3 sm:p-4 overflow-y-auto flex-1 bg-slate-100 dark:bg-slate-950 flex items-center justify-center">
-          {/* Card Simulation matching printed receipt strictly to requested fields */}
-          <div className="bg-white text-black p-4 sm:p-5 rounded-2xl shadow-md border-2 border-slate-900 w-full max-w-[360px] font-sans select-none">
-            {/* Title: وصل تسديدات */}
-            <div className="text-center font-black text-2xl text-slate-900 pb-2 mb-3 border-b-2 border-slate-900">
-              وصل تسديدات
+          {/* 57mm Strip Simulation */}
+          <div className="bg-white text-black p-3 rounded-2xl shadow-md border-2 border-slate-900 w-full max-w-[260px] font-sans select-none">
+            {/* Title */}
+            <div className="text-center font-black text-lg text-slate-900 pb-1.5 mb-2 border-b-2 border-slate-900">
+              {titleText}
             </div>
 
-            {/* Delegate Name */}
-            <div className="flex items-center justify-between py-2 border-b border-dashed border-slate-300 text-base font-black mb-3">
-              <span className="text-slate-600">اسم المندوب:</span>
-              <span className="text-slate-900 font-extrabold text-xl">{receipt.repName}</span>
-            </div>
-
-            {/* Date Range: من تاريخ إلى تاريخ */}
-            <div className="bg-slate-50 border border-slate-200 rounded-xl px-3.5 py-2.5 mb-3.5 text-sm font-black text-slate-800 space-y-1.5">
-              <div className="flex justify-between items-center">
-                <span>من تاريخ:</span>
-                <span className="font-black text-sm dir-ltr">{receipt.fromDateStr}</span>
+            {/* Collector Name: اسم الجابي */}
+            {!hasAllReps && (
+              <div className="flex items-center justify-between py-1.5 border-b border-dashed border-slate-300 text-xs font-black mb-2 gap-2">
+                <span className="text-slate-600 shrink-0">اسم الجابي:</span>
+                <span className="text-slate-900 font-extrabold text-sm text-left break-words">{receipt.repName}</span>
               </div>
-              <div className="flex justify-between items-center">
-                <span>إلى تاريخ:</span>
-                <span className="font-black text-sm dir-ltr">{receipt.toDateStr}</span>
-              </div>
+            )}
+
+            {/* Date Range Packed on ONE Single Line: من تاريخ إلى تاريخ */}
+            <div className="bg-slate-50 border border-slate-200 rounded-lg px-2 py-1.5 mb-2.5 text-[10px] font-black text-slate-800 flex items-center justify-between gap-1 whitespace-nowrap overflow-hidden">
+              <span>
+                من: <span className="dir-ltr font-black">{receipt.fromDateStr}</span>
+              </span>
+              <span className="text-slate-400">|</span>
+              <span>
+                إلى: <span className="dir-ltr font-black">{receipt.toDateStr}</span>
+              </span>
             </div>
 
-            {/* Itemized Payments List (خط مضاعف لتسديدات الزبائن) */}
-            {receipt.paymentsList && receipt.paymentsList.length > 0 && (
-              <div className="mb-3.5 space-y-2 max-h-56 overflow-y-auto pr-1">
-                <div className="flex justify-between text-xs font-black text-slate-600 pb-1 border-b border-slate-200">
-                  <span>الزبون</span>
-                  <span>المبلغ</span>
+            {/* All Reps Summary Rows */}
+            {hasAllReps && receipt.allRepsSummaryList && (
+              <div className="mb-2.5 space-y-1 max-h-56 overflow-y-auto pr-0.5">
+                <div className="flex justify-between text-[10px] font-black text-slate-600 pb-1 border-b border-slate-200">
+                  <span>الجابي</span>
+                  <span>التحصيل</span>
                 </div>
-                {receipt.paymentsList.map((p, idx) => (
-                  <div key={idx} className="py-1.5 border-b border-dashed border-slate-200 flex flex-col">
-                    <div className="flex justify-between items-center">
-                      <span className="text-slate-900 font-black text-sm truncate max-w-[190px]">{idx + 1}. {p.customerName}</span>
-                      <span className="text-emerald-700 font-black text-base dir-ltr">{Number(p.amount || 0).toLocaleString('en-US')} د.ع</span>
-                    </div>
-                    <div className="flex justify-between text-xs font-bold text-slate-500 mt-0.5">
-                      <span>{p.dateStr}{p.timeStr ? ` - ${p.timeStr}` : ''}</span>
-                      {p.note && !p.note.includes('قسط يومي') && p.note !== 'تسديد قسط' && (
-                        <span className="text-slate-600 truncate max-w-[130px]">{p.note}</span>
-                      )}
-                    </div>
+                {receipt.allRepsSummaryList.map((r, idx) => (
+                  <div key={idx} className="py-1 border-b border-dashed border-slate-200 flex justify-between items-center gap-1">
+                    <span className="text-slate-900 font-black text-[11px] truncate">{idx + 1}. {r.repName} ({r.paymentsCount})</span>
+                    <span className="text-emerald-700 font-black text-xs dir-ltr shrink-0">{Number(r.totalCollected || 0).toLocaleString('en-US')} د.ع</span>
                   </div>
                 ))}
               </div>
             )}
 
-            {/* Total Collected Amount at the end (خط اجمالي تسديدات مضاعف) */}
-            <div className="bg-emerald-500/10 px-4 py-3.5 rounded-2xl border-2 border-emerald-500 text-center space-y-1">
-              <div className="flex justify-between items-center text-sm font-black text-emerald-950">
-                <span>إجمالي التحصيلات:</span>
-                <span className="text-xs font-black bg-emerald-200/80 text-emerald-800 px-2.5 py-0.5 rounded-md">
-                  {receipt.paymentsCount || receipt.paymentsList?.length || 0} تسديد
-                </span>
+            {/* Itemized Payments List (Detailed Mode) */}
+            {hasPayments && receipt.paymentsList && (
+              <div className="mb-2.5 space-y-1 max-h-56 overflow-y-auto pr-0.5">
+                <div className="flex justify-between text-[10px] font-black text-slate-600 pb-1 border-b border-slate-200">
+                  <span>الزبون</span>
+                  <span>المبلغ</span>
+                </div>
+                {receipt.paymentsList.map((p, idx) => {
+                  const cleanNote = getCleanPaymentNote(p.note);
+                  return (
+                    <div key={idx} className="py-1 border-b border-dashed border-slate-200 flex flex-col">
+                      <div className="flex justify-between items-baseline gap-1">
+                        <span className="text-slate-900 font-black text-[11px] break-words min-w-0 flex-1">{idx + 1}. {p.customerName}</span>
+                        <span className="text-emerald-700 font-black text-xs dir-ltr whitespace-nowrap shrink-0">{Number(p.amount || 0).toLocaleString('en-US')} د.ع</span>
+                      </div>
+                      <div className="flex justify-between text-[9px] font-bold text-slate-500 mt-0.5 gap-1">
+                        <span className="whitespace-nowrap">{p.dateStr}{p.timeStr ? ` - ${p.timeStr}` : ''}</span>
+                        {cleanNote && (
+                          <span className="text-slate-600 truncate max-w-[100px]">{cleanNote}</span>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
               </div>
-              <div className="text-3xl font-black text-emerald-800 dir-ltr my-1 leading-tight">
+            )}
+
+            {/* Total Box */}
+            <div className="bg-emerald-500/10 px-2.5 py-2.5 rounded-xl border-2 border-emerald-500 text-center space-y-0.5">
+              <div className="flex justify-between items-center text-xs font-black text-emerald-950">
+                <span>{hasPayments || hasAllReps ? 'المجموع:' : 'إجمالي التحصيلات:'}</span>
+                {(hasPayments || hasAllReps) && (
+                  <span className="text-[10px] font-black bg-emerald-200/80 text-emerald-800 px-1.5 py-0.5 rounded">
+                    {count} تسديد
+                  </span>
+                )}
+              </div>
+              <div className="text-xl font-black text-emerald-800 dir-ltr my-0.5 leading-tight">
                 {totalMoney}
               </div>
-              <div className="text-xs font-bold text-emerald-700">
-                ({amountInWords})
-              </div>
+              {(hasPayments || hasAllReps) && (
+                <div className="text-[10px] font-bold text-emerald-700 leading-tight">
+                  ({amountInWords})
+                </div>
+              )}
             </div>
 
-            {/* Print timestamp */}
-            <div className="text-xs font-bold text-slate-500 text-center mt-3">
-              تاريخ الطباعة: {receipt.dateStr} - {receipt.timeStr}
+            {/* Print timestamp directly below */}
+            <div className="text-[10px] font-bold text-slate-500 text-center mt-2">
+              تاريخ الطباعة: <span className="dir-ltr">{receipt.dateStr} - {receipt.timeStr}</span>
             </div>
           </div>
         </div>

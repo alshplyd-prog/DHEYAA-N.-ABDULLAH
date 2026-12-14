@@ -114,7 +114,8 @@ export const RepsPaymentsSummaryBox: React.FC<RepsPaymentsSummaryBoxProps> = ({
     rep: SalesRepresentative,
     totalCollected: number,
     paymentsCount: number = 0,
-    rawPaymentsList: PaymentRecord[] = []
+    rawPaymentsList: PaymentRecord[] = [],
+    includePayments: boolean = false
   ) => {
     const now = new Date();
     const timeStr = now.toLocaleTimeString('en-US', {
@@ -122,22 +123,24 @@ export const RepsPaymentsSummaryBox: React.FC<RepsPaymentsSummaryBoxProps> = ({
       minute: '2-digit',
       hour12: true,
     });
-    const printDate = getLocalDateString(now);
+    const printDate = getLocalDateString(now).replace(/-/g, '/');
 
-    const fromDateDisplay = startDate ? startDate : (isAr ? 'البداية' : 'All Past');
-    const toDateDisplay = endDate ? endDate : (isAr ? 'اليوم' : 'Today');
+    const fromDateDisplay = startDate ? startDate.replace(/-/g, '/') : (isAr ? 'البداية' : 'All Past');
+    const toDateDisplay = endDate ? endDate.replace(/-/g, '/') : (isAr ? 'اليوم' : 'Today');
 
-    const formattedPaymentsList = rawPaymentsList.map((p) => {
-      const { dateStr, timeStr, cleanNote } = getPaymentFormattedDateAndTime(p, isAr);
+    const formattedPaymentsList = includePayments
+      ? rawPaymentsList.map((p) => {
+          const { dateStr, timeStr: payTimeStr, cleanNote } = getPaymentFormattedDateAndTime(p, isAr);
 
-      return {
-        customerName: p.customerName || (isAr ? 'زبون' : 'Customer'),
-        amount: Number(p.amountPaid ?? p.amount ?? 0),
-        dateStr: dateStr,
-        timeStr: timeStr,
-        note: cleanNote,
-      };
-    });
+          return {
+            customerName: p.customerName || (isAr ? 'زبون' : 'Customer'),
+            amount: Number(p.amountPaid ?? p.amount ?? 0),
+            dateStr: dateStr,
+            timeStr: payTimeStr,
+            note: cleanNote,
+          };
+        })
+      : [];
 
     const repReceipt: RepReceiptData = {
       repName: rep.name,
@@ -166,10 +169,10 @@ export const RepsPaymentsSummaryBox: React.FC<RepsPaymentsSummaryBoxProps> = ({
       minute: '2-digit',
       hour12: true,
     });
-    const printDate = getLocalDateString(now);
+    const printDate = getLocalDateString(now).replace(/-/g, '/');
 
-    const fromDateDisplay = startDate ? startDate : (isAr ? 'البداية' : 'All Past');
-    const toDateDisplay = endDate ? endDate : (isAr ? 'اليوم' : 'Today');
+    const fromDateDisplay = startDate ? startDate.replace(/-/g, '/') : (isAr ? 'البداية' : 'All Past');
+    const toDateDisplay = endDate ? endDate.replace(/-/g, '/') : (isAr ? 'اليوم' : 'Today');
 
     const summaryReceipt: RepReceiptData = {
       shopTitle: '',
@@ -555,10 +558,10 @@ export const RepsPaymentsSummaryBox: React.FC<RepsPaymentsSummaryBoxProps> = ({
                         type="button"
                         onClick={(e) => {
                           e.stopPropagation();
-                          handlePrintRepReceipt(rep, totalCollected, paymentsCount, repPayments);
+                          handlePrintRepReceipt(rep, totalCollected, paymentsCount, repPayments, false);
                         }}
                         className="px-2.5 py-1.5 rounded-xl bg-blue-50 hover:bg-blue-600 hover:text-white dark:bg-blue-950/80 dark:hover:bg-blue-600 text-blue-700 dark:text-blue-300 border border-blue-300 dark:border-blue-800 transition-all cursor-pointer shadow-2xs flex items-center gap-1.5 text-xs font-black active:scale-95"
-                        title={isAr ? 'طباعة وصل كشف تحصيلات المندوب' : 'Print Collections Receipt'}
+                        title={isAr ? 'طباعة وصل إجمالي تحصيلات الجابي' : 'Print Collections Summary Receipt'}
                       >
                         <Printer className="w-3.5 h-3.5" />
                         <span className="text-[11px] font-black">{isAr ? 'طباعة وصل' : 'Print'}</span>
@@ -614,12 +617,12 @@ export const RepsPaymentsSummaryBox: React.FC<RepsPaymentsSummaryBoxProps> = ({
           <div className="flex items-center gap-1.5 shrink-0">
             <button
               type="button"
-              onClick={() => handlePrintRepReceipt(activeRepStat.rep, activeRepStat.totalCollected, activeRepStat.paymentsCount, activeRepStat.repPayments)}
+              onClick={() => handlePrintRepReceipt(activeRepStat.rep, activeRepStat.totalCollected, activeRepStat.paymentsCount, activeRepStat.repPayments, true)}
               className="px-2.5 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-[11px] sm:text-xs font-black inline-flex items-center gap-1.5 shadow-2xs transition-all cursor-pointer active:scale-95"
-              title={isAr ? 'طباعة وصل تسديدات المندوب' : 'Print Collections Receipt'}
+              title={isAr ? 'طباعة وصل تسديد المندوب (شريط 57mm)' : 'Print Rep Detailed Receipt (57mm)'}
             >
               <Printer className="w-3.5 h-3.5" />
-              <span>{isAr ? 'طباعة وصل تسديدات' : 'Print Receipt'}</span>
+              <span>{isAr ? 'وصل تسديد' : 'Print Receipt'}</span>
             </button>
 
             <button

@@ -1445,10 +1445,16 @@ export function processPrintQueue() {
  * On Android, sends PDF directly to RawBT for thermal printers without Arabic font support.
  * On Web/Desktop, uses silent iframe printing directly.
  */
-export function openUniversalPdfPrintWindow(contentHtml: string, isThermal: boolean = false, title: string = 'وصل تسديد', receiptData?: ThermalReceiptData) {
-  // Silent direct printing via offscreen 58mm iframe (never displays any modal/preview on screen)
+export function openUniversalPdfPrintWindow(
+  contentHtml: string,
+  isThermal: boolean = false,
+  title: string = 'وصل تسديد',
+  receiptData?: ThermalReceiptData,
+  paperWidthMm: number = 58
+) {
+  // Silent direct printing via offscreen thermal iframe (never displays any modal/preview on screen)
   try {
-    silentIframePrint(contentHtml, title);
+    silentIframePrint(contentHtml, title, paperWidthMm);
   } catch (err) {
     console.error('Error in openUniversalPdfPrintWindow silent print:', err);
     try {
@@ -2912,7 +2918,8 @@ export async function scanAndSaveBluetoothPrinter(): Promise<{ success: boolean;
  * Triggers silent background printing using a hidden iframe directly to the system default printer
  * without opening full window popups or preview screens.
  */
-export function silentIframePrint(htmlContent: string, title: string = 'وصل تسديد') {
+export function silentIframePrint(htmlContent: string, title: string = 'وصل تسديد', paperWidthMm: number = 58) {
+  const safePaperWidthMm = paperWidthMm === 57 ? 57 : 58;
   try {
     const frameId = '__silent_print_iframe__';
     const oldFrame = document.getElementById(frameId);
@@ -2924,11 +2931,11 @@ export function silentIframePrint(htmlContent: string, title: string = 'وصل �
     iframe.id = frameId;
     // CRITICAL: Do NOT use visibility: hidden or width: 0 / height: 0,
     // as browsers treat visibility: hidden as non-printable and output blank pages.
-    // Use position: fixed off-screen with full 384px (58mm) layout width.
+    // Use position: fixed off-screen with thermal roll layout width.
     iframe.style.position = 'fixed';
     iframe.style.left = '-9999px';
     iframe.style.top = '-9999px';
-    iframe.style.width = '384px';
+    iframe.style.width = `${safePaperWidthMm}mm`;
     iframe.style.height = '600px';
     iframe.style.border = '0';
     iframe.style.opacity = '0';
@@ -2956,13 +2963,13 @@ export function silentIframePrint(htmlContent: string, title: string = 'وصل �
   <title>${title}</title>
   <style>
     @page {
-      size: 58mm auto;
+      size: ${safePaperWidthMm}mm auto;
       margin: 0;
     }
     @media print {
       html, body {
-        width: 58mm !important;
-        max-width: 58mm !important;
+        width: ${safePaperWidthMm}mm !important;
+        max-width: ${safePaperWidthMm}mm !important;
         margin: 0 auto !important;
         padding: 0 !important;
         background: #ffffff !important;
@@ -2980,9 +2987,9 @@ export function silentIframePrint(htmlContent: string, title: string = 'وصل �
     }
     body {
       margin: 0 auto;
-      padding: 1mm 2mm 10mm 2mm; /* 10mm = exactly 1cm after text ends */
-      width: 58mm;
-      max-width: 58mm;
+      padding: 1mm 1.5mm 10mm 1.5mm; /* 10mm = 1cm after text ends */
+      width: ${safePaperWidthMm}mm;
+      max-width: ${safePaperWidthMm}mm;
       font-family: system-ui, -apple-system, 'Segoe UI', Roboto, 'Noto Sans Arabic', Tahoma, sans-serif;
       font-size: 11px;
       direction: rtl;
@@ -2993,7 +3000,7 @@ export function silentIframePrint(htmlContent: string, title: string = 'وصل �
   </style>
 </head>
 <body>
-  <div style="width: 58mm; max-width: 58mm; margin: 0 auto; padding: 1mm 1mm 10mm 1mm;">
+  <div style="width: ${safePaperWidthMm}mm; max-width: ${safePaperWidthMm}mm; margin: 0 auto; padding: 1mm 0.5mm 10mm 0.5mm;">
     ${htmlContent}
   </div>
 </body>
