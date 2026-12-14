@@ -244,7 +244,7 @@ export function openRepReceiptThermalPrintWindow(receipt: RepReceiptData) {
   const totalLabel = hasPayments || hasAllReps ? 'المجموع:' : 'إجمالي التحصيلات:';
 
   const htmlContent = `
-    <div style="width: 57mm; max-width: 57mm; margin: 0 auto; padding: 1mm 1mm; font-family: system-ui, -apple-system, 'Noto Sans Arabic', Tahoma, sans-serif; direction: rtl; text-align: right; color: #000; box-sizing: border-box; font-size: 11px; line-height: 1.35;">
+    <div style="width: 100%; max-width: 57mm; margin: 0 auto; padding: 1mm 0.5mm; font-family: system-ui, -apple-system, 'Noto Sans Arabic', Tahoma, sans-serif; direction: rtl; text-align: right; color: #000; box-sizing: border-box; font-size: 11px; line-height: 1.35;">
       <div style="background: #ffffff; border: 2px solid #000000; border-radius: 7px; padding: 6px 5px; box-sizing: border-box;">
         <!-- Title -->
         <div style="text-align: center; font-size: 16px; font-weight: 900; color: #000; padding-bottom: 4px; margin-bottom: 5px; border-bottom: 2px solid #000;">
@@ -254,10 +254,10 @@ export function openRepReceiptThermalPrintWindow(receipt: RepReceiptData) {
         ${
           !hasAllReps
             ? `
-        <!-- Collector Name: اسم الجابي -->
-        <div style="margin-bottom: 5px; font-size: 12px; font-weight: 900; display: flex; justify-content: space-between; align-items: center; gap: 4px; border-bottom: 1px dashed #94a3b8; padding-bottom: 4px;">
-          <span style="color: #334155; white-space: nowrap; flex-shrink: 0;">اسم الجابي:</span>
-          <span style="color: #000; font-size: 13.5px; font-weight: 900; text-align: left; word-break: break-word;">${receipt.repName}</span>
+        <!-- Collector Name: اسم الجابي (Full-width row so it never splits vertically letter-by-letter) -->
+        <div style="margin-bottom: 5px; font-size: 12px; font-weight: 900; border-bottom: 1px dashed #94a3b8; padding-bottom: 4px; text-align: right; line-height: 1.4; white-space: normal;">
+          <span style="color: #334155; font-weight: 800;">اسم الجابي: </span>
+          <span style="color: #000; font-size: 13.5px; font-weight: 900; word-break: normal; overflow-wrap: break-word;">${receipt.repName}</span>
         </div>
         `
             : ''
@@ -461,11 +461,20 @@ export function buildRepReceiptCanvas(receipt: RepReceiptData): HTMLCanvasElemen
     const labelWidth = ctx.measureText(labelText).width;
     ctx.fillText(labelText, 354, cursorY + 22);
 
-    // Rep Name on left/after label with maxWidth so zero collision
+    // Auto-scale Rep Name font smoothly so it fits horizontally cleanly without compression
     const maxNameWidth = Math.max(120, 354 - labelWidth - 36);
+    let nameFontSize = 20;
+    for (let sz = 20; sz >= 13; sz -= 1) {
+      ctx.font = `bold ${sz}px system-ui, Arial, sans-serif`;
+      if (ctx.measureText(receipt.repName).width <= maxNameWidth) {
+        nameFontSize = sz;
+        break;
+      }
+      nameFontSize = sz;
+    }
     ctx.textAlign = 'left';
     ctx.fillStyle = '#000000';
-    ctx.font = 'bold 20px system-ui, Arial, sans-serif';
+    ctx.font = `bold ${nameFontSize}px system-ui, Arial, sans-serif`;
     ctx.fillText(receipt.repName, 26, cursorY + 22, maxNameWidth);
 
     cursorY += 36;
@@ -679,6 +688,17 @@ export async function directPrintRepReceipt(
 
 export function sendRepReceiptToRawBTDirectly(receipt: RepReceiptData) {
   const textReceipt = formatRepReceiptAsPlainText(receipt);
+
+  const androidBridge = (window as any).AndroidPrinter || (window as any).AndroidInterface || (window as any).Android;
+  if (androidBridge && typeof androidBridge.printRawBT === 'function') {
+    try {
+      const ok = androidBridge.printRawBT(textReceipt);
+      if (ok) return;
+    } catch (e) {
+      console.warn('Native Android printRawBT error:', e);
+    }
+  }
+
   const rawbtIntentUrl = `intent:#Intent;scheme=rawbt;package=ru.a404m.rawbt;S.text=${encodeURIComponent(textReceipt)};end;`;
 
   try {

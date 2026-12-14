@@ -2921,6 +2921,106 @@ export async function scanAndSaveBluetoothPrinter(): Promise<{ success: boolean;
 export function silentIframePrint(htmlContent: string, title: string = 'وصل تسديد', paperWidthMm: number = 58) {
   const safePaperWidthMm = paperWidthMm === 57 ? 57 : 58;
   try {
+    const printRootId = '__universal_thermal_print_root__';
+    const printStyleId = '__universal_thermal_print_style__';
+
+    const oldRoot = document.getElementById(printRootId);
+    if (oldRoot && oldRoot.parentNode) oldRoot.parentNode.removeChild(oldRoot);
+    const oldStyle = document.getElementById(printStyleId);
+    if (oldStyle && oldStyle.parentNode) oldStyle.parentNode.removeChild(oldStyle);
+
+    // Mount isolated printable content on main document so Android WebView printSystemDocument
+    // prints THIS receipt (57mm/58mm) and NEVER falls back to #thermal-receipt-printable or UI cards.
+    const styleEl = document.createElement('style');
+    styleEl.id = printStyleId;
+    styleEl.textContent = `
+      #${printRootId} {
+        display: none;
+      }
+      @media print {
+        @page {
+          size: ${safePaperWidthMm}mm auto;
+          margin: 0;
+        }
+        html, body {
+          width: ${safePaperWidthMm}mm !important;
+          min-width: ${safePaperWidthMm}mm !important;
+          max-width: ${safePaperWidthMm}mm !important;
+          height: auto !important;
+          margin: 0 auto !important;
+          padding: 0 !important;
+          background: #ffffff !important;
+          color: #000000 !important;
+          overflow: visible !important;
+        }
+        html body > *:not(#${printRootId}),
+        html body #thermal-receipt-printable,
+        html body #thermal-receipt-printable * {
+          display: none !important;
+          visibility: hidden !important;
+        }
+        #${printRootId} {
+          display: block !important;
+          visibility: visible !important;
+          position: static !important;
+          width: ${safePaperWidthMm}mm !important;
+          max-width: ${safePaperWidthMm}mm !important;
+          margin: 0 auto !important;
+          padding: 1mm 1mm 10mm 1mm !important;
+          background: #ffffff !important;
+          color: #000000 !important;
+          box-sizing: border-box !important;
+          font-family: system-ui, -apple-system, 'Segoe UI', Roboto, 'Noto Sans Arabic', Tahoma, sans-serif !important;
+          direction: rtl !important;
+          text-align: right !important;
+        }
+        #${printRootId} * {
+          visibility: visible !important;
+        }
+      }
+    `;
+    document.head.appendChild(styleEl);
+
+    const rootEl = document.createElement('div');
+    rootEl.id = printRootId;
+    rootEl.setAttribute('dir', 'rtl');
+    rootEl.setAttribute('lang', 'ar');
+    rootEl.innerHTML = htmlContent;
+    document.body.appendChild(rootEl);
+
+    const cleanupRoot = () => {
+      try {
+        const r = document.getElementById(printRootId);
+        if (r && r.parentNode) r.parentNode.removeChild(r);
+        const s = document.getElementById(printStyleId);
+        if (s && s.parentNode) s.parentNode.removeChild(s);
+      } catch (e) {}
+    };
+
+    const cleanupTimer = setTimeout(cleanupRoot, 45000);
+    window.addEventListener(
+      'afterprint',
+      () => {
+        clearTimeout(cleanupTimer);
+        setTimeout(cleanupRoot, 300);
+      },
+      { once: true }
+    );
+
+    // Native Android PrintManager prints main WebView via @media print above
+    const androidBridge = (window as any).AndroidPrinter || (window as any).AndroidInterface || (window as any).Android;
+    if (androidBridge && typeof androidBridge.printSystemDocument === 'function') {
+      setTimeout(() => {
+        try {
+          androidBridge.printSystemDocument(title);
+        } catch (e) {
+          console.warn('androidBridge.printSystemDocument error:', e);
+        }
+      }, 80);
+      return true;
+    }
+
+    // Standard Web / Desktop: use clean offscreen iframe
     const frameId = '__silent_print_iframe__';
     const oldFrame = document.getElementById(frameId);
     if (oldFrame && oldFrame.parentNode) {
@@ -2929,9 +3029,6 @@ export function silentIframePrint(htmlContent: string, title: string = 'وصل �
 
     const iframe = document.createElement('iframe');
     iframe.id = frameId;
-    // CRITICAL: Do NOT use visibility: hidden or width: 0 / height: 0,
-    // as browsers treat visibility: hidden as non-printable and output blank pages.
-    // Use position: fixed off-screen with thermal roll layout width.
     iframe.style.position = 'fixed';
     iframe.style.left = '-9999px';
     iframe.style.top = '-9999px';
@@ -2942,16 +3039,6 @@ export function silentIframePrint(htmlContent: string, title: string = 'وصل �
     iframe.style.pointerEvents = 'none';
     iframe.style.zIndex = '-9999';
     document.body.appendChild(iframe);
-
-    // Also trigger Native Android PrintManager if inside Capacitor Bridge
-    const androidBridge = (window as any).AndroidPrinter || (window as any).AndroidInterface || (window as any).Android;
-    if (androidBridge && typeof androidBridge.printSystemDocument === 'function') {
-      try {
-        androidBridge.printSystemDocument(title);
-      } catch (e) {
-        console.warn('androidBridge.printSystemDocument error:', e);
-      }
-    }
 
     const doc = iframe.contentWindow?.document || iframe.contentDocument;
     if (doc) {
@@ -2987,7 +3074,7 @@ export function silentIframePrint(htmlContent: string, title: string = 'وصل �
     }
     body {
       margin: 0 auto;
-      padding: 1mm 1.5mm 10mm 1.5mm; /* 10mm = 1cm after text ends */
+      padding: 1mm 1mm 10mm 1mm; /* 10mm = 1cm after text ends */
       width: ${safePaperWidthMm}mm;
       max-width: ${safePaperWidthMm}mm;
       font-family: system-ui, -apple-system, 'Segoe UI', Roboto, 'Noto Sans Arabic', Tahoma, sans-serif;
@@ -3000,7 +3087,7 @@ export function silentIframePrint(htmlContent: string, title: string = 'وصل �
   </style>
 </head>
 <body>
-  <div style="width: ${safePaperWidthMm}mm; max-width: ${safePaperWidthMm}mm; margin: 0 auto; padding: 1mm 0.5mm 10mm 0.5mm;">
+  <div style="width: 100%; max-width: ${safePaperWidthMm}mm; margin: 0 auto;">
     ${htmlContent}
   </div>
 </body>
@@ -3019,7 +3106,7 @@ export function silentIframePrint(htmlContent: string, title: string = 'وصل �
           console.warn('iframe print exception, falling back to window.print():', printErr);
           try { window.print(); } catch (e) {}
         }
-      }, 300);
+      }, 250);
       return true;
     }
   } catch (err) {
