@@ -96,6 +96,7 @@ jobs:
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
+          trap 'rm -f release.keystore' EXIT
           echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > release.keystore
 
           BUILD_TOOLS_DIR=$(find "$ANDROID_HOME/build-tools" -maxdepth 1 -mindepth 1 | sort -V | tail -n 1)
@@ -120,7 +121,6 @@ jobs:
             "$ALIGNED_APK"
 
           "$APKSIGNER" verify --verbose "$SIGNED_APK"
-          rm -f release.keystore
 
       - name: Upload APK artifact for download in GitHub Actions
         uses: actions/upload-artifact@v4
