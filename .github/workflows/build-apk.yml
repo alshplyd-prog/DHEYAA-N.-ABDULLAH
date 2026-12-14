@@ -128,63 +128,25 @@ jobs:
           name: alkarrar-signed-apk
           path: android/app/build/outputs/apk/release/alkarrar-release.apk
 
-      - name: Ensure updates directories exist on VPS
-        uses: appleboy/ssh-action@v1.1.0
-        with:
-          host: ${{ secrets.VPS_HOST }}
-          username: ${{ secrets.VPS_USER }}
-          key: ${{ secrets.VPS_SSH_KEY }}
-          script: |
-            mkdir -p /var/www/alkarrar-app/updates/release
+      - name: Upload signed APK via HTTP POST to OTA endpoint
+        env:
+          OTA_UPLOAD_URL: ${{ secrets.OTA_UPLOAD_URL }}
+          OTA_UPLOAD_TOKEN: ${{ secrets.OTA_UPLOAD_TOKEN }}
+        run: |
+          if [ -z "$OTA_UPLOAD_URL" ] || [ -z "$OTA_UPLOAD_TOKEN" ]; then
+            echo "OTA_UPLOAD_URL or OTA_UPLOAD_TOKEN is not set; skipping OTA upload."
+            exit 0
+          fi
 
-      - name: Copy signed APK to VPS release folder
-        uses: appleboy/scp-action@v0.1.7
-        with:
-          host: ${{ secrets.VPS_HOST }}
-          username: ${{ secrets.VPS_USER }}
-          key: ${{ secrets.VPS_SSH_KEY }}
-          source: "android/app/build/outputs/apk/release/alkarrar-release.apk"
-          target: "/var/www/alkarrar-app/updates/release"
-          strip_components: 6
+          UPLOAD_ENDPOINT="${OTA_UPLOAD_URL%/}"
+          case "$UPLOAD_ENDPOINT" in
+            */api/app-update/upload) ;;
+            *) UPLOAD_ENDPOINT="${UPLOAD_ENDPOINT}/api/app-update/upload" ;;
+          esac
 
-      - name: Update latest.json with incremented buildSequence
-        uses: appleboy/ssh-action@v1.1.0
-        with:
-          host: ${{ secrets.VPS_HOST }}
-          username: ${{ secrets.VPS_USER }}
-          key: ${{ secrets.VPS_SSH_KEY }}
-          script: |
-            node -e '
-              const fs = require("fs");
-              const latestPath = "/var/www/alkarrar-app/updates/latest.json";
-              const apkPath = "/var/www/alkarrar-app/updates/release/alkarrar-release.apk";
-
-              let prev = {};
-              try {
-                if (fs.existsSync(latestPath)) {
-                  prev = JSON.parse(fs.readFileSync(latestPath, "utf8"));
-                }
-              } catch (e) {}
-
-              const prevSeq = Number(prev.buildSequence ?? prev.sequence ?? 0) || 0;
-              const nextSeq = prevSeq + 1;
-              const versionName = "${{ github.run_number }}.0";
-              const fileSize = fs.existsSync(apkPath) ? fs.statSync(apkPath).size : 0;
-              const downloadUrl = "http://72.62.158.128:3000/updates/release/alkarrar-release.apk";
-
-              const manifest = {
-                hasUpdate: true,
-                forceUpdate: true,
-                version: versionName,
-                versionName,
-                buildSequence: nextSeq,
-                downloadUrl,
-                apkUrl: downloadUrl,
-                fileSize,
-                notes: prev.notes || "تحديث جديد متوفر",
-                updatedAt: new Date().toISOString()
-              };
-
-              fs.writeFileSync(latestPath, JSON.stringify(manifest, null, 2) + "\n", "utf8");
-              console.log("UPDATED_LATEST_JSON:", JSON.stringify(manifest));
-            '
+          curl -fSL -X POST "$UPLOAD_ENDPOINT" \
+            -H "x-upload-token: $OTA_UPLOAD_TOKEN" \
+            -H "Content-Type: application/octet-stream" \
+            -H "x-app-version: ${{ github.run_number }}.0" \
+            -H "x-file-name: release/alkarrar-release.apk" \
+            --data-binary "@android/app/build/outputs/apk/release/alkarrar-release.apk"
