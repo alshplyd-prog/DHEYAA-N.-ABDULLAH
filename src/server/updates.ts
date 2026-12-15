@@ -80,6 +80,15 @@ function parseBuildSequence(raw: unknown): number | null {
   return null;
 }
 
+function parseVersionAsSequence(rawVersion: unknown): number | null {
+  if (typeof rawVersion !== "string" && typeof rawVersion !== "number") return null;
+  const trimmed = String(rawVersion).trim();
+  const match = trimmed.match(/^(\d+)(?:\.\d+)?/);
+  if (!match) return null;
+  const parsed = Number(match[1]);
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;
+}
+
 function parseBooleanFlag(raw: unknown): boolean | null {
   if (typeof raw === "boolean") return raw;
   if (typeof raw === "string") {
@@ -108,7 +117,8 @@ function readJsonManifestFile(filePath: string): AppUpdateManifest | null {
     const parsedSeq =
       parseBuildSequence(parsed.buildSequence) ??
       parseBuildSequence(parsed.build_sequence) ??
-      parseBuildSequence(parsed.sequence);
+      parseBuildSequence(parsed.sequence) ??
+      parseVersionAsSequence(parsed.version);
     const buildSequence =
       parsedSeq !== null ? parsedSeq : hasValidDownload ? 1 : SAFE_DEFAULT_MANIFEST.buildSequence;
 
@@ -281,8 +291,11 @@ export function createUpdatesRouter() {
   const router = express.Router();
 
   // Public APK update check endpoint
-  router.get("/api/app-update", (_req: Request, res: Response) => {
+  router.get("/api/app-update", (req: Request, res: Response) => {
     const manifest = readCurrentAppUpdateManifest();
+    console.log(
+      `[OTA] GET /api/app-update from=${req.ip || req.socket?.remoteAddress || "unknown"} version=${manifest.version} seq=${manifest.buildSequence} hasUpdate=${manifest.hasUpdate}`
+    );
     res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
     return res.json(manifest);
   });
@@ -402,7 +415,8 @@ export function createUpdatesRouter() {
         }
 
         const currentManifest = readCurrentAppUpdateManifest();
-        const explicitSeq = parseBuildSequence(rawBuildSequence);
+        const explicitSeq =
+          parseBuildSequence(rawBuildSequence) ?? parseVersionAsSequence(rawVersion);
         const buildSequence =
           explicitSeq !== null && explicitSeq > 0
             ? explicitSeq

@@ -652,6 +652,9 @@ export default function App() {
 
     const handleOnline = async () => {
       setSyncError(false);
+      try {
+        AppUpdaterService.triggerOnlineCheck('/api/app-update');
+      } catch (e) {}
       // Always flush outbound uploads immediately if there are visible pending items
       const queue = getPendingQueueSync();
       const hasVisiblePending = getVisiblePendingCount(queue) > 0;
@@ -4528,10 +4531,13 @@ export default function App() {
   // Render opening splash screen on launch
   if (showSplash) {
     return (
-      <SplashScreen
-        lang={lang}
-        onComplete={() => setShowSplash(false)}
-      />
+      <>
+        <SplashScreen
+          lang={lang}
+          onComplete={() => setShowSplash(false)}
+        />
+        <ApkUpdateNotice />
+      </>
     );
   }
 

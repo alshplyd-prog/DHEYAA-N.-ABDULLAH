@@ -5,11 +5,16 @@ android {
     compileSdk rootProject.ext.compileSdkVersion
 
     defaultConfig {
+        def ciRunEnv = System.getenv("GITHUB_RUN_NUMBER")
+        def ciRunNum = (ciRunEnv != null && ciRunEnv.trim().isInteger()) ? ciRunEnv.trim().toInteger() : 0
+        def resolvedVersionCode = ciRunNum > 0 ? ciRunNum : 1
+        def resolvedVersionName = ciRunNum > 0 ? "${ciRunNum}.0" : "1.0"
+
         applicationId "com.alkarrar.mobile"
         minSdk rootProject.ext.minSdkVersion
         targetSdk rootProject.ext.targetSdkVersion
-        versionCode 1
-        versionName "1.0"
+        versionCode resolvedVersionCode
+        versionName resolvedVersionName
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         aaptOptions {
              ignoreAssetsPattern '!.svn:!.git:!.ds_store:!*.scc:.*:!CVS:!thumbs.db:!picasa.ini:!*~'

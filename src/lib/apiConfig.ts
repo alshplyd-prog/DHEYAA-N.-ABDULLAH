@@ -326,10 +326,10 @@ export async function fetchWithFallback(
       try {
         const nativeRes = await executeNativeCapacitorHttp(url, options, perUrlTimeout);
         if (nativeRes) {
-          handledByNativeHttp = true;
           if (nativeRes.ok) {
             const contentType = (nativeRes.headers.get('content-type') || '').toLowerCase();
             if (!contentType.includes('text/html') && !(nativeRes.url && nativeRes.url.includes('accounts.google.com'))) {
+              handledByNativeHttp = true;
               try {
                 setActiveWorkingServer(new URL(url).origin);
               } catch (e) {}
@@ -345,17 +345,19 @@ export async function fetchWithFallback(
           ) {
             const contentType = (nativeRes.headers.get('content-type') || '').toLowerCase();
             if (!contentType.includes('text/html')) {
+              handledByNativeHttp = true;
               return nativeRes;
             }
           } else {
+            handledByNativeHttp = true;
             lastError = new Error(`HTTP ${nativeRes.status}`);
           }
         }
       } catch (nativeErr: any) {
-        handledByNativeHttp = true;
+        // Fall through to standard WebView fetch if CapacitorHttp threw a transport/plugin error
         lastError = nativeErr;
       }
-      // Avoid waiting a second full timeout via WebView fetch against the exact same URL if CapacitorHttp already ran
+      // Avoid waiting a second full timeout via WebView fetch against the exact same URL if CapacitorHttp already returned an HTTP response
       if (handledByNativeHttp) {
         continue;
       }
