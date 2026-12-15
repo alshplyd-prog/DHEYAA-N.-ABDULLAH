@@ -158,11 +158,11 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({
                   </div>
 
                   {/* جدول بيانات الزبون */}
-                  <table className="w-full border-collapse border border-black mb-2 text-base font-black">
+                  <table className="w-full table-fixed border-collapse border border-black mb-2 text-base font-black">
                     <tbody>
                       <tr>
-                        <td className="w-[38%] py-1.5 px-2 bg-slate-100 border-l border-black text-right text-slate-800">الزبون</td>
-                        <td className="py-1.5 px-2 text-left dir-ltr font-black text-lg text-black">{receipt.customerName || 'زبون'}</td>
+                        <td className="w-[42%] py-1.5 px-2 bg-slate-100 border-l border-black text-right text-slate-800 whitespace-nowrap">الزبون</td>
+                        <td className="w-[58%] py-1.5 px-2 text-left dir-ltr font-black text-lg text-black break-words">{receipt.customerName || 'زبون'}</td>
                       </tr>
                     </tbody>
                   </table>
@@ -178,41 +178,41 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({
                   )}
 
                   {/* جدول الحسابات المالية */}
-                  <table className="w-full border-collapse border border-black mb-2 text-base font-black">
+                  <table className="w-full table-fixed border-collapse border border-black mb-2 text-base font-black">
                     <tbody>
                       <tr className="border-b border-black">
-                        <td className="w-[42%] py-1.5 px-2 bg-slate-100 border-l border-black text-right text-slate-800">المبلغ الكلي</td>
-                        <td className="py-1.5 px-2 text-left dir-ltr font-black text-black">{Number(receipt.totalPrice || 0).toLocaleString('en-US')} د.ع</td>
+                        <td className="w-[42%] py-1.5 px-2 bg-slate-100 border-l border-black text-right text-slate-800 whitespace-nowrap">المبلغ الكلي</td>
+                        <td className="w-[58%] py-1.5 px-2 text-left dir-ltr font-black text-black">{Number(receipt.totalPrice || 0).toLocaleString('en-US')} د.ع</td>
                       </tr>
                       <tr className="border-b border-black">
-                        <td className="w-[42%] py-1.5 px-2 bg-slate-100 border-l border-black text-right text-slate-800">المبلغ الواصل</td>
-                        <td className="py-1.5 px-2 text-left dir-ltr font-black text-black">{Number(receipt.totalPaid || 0).toLocaleString('en-US')} د.ع</td>
+                        <td className="w-[42%] py-1.5 px-2 bg-slate-100 border-l border-black text-right text-slate-800 whitespace-nowrap">المبلغ الواصل</td>
+                        <td className="w-[58%] py-1.5 px-2 text-left dir-ltr font-black text-black">{Number(receipt.totalPaid || 0).toLocaleString('en-US')} د.ع</td>
                       </tr>
                       <tr className="border-b-2 border-black bg-slate-50">
-                        <td className="w-[42%] py-2 px-2 bg-slate-200 border-l border-black text-right text-lg font-black text-slate-900">المبلغ المتبقي</td>
-                        <td className="py-2 px-2 text-left dir-ltr font-black text-2xl text-black">{Number(receipt.remainingBalance || 0).toLocaleString('en-US')} د.ع</td>
+                        <td className="w-[42%] py-2 px-2 bg-slate-200 border-l border-black text-right text-lg font-black text-slate-900 whitespace-nowrap">المبلغ المتبقي</td>
+                        <td className="w-[58%] py-2 px-2 text-left dir-ltr font-black text-2xl text-black">{Number(receipt.remainingBalance || 0).toLocaleString('en-US')} د.ع</td>
                       </tr>
                       <tr className="border-2 border-black bg-slate-100">
-                        <td className="w-[42%] py-2.5 px-2 border-l-2 border-black text-right text-lg font-black text-black">المبلغ المدفوع</td>
-                        <td className="py-2.5 px-2 text-left dir-ltr font-black text-2xl text-emerald-800">{Number(receipt.paidAmount || 0).toLocaleString('en-US')} د.ع</td>
+                        <td className="w-[42%] py-2.5 px-2 border-l border-black text-right text-lg font-black text-black whitespace-nowrap">المبلغ المدفوع</td>
+                        <td className="w-[58%] py-2.5 px-2 text-left dir-ltr font-black text-2xl text-emerald-800">{Number(receipt.paidAmount || 0).toLocaleString('en-US')} د.ع</td>
                       </tr>
                     </tbody>
                   </table>
 
                   {/* جدول التفقيط والوقت */}
-                  <table className="w-full border-collapse border border-black mb-2 text-sm font-black">
+                  <table className="w-full table-fixed border-collapse border border-black mb-2 text-sm font-black">
                     <tbody>
                       <tr className="border-b border-black">
-                        <td className="w-[35%] py-1.5 px-2 bg-slate-100 border-l border-black text-right text-slate-800">المبلغ كتابة</td>
-                        <td className="py-1.5 px-2 text-left dir-ltr font-black text-black">{amountInWords || 'صفر دينار'}</td>
+                        <td className="w-[42%] py-1.5 px-2 bg-slate-100 border-l border-black text-right text-slate-800 whitespace-nowrap">المبلغ كتابة</td>
+                        <td className="w-[58%] py-1.5 px-2 text-left dir-ltr font-black text-black break-words">{amountInWords || 'صفر دينار'}</td>
                       </tr>
                       <tr className="border-b border-black">
-                        <td className="w-[35%] py-1 px-2 bg-slate-100 border-l border-black text-right text-slate-800">تاريخ الدفع</td>
-                        <td className="py-1 px-2 text-left dir-ltr font-bold text-black">{receipt.dateStr}</td>
+                        <td className="w-[42%] py-1 px-2 bg-slate-100 border-l border-black text-right text-slate-800 whitespace-nowrap">تاريخ الدفع</td>
+                        <td className="w-[58%] py-1 px-2 text-left dir-ltr font-bold text-black">{receipt.dateStr}</td>
                       </tr>
                       <tr>
-                        <td className="w-[35%] py-1 px-2 bg-slate-100 border-l border-black text-right text-slate-800">الوقت</td>
-                        <td className="py-1 px-2 text-left dir-ltr font-bold text-black">{receipt.timeStr}</td>
+                        <td className="w-[42%] py-1 px-2 bg-slate-100 border-l border-black text-right text-slate-800 whitespace-nowrap">الوقت</td>
+                        <td className="w-[58%] py-1 px-2 text-left dir-ltr font-bold text-black">{receipt.timeStr}</td>
                       </tr>
                     </tbody>
                   </table>

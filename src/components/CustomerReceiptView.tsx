@@ -217,13 +217,13 @@ export const CustomerReceiptView: React.FC<CustomerReceiptViewProps> = ({ receip
             </div>
 
             {/* Customer Details Table */}
-            <table className="w-full border-collapse border border-black mb-1.5 text-xs font-black">
+            <table className="w-full table-fixed border-collapse border border-black mb-1.5 text-xs font-black">
               <tbody>
                 <tr>
-                  <td className="w-[36%] py-0.5 px-1 bg-slate-100 border-l border-black text-right text-slate-800 text-[11px]">
+                  <td className="w-[42%] py-0.5 px-1 bg-slate-100 border-l border-black text-right text-slate-800 text-[11px] whitespace-nowrap">
                     الزبون
                   </td>
-                  <td className="py-0.5 px-1 text-left dir-ltr font-black text-sm text-black">
+                  <td className="w-[58%] py-0.5 px-1 text-left dir-ltr font-black text-sm text-black break-words">
                     {receiptData.customerName}
                   </td>
                 </tr>
@@ -241,37 +241,37 @@ export const CustomerReceiptView: React.FC<CustomerReceiptViewProps> = ({ receip
             )}
 
             {/* Financial Grid */}
-            <table className="w-full border-collapse border border-black mb-1.5 text-xs font-black">
+            <table className="w-full table-fixed border-collapse border border-black mb-1.5 text-xs font-black">
               <tbody>
                 <tr className="border-b border-black">
-                  <td className="w-[42%] py-0.5 px-1 bg-slate-100 border-l border-black text-right text-slate-800 text-[11px]">
+                  <td className="w-[42%] py-0.5 px-1 bg-slate-100 border-l border-black text-right text-slate-800 text-[11px] whitespace-nowrap">
                     المبلغ الكلي
                   </td>
-                  <td className="py-0.5 px-1 text-left dir-ltr font-black text-black text-xs">
+                  <td className="w-[58%] py-0.5 px-1 text-left dir-ltr font-black text-black text-xs">
                     {Number(receiptData.totalPrice || 0).toLocaleString('en-US')} د.ع
                   </td>
                 </tr>
                 <tr className="border-b border-black">
-                  <td className="w-[42%] py-0.5 px-1 bg-slate-100 border-l border-black text-right text-slate-800 text-[11px]">
+                  <td className="w-[42%] py-0.5 px-1 bg-slate-100 border-l border-black text-right text-slate-800 text-[11px] whitespace-nowrap">
                     المبلغ الواصل
                   </td>
-                  <td className="py-0.5 px-1 text-left dir-ltr font-black text-black text-xs">
+                  <td className="w-[58%] py-0.5 px-1 text-left dir-ltr font-black text-black text-xs">
                     {Number(receiptData.totalPaid || 0).toLocaleString('en-US')} د.ع
                   </td>
                 </tr>
                 <tr className="border-b-2 border-black bg-slate-50">
-                  <td className="w-[42%] py-1 px-1 bg-slate-200 border-l border-black text-right font-black text-slate-900 text-xs">
+                  <td className="w-[42%] py-1 px-1 bg-slate-200 border-l border-black text-right font-black text-slate-900 text-xs whitespace-nowrap">
                     المبلغ المتبقي
                   </td>
-                  <td className="py-1 px-1 text-left dir-ltr font-black text-base text-black">
+                  <td className="w-[58%] py-1 px-1 text-left dir-ltr font-black text-base text-black">
                     {Number(receiptData.remainingBalance || 0).toLocaleString('en-US')} د.ع
                   </td>
                 </tr>
                 <tr className="border-2 border-black bg-slate-100">
-                  <td className="w-[42%] py-1 px-1 border-l-2 border-black text-right font-black text-black text-xs">
+                  <td className="w-[42%] py-1 px-1 border-l border-black text-right font-black text-black text-xs whitespace-nowrap">
                     المبلغ المدفوع
                   </td>
-                  <td className="py-1 px-1 text-left dir-ltr font-black text-base text-emerald-800">
+                  <td className="w-[58%] py-1 px-1 text-left dir-ltr font-black text-base text-emerald-800">
                     {Number(receiptData.paidAmount || 0).toLocaleString('en-US')} د.ع
                   </td>
                 </tr>
@@ -279,27 +279,27 @@ export const CustomerReceiptView: React.FC<CustomerReceiptViewProps> = ({ receip
             </table>
 
             {/* Tafqeet and Timing */}
-            <table className="w-full border-collapse border border-black mb-1.5 text-[11px] font-black">
+            <table className="w-full table-fixed border-collapse border border-black mb-1.5 text-[11px] font-black">
               <tbody>
                 <tr className="border-b border-black">
-                  <td className="w-[35%] py-0.5 px-1 bg-slate-100 border-l border-black text-right text-slate-800">
+                  <td className="w-[42%] py-0.5 px-1 bg-slate-100 border-l border-black text-right text-slate-800 whitespace-nowrap">
                     المبلغ كتابة
                   </td>
-                  <td className="py-0.5 px-1 text-left dir-ltr font-black text-black leading-tight text-[11px]">
+                  <td className="w-[58%] py-0.5 px-1 text-left dir-ltr font-black text-black leading-tight text-[11px] break-words">
                     {receiptData.amountInWords || 'صفر دينار'}
                   </td>
                 </tr>
                 <tr className="border-b border-black">
-                  <td className="w-[35%] py-0.5 px-1 bg-slate-100 border-l border-black text-right text-slate-800">
+                  <td className="w-[42%] py-0.5 px-1 bg-slate-100 border-l border-black text-right text-slate-800 whitespace-nowrap">
                     تاريخ الدفع
                   </td>
-                  <td className="py-0.5 px-1 text-left dir-ltr font-bold text-black">{receiptData.dateStr}</td>
+                  <td className="w-[58%] py-0.5 px-1 text-left dir-ltr font-bold text-black">{receiptData.dateStr}</td>
                 </tr>
                 <tr>
-                  <td className="w-[35%] py-0.5 px-1 bg-slate-100 border-l border-black text-right text-slate-800">
+                  <td className="w-[42%] py-0.5 px-1 bg-slate-100 border-l border-black text-right text-slate-800 whitespace-nowrap">
                     الوقت
                   </td>
-                  <td className="py-0.5 px-1 text-left dir-ltr font-bold text-black">{receiptData.timeStr}</td>
+                  <td className="w-[58%] py-0.5 px-1 text-left dir-ltr font-bold text-black">{receiptData.timeStr}</td>
                 </tr>
               </tbody>
             </table>

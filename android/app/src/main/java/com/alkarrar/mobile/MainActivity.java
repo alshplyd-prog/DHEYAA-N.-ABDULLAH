@@ -2019,6 +2019,33 @@ public class MainActivity extends BridgeActivity {
 
             return true;
         }
+
+        @JavascriptInterface
+        public boolean savePrinterConfigJson(String json) {
+            try {
+                SharedPreferences prefs = getSharedPreferences("AlkarrarPrinterPrefs", Context.MODE_PRIVATE);
+                if (json == null || json.trim().isEmpty()) {
+                    prefs.edit().remove("printer_config_json").apply();
+                } else {
+                    prefs.edit().putString("printer_config_json", json).apply();
+                }
+                return true;
+            } catch (Throwable e) {
+                Log.w(TAG, "savePrinterConfigJson error: " + e.getMessage());
+                return false;
+            }
+        }
+
+        @JavascriptInterface
+        public String getPrinterConfigJson() {
+            try {
+                SharedPreferences prefs = getSharedPreferences("AlkarrarPrinterPrefs", Context.MODE_PRIVATE);
+                return prefs.getString("printer_config_json", "");
+            } catch (Throwable e) {
+                Log.w(TAG, "getPrinterConfigJson error: " + e.getMessage());
+                return "";
+            }
+        }
     }
 
     private File getApkUpdatesDir() {

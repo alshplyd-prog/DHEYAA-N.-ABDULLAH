@@ -83,15 +83,8 @@ export const PrinterSettingsModal: React.FC<PrinterSettingsModalProps> = ({
   isAdmin,
 }) => {
   const isAr = lang === 'ar';
-  const [config, setConfig] = useState<PrinterConfig>({
-    deviceId: null,
-    deviceName: null,
-    autoPrintOnPayment: true,
-    printMethod: 'direct_bluetooth',
-    networkIp: '',
-    networkPort: 9100,
-  });
-  const [printerProfiles, setPrinterProfiles] = useState<SavedPrinterProfile[]>([]);
+  const [config, setConfig] = useState<PrinterConfig>(() => getSavedPrinterConfig());
+  const [printerProfiles, setPrinterProfiles] = useState<SavedPrinterProfile[]>(() => getSavedPrintersList());
   const [isScanning, setIsScanning] = useState(false);
   const [isTesting, setIsTesting] = useState(false);
   const [isRequestingPerms, setIsRequestingPerms] = useState(false);
@@ -738,8 +731,12 @@ export const PrinterSettingsModal: React.FC<PrinterSettingsModalProps> = ({
                 <button
                   type="button"
                   onClick={() => {
-                    const savedBt = getSavedPrintersList().find(
-                      (p) => p.type === 'direct_bluetooth' && p.id !== 'system_default_printer' && p.address
+                    const savedBt = [...getSavedPrintersList()].reverse().find(
+                      (p) =>
+                        p.type === 'direct_bluetooth' &&
+                        p.id !== 'system_default_printer' &&
+                        p.id !== 'bt_direct_default' &&
+                        Boolean(p.address)
                     );
                     const isCurrentlyPdf =
                       config.printMethod === 'system_default' ||
@@ -802,79 +799,105 @@ export const PrinterSettingsModal: React.FC<PrinterSettingsModalProps> = ({
               </div>
             </div>
 
-            {/* قائمة الطابعات المحفوظة */}
-            {printerProfiles && printerProfiles.length > 0 && (
-              <div className="pt-3 border-t border-slate-200 dark:border-slate-700/80 space-y-2">
-                <span className="text-[11px] font-black text-slate-700 dark:text-slate-300 block">
-                  {isAr ? '📋 الطابعات المحفوظة (اضغط للتبديل الفوري):' : 'Saved Printers (Tap to switch):'}
-                </span>
-                <div className="grid grid-cols-1 gap-1.5">
-                  {printerProfiles.map((p) => {
-                    const isActive =
-                      (config.deviceId && p.address === config.deviceId) ||
-                      (config.deviceName && p.name === config.deviceName);
+            {/* آخر طابعة متصلة فقط */}
+            {(() => {
+              const isConfigRealBt =
+                config.printMethod !== 'system_default' &&
+                config.deviceId !== 'system_default_printer' &&
+                config.deviceName !== 'PDF' &&
+                (Boolean(config.deviceId) || Boolean(config.deviceName));
 
-                    return (
-                      <div
-                        key={p.id}
-                        className={`p-2.5 rounded-xl border flex items-center justify-between transition-all ${
-                          isActive
-                            ? 'bg-teal-50 dark:bg-teal-950/60 border-teal-400 dark:border-teal-700'
-                            : 'bg-white dark:bg-slate-800 border-slate-200 dark:border-slate-700 hover:border-slate-300'
-                        }`}
-                      >
-                        <div className="flex items-center gap-2">
-                          <Printer className={`w-4 h-4 ${isActive ? 'text-teal-600 dark:text-teal-400' : 'text-slate-400'}`} />
-                          <div>
-                            <span className="text-xs font-black text-slate-800 dark:text-slate-200 block">
-                              {p.type === 'system_default' || p.name === 'طابعة النظام الافتراضية' || p.id === 'system_default_printer'
-                                ? 'PDF'
-                                : p.name}
-                            </span>
-                            {p.address && (
-                              <span className="text-[10px] text-slate-400 font-mono block">
-                                {p.address}
-                              </span>
-                            )}
-                          </div>
-                        </div>
+              const lastSavedBt = [...(printerProfiles || [])].reverse().find(
+                (p) =>
+                  p.type === 'direct_bluetooth' &&
+                  p.id !== 'system_default_printer' &&
+                  p.id !== 'bt_direct_default' &&
+                  (Boolean(p.address) || (Boolean(p.name) && p.name !== 'طابعة البلوتوث المباشرة (ESC/POS)' && p.name !== 'طابعة البلوتوث المباشرة'))
+              );
 
-                        <div className="flex items-center gap-1.5">
-                          {isActive ? (
-                            <span className="text-[10px] font-black px-2.5 py-1 rounded-lg bg-teal-600 text-white flex items-center gap-1">
-                              <CheckCircle2 className="w-3 h-3" />
-                              {isAr ? 'الحالية' : 'Current'}
-                            </span>
-                          ) : (
-                            <button
-                              type="button"
-                              onClick={() => handleSwitchPrinter(p)}
-                              className="px-2.5 py-1 rounded-lg bg-teal-600 hover:bg-teal-700 text-white text-[11px] font-bold cursor-pointer transition-all shadow-sm active:scale-95"
-                            >
-                              {isAr ? 'تغيير واعتماد' : 'Switch'}
-                            </button>
-                          )}
+              const lastConnectedPrinter: SavedPrinterProfile | null = isConfigRealBt
+                ? {
+                    id: config.deviceId || lastSavedBt?.id || 'last_bt_printer',
+                    name: config.deviceName || lastSavedBt?.name || config.deviceId || 'طابعة البلوتوث',
+                    type: 'direct_bluetooth',
+                    address: config.deviceId || lastSavedBt?.address,
+                    isDefault: true,
+                  }
+                : lastSavedBt || null;
 
-                          {printerProfiles.length > 1 && (
-                            <button
-                              type="button"
-                              onClick={() => {
-                                removePrinterProfile(p.id);
-                                setPrinterProfiles(getSavedPrintersList());
-                              }}
-                              className="p-1.5 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950 transition-colors cursor-pointer"
-                              title={isAr ? 'حذف من القائمة' : 'Delete'}
-                            >
-                              <X className="w-3.5 h-3.5" />
-                            </button>
-                          )}
-                        </div>
+              if (!lastConnectedPrinter) return null;
+
+              const isActive =
+                config.printMethod !== 'system_default' &&
+                ((Boolean(config.deviceId) &&
+                  (lastConnectedPrinter.address === config.deviceId || lastConnectedPrinter.id === config.deviceId)) ||
+                  (Boolean(config.deviceName) && lastConnectedPrinter.name === config.deviceName));
+
+              return (
+                <div className="pt-3 border-t border-slate-200 dark:border-slate-700/80 space-y-2">
+                  <span className="text-[11px] font-black text-slate-700 dark:text-slate-300 block">
+                    {isAr ? '🖨️ آخر طابعة متصلة:' : 'Last Connected Printer:'}
+                  </span>
+                  <div
+                    className={`p-2.5 rounded-xl border flex items-center justify-between transition-all ${
+                      isActive
+                        ? 'bg-teal-50 dark:bg-teal-950/60 border-teal-400 dark:border-teal-700'
+                        : 'bg-white dark:bg-slate-800 border-slate-200 dark:border-slate-700 hover:border-slate-300'
+                    }`}
+                  >
+                    <div className="flex items-center gap-2 min-w-0">
+                      <Printer className={`w-4 h-4 shrink-0 ${isActive ? 'text-teal-600 dark:text-teal-400' : 'text-slate-400'}`} />
+                      <div className="min-w-0">
+                        <span className="text-xs font-black text-slate-800 dark:text-slate-200 block truncate">
+                          {lastConnectedPrinter.name}
+                        </span>
+                        {lastConnectedPrinter.address && (
+                          <span className="text-[10px] text-slate-400 font-mono block truncate dir-ltr text-right">
+                            {lastConnectedPrinter.address}
+                          </span>
+                        )}
                       </div>
-                    );
-                  })}
+                    </div>
+
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      {isActive ? (
+                        <span className="text-[10px] font-black px-2.5 py-1 rounded-lg bg-teal-600 text-white flex items-center gap-1">
+                          <CheckCircle2 className="w-3 h-3" />
+                          {isAr ? 'الحالية' : 'Current'}
+                        </span>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => handleSwitchPrinter(lastConnectedPrinter)}
+                          className="px-2.5 py-1 rounded-lg bg-teal-600 hover:bg-teal-700 text-white text-[11px] font-bold cursor-pointer transition-all shadow-sm active:scale-95"
+                        >
+                          {isAr ? 'تغيير واعتماد' : 'Switch'}
+                        </button>
+                      )}
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          removePrinterProfile(lastConnectedPrinter.id);
+                          setPrinterProfiles(getSavedPrintersList());
+                          if (isActive) {
+                            const updated = savePrinterConfig({
+                              deviceId: null,
+                              deviceName: null,
+                            });
+                            setConfig(updated);
+                          }
+                        }}
+                        className="p-1.5 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950 transition-colors cursor-pointer"
+                        title={isAr ? 'حذف الطابعة' : 'Delete'}
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
                 </div>
-              </div>
-            )}
+              );
+            })()}
 
             {/* زر البحث عن طابعة (يعرض الطابعات المربوطة بالبلوتوث فقط) */}
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-2 border-t border-slate-200 dark:border-slate-700">

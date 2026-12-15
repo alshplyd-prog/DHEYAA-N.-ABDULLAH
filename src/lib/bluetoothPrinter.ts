@@ -101,84 +101,341 @@ export interface PrinterConfig {
   printMethod: PrintMethod;
   networkIp?: string;
   networkPort?: number;
+  updatedAt?: number;
 }
 
 const PRINTER_STORAGE_KEY = 'alkarrar_saved_bluetooth_printer';
 const SAVED_PRINTERS_LIST_KEY = 'alkarrar_saved_printers_profiles_list';
+const PRINTER_COOKIE_KEY = 'alkarrar_printer_cfg';
 
-export function getSavedPrintersList(): SavedPrinterProfile[] {
+let memoryPrinterConfig: PrinterConfig | null = null;
+let memoryPrintersList: SavedPrinterProfile[] | null = null;
+
+function isValidPrintMethod(v: any): v is PrintMethod {
+  return v === 'direct_bluetooth' || v === 'rawbt' || v === 'system_default' || v === 'network_escpos';
+}
+
+function normalizePrinterConfig(rawParsed: any): PrinterConfig {
+  const parsed = rawParsed && typeof rawParsed === 'object' ? rawParsed : {};
+  let deviceId: string | null = parsed.deviceId || null;
+  let deviceName: string | null = parsed.deviceName || null;
+
+  const looksLikePdf =
+    parsed.printMethod === 'system_default' ||
+    deviceId === 'system_default_printer' ||
+    deviceName === 'PDF' ||
+    deviceName === 'طابعة النظام الافتراضية' ||
+    deviceName === 'طابعة النظام';
+
+  let printMethod: PrintMethod = isValidPrintMethod(parsed.printMethod)
+    ? parsed.printMethod
+    : looksLikePdf
+      ? 'system_default'
+      : 'direct_bluetooth';
+
+  if (printMethod === 'system_default') {
+    if (!deviceId) deviceId = 'system_default_printer';
+    if (!deviceName || deviceName === 'طابعة النظام الافتراضية' || deviceName === 'طابعة النظام') {
+      deviceName = 'PDF';
+    }
+  }
+
+  return {
+    deviceId,
+    deviceName,
+    autoPrintOnPayment: parsed.autoPrintOnPayment !== false,
+    printMethod,
+    networkIp: parsed.networkIp || '',
+    networkPort: Number(parsed.networkPort) || 9100,
+    ...(typeof parsed.updatedAt === 'number' && Number.isFinite(parsed.updatedAt) ? { updatedAt: parsed.updatedAt } : {}),
+  };
+}
+
+function evictDisposableCachesForStorage(): boolean {
+  if (typeof localStorage === 'undefined') return false;
+  const disposablePrefixes = ['sami_cache_', 'alkarrar_cache_'];
+  const keysToRemove: string[] = [];
   try {
-    const raw = localStorage.getItem(SAVED_PRINTERS_LIST_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw);
-      if (Array.isArray(parsed) && parsed.length > 0) {
-        return parsed;
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (k && disposablePrefixes.some((p) => k.startsWith(p))) {
+        keysToRemove.push(k);
       }
     }
-  } catch (e) {
-    console.warn('Failed to parse saved printers list:', e);
+    for (const k of keysToRemove) {
+      localStorage.removeItem(k);
+    }
+    return keysToRemove.length > 0;
+  } catch {
+    return false;
   }
+}
+
+function safeLocalStorageSet(key: string, value: string): boolean {
+  if (typeof localStorage === 'undefined') return false;
+  try {
+    localStorage.setItem(key, value);
+    return true;
+  } catch {
+    try {
+      if (evictDisposableCachesForStorage()) {
+        localStorage.setItem(key, value);
+        return true;
+      }
+    } catch {
+      // Fall through
+    }
+    return false;
+  }
+}
+
+function writePrinterCookie(json: string) {
+  if (typeof document === 'undefined') return;
+  try {
+    document.cookie = `${PRINTER_COOKIE_KEY}=${encodeURIComponent(json)}; path=/; max-age=31536000; SameSite=Lax`;
+  } catch {
+    // ignore
+  }
+}
+
+function readPrinterCookie(): string | null {
+  if (typeof document === 'undefined' || !document.cookie) return null;
+  try {
+    const parts = document.cookie.split(';');
+    for (const part of parts) {
+      const idx = part.indexOf('=');
+      if (idx === -1) continue;
+      const k = part.slice(0, idx).trim();
+      if (k === PRINTER_COOKIE_KEY) {
+        return decodeURIComponent(part.slice(idx + 1).trim());
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
+function writeAndroidNativePrinterConfig(json: string) {
+  if (typeof window === 'undefined') return;
+  try {
+    const androidBridge = (window as any).AndroidPrinter || (window as any).AndroidInterface || (window as any).Android;
+    if (androidBridge && typeof androidBridge.savePrinterConfigJson === 'function') {
+      androidBridge.savePrinterConfigJson(json);
+    }
+  } catch {
+    // ignore
+  }
+}
+
+function readAndroidNativePrinterConfig(): string | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const androidBridge = (window as any).AndroidPrinter || (window as any).AndroidInterface || (window as any).Android;
+    if (androidBridge && typeof androidBridge.getPrinterConfigJson === 'function') {
+      const raw = androidBridge.getPrinterConfigJson();
+      if (typeof raw === 'string' && raw.trim().length > 0) {
+        return raw;
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
+function normalizePrintersList(list: any[]): SavedPrinterProfile[] {
+  return list.map((p: any) => {
+    const isPdfProfile =
+      p?.type === 'system_default' ||
+      p?.id === 'system_default_printer' ||
+      p?.name === 'طابعة النظام الافتراضية' ||
+      p?.name === 'طابعة النظام';
+    if (isPdfProfile) {
+      return {
+        ...p,
+        id: p.id || 'system_default_printer',
+        name: 'PDF',
+        type: 'system_default' as PrintMethod,
+        address: p.address || 'system_default_printer',
+      };
+    }
+    return p as SavedPrinterProfile;
+  });
+}
+
+export function getSavedPrintersList(): SavedPrinterProfile[] {
+  const tryParseList = (raw: string | null): SavedPrinterProfile[] | null => {
+    if (!raw) return null;
+    try {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed) && parsed.length > 0) {
+        return normalizePrintersList(parsed);
+      }
+    } catch (e) {
+      console.warn('Failed to parse saved printers list:', e);
+    }
+    return null;
+  };
+
+  if (memoryPrintersList && memoryPrintersList.length > 0) {
+    return memoryPrintersList;
+  }
+
+  try {
+    const fromLs = tryParseList(localStorage.getItem(SAVED_PRINTERS_LIST_KEY));
+    if (fromLs) {
+      memoryPrintersList = fromLs;
+      return fromLs;
+    }
+  } catch {
+    // ignore
+  }
+
+  try {
+    const fromSs = tryParseList(sessionStorage.getItem(SAVED_PRINTERS_LIST_KEY));
+    if (fromSs) {
+      memoryPrintersList = fromSs;
+      return fromSs;
+    }
+  } catch {
+    // ignore
+  }
+
   // Default preset printer profiles
   return [
     { id: 'bt_direct_default', name: 'طابعة البلوتوث المباشرة (ESC/POS)', type: 'direct_bluetooth', isDefault: true },
     { id: 'rawbt_default', name: 'الطباعة عبر تطبيق RawBT للأندرويد', type: 'rawbt', isDefault: false },
-    { id: 'system_default_printer', name: 'PDF', type: 'system_default', isDefault: false },
+    { id: 'system_default_printer', name: 'PDF', type: 'system_default', address: 'system_default_printer', isDefault: false },
   ];
 }
 
 export function savePrinterProfile(profile: SavedPrinterProfile): SavedPrinterProfile[] {
-  try {
-    const list = getSavedPrintersList();
-    const existingIndex = list.findIndex((p) => p.id === profile.id);
-    let updatedList: SavedPrinterProfile[];
-    if (existingIndex >= 0) {
-      updatedList = list.map((p, i) => (i === existingIndex ? { ...p, ...profile } : p));
+  const list = getSavedPrintersList();
+  const normalizedProfile: SavedPrinterProfile =
+    profile.type === 'system_default' || profile.id === 'system_default_printer'
+      ? {
+          ...profile,
+          id: 'system_default_printer',
+          name: 'PDF',
+          type: 'system_default',
+          address: profile.address || 'system_default_printer',
+        }
+      : profile;
+
+  const existingIndex = list.findIndex((p) => p.id === normalizedProfile.id);
+  let updatedList: SavedPrinterProfile[];
+  if (existingIndex >= 0) {
+    const merged = { ...list[existingIndex], ...normalizedProfile };
+    if (normalizedProfile.isDefault && normalizedProfile.id !== 'system_default_printer') {
+      updatedList = [...list.filter((_, i) => i !== existingIndex), merged];
     } else {
-      updatedList = [...list, profile];
+      updatedList = list.map((p, i) => (i === existingIndex ? merged : p));
     }
-    if (profile.isDefault) {
-      updatedList = updatedList.map((p) => ({ ...p, isDefault: p.id === profile.id }));
-    }
-    localStorage.setItem(SAVED_PRINTERS_LIST_KEY, JSON.stringify(updatedList));
-    return updatedList;
-  } catch (e) {
-    console.error('Failed to save printer profile:', e);
-    return getSavedPrintersList();
+  } else {
+    updatedList = [...list, normalizedProfile];
   }
+  if (normalizedProfile.isDefault) {
+    updatedList = updatedList.map((p) => ({ ...p, isDefault: p.id === normalizedProfile.id }));
+  }
+
+  memoryPrintersList = updatedList;
+  const json = JSON.stringify(updatedList);
+  try {
+    sessionStorage.setItem(SAVED_PRINTERS_LIST_KEY, json);
+  } catch {
+    // ignore
+  }
+  const lsSaved = safeLocalStorageSet(SAVED_PRINTERS_LIST_KEY, json);
+  if (!lsSaved) {
+    try {
+      localStorage.removeItem(SAVED_PRINTERS_LIST_KEY);
+    } catch {
+      // ignore
+    }
+  }
+  return updatedList;
 }
 
 export function removePrinterProfile(id: string): SavedPrinterProfile[] {
+  const list = getSavedPrintersList();
+  const filtered = list.filter((p) => p.id !== id);
+  memoryPrintersList = filtered;
+  const json = JSON.stringify(filtered);
   try {
-    const list = getSavedPrintersList();
-    const filtered = list.filter((p) => p.id !== id);
-    localStorage.setItem(SAVED_PRINTERS_LIST_KEY, JSON.stringify(filtered));
-    return filtered;
-  } catch (e) {
-    return getSavedPrintersList();
+    sessionStorage.setItem(SAVED_PRINTERS_LIST_KEY, json);
+  } catch {
+    // ignore
   }
+  safeLocalStorageSet(SAVED_PRINTERS_LIST_KEY, json);
+  return filtered;
 }
 
-export function getSavedPrinterConfig(): PrinterConfig {
+function tryParsePrinterConfigJson(raw: string | null): PrinterConfig | null {
+  if (!raw) return null;
   try {
-    const raw = localStorage.getItem(PRINTER_STORAGE_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw);
-      let deviceName = parsed.deviceName || null;
-      if (parsed.printMethod === 'system_default' || deviceName === 'طابعة النظام الافتراضية' || deviceName === 'طابعة النظام') {
-        deviceName = 'PDF';
-      }
-      return {
-        deviceId: parsed.deviceId || null,
-        deviceName,
-        autoPrintOnPayment: parsed.autoPrintOnPayment !== false,
-        printMethod: parsed.printMethod || 'direct_bluetooth',
-        networkIp: parsed.networkIp || '',
-        networkPort: Number(parsed.networkPort) || 9100,
-      };
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object') {
+      return normalizePrinterConfig(parsed);
     }
   } catch (e) {
     console.warn('Failed to parse saved printer config:', e);
   }
+  return null;
+}
+
+export function getSavedPrinterConfig(): PrinterConfig {
+  const candidates: Array<{ cfg: PrinterConfig; priority: number }> = [];
+
+  if (memoryPrinterConfig) {
+    candidates.push({ cfg: memoryPrinterConfig, priority: 5 });
+  }
+
+  try {
+    const fromLs = tryParsePrinterConfigJson(localStorage.getItem(PRINTER_STORAGE_KEY));
+    if (fromLs) candidates.push({ cfg: fromLs, priority: 4 });
+  } catch {
+    // ignore
+  }
+
+  try {
+    const fromSs = tryParsePrinterConfigJson(sessionStorage.getItem(PRINTER_STORAGE_KEY));
+    if (fromSs) candidates.push({ cfg: fromSs, priority: 3 });
+  } catch {
+    // ignore
+  }
+
+  const fromCookie = tryParsePrinterConfigJson(readPrinterCookie());
+  if (fromCookie) candidates.push({ cfg: fromCookie, priority: 2 });
+
+  const fromAndroid = tryParsePrinterConfigJson(readAndroidNativePrinterConfig());
+  if (fromAndroid) candidates.push({ cfg: fromAndroid, priority: 1 });
+
+  if (candidates.length > 0) {
+    candidates.sort((a, b) => {
+      const tsA = a.cfg.updatedAt || 0;
+      const tsB = b.cfg.updatedAt || 0;
+      if (tsA !== tsB) return tsB - tsA;
+      return b.priority - a.priority;
+    });
+    const best = candidates[0].cfg;
+    memoryPrinterConfig = best;
+    return best;
+  }
+
+  // Fallback to default saved profile if PRINTER_STORAGE_KEY was missing/cleared
+  const defaultProfile = getSavedPrintersList().find((p) => p.isDefault);
+  if (defaultProfile && defaultProfile.type === 'system_default') {
+    return {
+      deviceId: defaultProfile.address || defaultProfile.id || 'system_default_printer',
+      deviceName: 'PDF',
+      autoPrintOnPayment: true,
+      printMethod: 'system_default',
+      networkIp: '',
+      networkPort: 9100,
+    };
+  }
+
   return {
     deviceId: null,
     deviceName: null,
@@ -189,22 +446,54 @@ export function getSavedPrinterConfig(): PrinterConfig {
   };
 }
 
-export function savePrinterConfig(config: Partial<PrinterConfig>) {
+export function savePrinterConfig(config: Partial<PrinterConfig>): PrinterConfig {
+  const current = getSavedPrinterConfig();
+  const isDeviceChanged =
+    (config.deviceId !== undefined && config.deviceId !== current.deviceId) ||
+    (config.deviceName !== undefined && config.deviceName !== current.deviceName);
+
+  if (isDeviceChanged) {
+    clearCachedWebBluetoothDevice();
+  }
+
+  const updated = normalizePrinterConfig({
+    ...current,
+    ...config,
+    updatedAt: Date.now(),
+  });
+
+  memoryPrinterConfig = updated;
+  const json = JSON.stringify(updated);
+
   try {
-    const current = getSavedPrinterConfig();
-    const isDeviceChanged =
-      (config.deviceId !== undefined && config.deviceId !== current.deviceId) ||
-      (config.deviceName !== undefined && config.deviceName !== current.deviceName);
+    sessionStorage.setItem(PRINTER_STORAGE_KEY, json);
+  } catch {
+    // ignore
+  }
+  writePrinterCookie(json);
+  writeAndroidNativePrinterConfig(json);
 
-    if (isDeviceChanged) {
-      clearCachedWebBluetoothDevice();
+  const lsSaved = safeLocalStorageSet(PRINTER_STORAGE_KEY, json);
+  if (!lsSaved) {
+    // Prevent stale localStorage entry (e.g. old direct_bluetooth) from shadowing newer config
+    try {
+      localStorage.removeItem(PRINTER_STORAGE_KEY);
+    } catch {
+      // ignore
     }
+  }
 
-    const updated = { ...current, ...config };
-    localStorage.setItem(PRINTER_STORAGE_KEY, JSON.stringify(updated));
-
-    // Also sync with saved printers list
-    if (updated.deviceId || updated.deviceName) {
+  // Also sync with saved printers list
+  try {
+    if (updated.printMethod === 'system_default') {
+      savePrinterProfile({
+        id: 'system_default_printer',
+        name: 'PDF',
+        type: 'system_default',
+        address: 'system_default_printer',
+        isDefault: true,
+      });
+    } else if (updated.deviceId || updated.deviceName) {
       const pName = updated.deviceName || updated.deviceId || 'طابعة';
       const pId = updated.deviceId || `printer_${Date.now()}`;
       savePrinterProfile({
@@ -215,12 +504,11 @@ export function savePrinterConfig(config: Partial<PrinterConfig>) {
         isDefault: true,
       });
     }
-
-    return updated;
   } catch (e) {
-    console.error('Failed to save printer config:', e);
-    return null;
+    console.warn('Failed to sync saved printer profile:', e);
   }
+
+  return updated;
 }
 
 export function switchActivePrinter(printer: Partial<PrinterConfig> | SavedPrinterProfile): PrinterConfig {
@@ -228,26 +516,51 @@ export function switchActivePrinter(printer: Partial<PrinterConfig> | SavedPrint
   let newConfig: Partial<PrinterConfig> = {};
   if ('type' in printer) {
     const profile = printer as SavedPrinterProfile;
-    newConfig = {
-      deviceId: profile.address || profile.id,
-      deviceName: profile.name,
-      printMethod: profile.type,
-      autoPrintOnPayment: true,
-    };
+    const isPdf =
+      profile.type === 'system_default' ||
+      profile.id === 'system_default_printer' ||
+      profile.name === 'طابعة النظام الافتراضية' ||
+      profile.name === 'طابعة النظام';
+    newConfig = isPdf
+      ? {
+          deviceId: 'system_default_printer',
+          deviceName: 'PDF',
+          printMethod: 'system_default',
+          autoPrintOnPayment: true,
+        }
+      : {
+          deviceId: profile.address || profile.id,
+          deviceName: profile.name,
+          printMethod: profile.type,
+          autoPrintOnPayment: true,
+        };
   } else {
     newConfig = printer as Partial<PrinterConfig>;
   }
-  const updated = savePrinterConfig(newConfig);
-  return updated || getSavedPrinterConfig();
+  return savePrinterConfig(newConfig);
 }
 
 export function clearSavedPrinterConfig() {
+  memoryPrinterConfig = null;
   try {
     localStorage.removeItem(PRINTER_STORAGE_KEY);
-    clearCachedWebBluetoothDevice();
-  } catch (e) {
+  } catch {
     // ignore
   }
+  try {
+    sessionStorage.removeItem(PRINTER_STORAGE_KEY);
+  } catch {
+    // ignore
+  }
+  try {
+    if (typeof document !== 'undefined') {
+      document.cookie = `${PRINTER_COOKIE_KEY}=; path=/; max-age=0; SameSite=Lax`;
+    }
+  } catch {
+    // ignore
+  }
+  writeAndroidNativePrinterConfig('');
+  clearCachedWebBluetoothDevice();
 }
 
 let cachedWebBluetoothDevice: any = null;
@@ -358,8 +671,7 @@ ${receiptData.paidAmount.toLocaleString('en-US')} دع                      ال
 ${receiptData.amountInWords}                  المبلغ كتابة
 ${receiptData.dateStr}                 تاريخ الدفع
 ${receiptData.timeStr}                         الوقت
-====================
-`;
+====================\n\n\n\n\n`;
 }
 
 /**
@@ -552,13 +864,15 @@ export function buildReceiptCanvas(receiptData: ThermalReceiptData): HTMLCanvasE
   ctx.font = 'bold 17px monospace';
   ctx.fillText('==================', width / 2, y);
 
-  // Trim canvas height to end of text + 1cm (80 dots = 10mm on 203 DPI thermal printer)
-  const trimmedHeight = Math.min(canvas.height, y + 80);
+  // Extend/trim canvas height to end of text + 1.75cm (140 dots = 17.5mm on 203 DPI thermal printer)
+  const trimmedHeight = y + 140;
   const trimmedCanvas = document.createElement('canvas');
   trimmedCanvas.width = width;
   trimmedCanvas.height = trimmedHeight;
   const tCtx = trimmedCanvas.getContext('2d');
   if (tCtx) {
+    tCtx.fillStyle = '#ffffff';
+    tCtx.fillRect(0, 0, width, trimmedHeight);
     tCtx.drawImage(canvas, 0, 0);
     return trimmedCanvas;
   }
@@ -721,13 +1035,15 @@ export function buildReceiptCanvasTable(receiptData: ThermalReceiptData): HTMLCa
   ctx.font = 'bold 15px system-ui, Arial, sans-serif';
   ctx.fillText('شكراً لتعاملكم معنا', width / 2, y);
 
-  // Trim canvas height to end of text + 1cm (80 dots = 10mm on 203 DPI thermal printer)
-  const trimmedHeight = Math.min(canvas.height, y + 80);
+  // Extend/trim canvas height to end of text + 1.75cm (140 dots = 17.5mm on 203 DPI thermal printer)
+  const trimmedHeight = y + 140;
   const trimmedCanvas = document.createElement('canvas');
   trimmedCanvas.width = width;
   trimmedCanvas.height = trimmedHeight;
   const tCtx = trimmedCanvas.getContext('2d');
   if (tCtx) {
+    tCtx.fillStyle = '#ffffff';
+    tCtx.fillRect(0, 0, width, trimmedHeight);
     tCtx.drawImage(canvas, 0, 0);
     return trimmedCanvas;
   }
@@ -813,10 +1129,10 @@ export function buildEscPosBitmapBytesFromCanvas(canvas: HTMLCanvasElement): Uin
 
     const rasterHeader = [0x1d, 0x76, 0x30, 0x00, xL, xH, yL, yH];
 
-    // Feed precisely 1 cm (80 dots = 10mm on standard 203 DPI thermal printers) after text ends
+    // Feed precisely 1.75 cm (140 dots = 17.5mm on standard 203 DPI thermal printers) after text ends
     // Followed by Paper Cut commands: GS V 66 0 (partial cut with feed) + GS V 1 (standard partial cut)
     const footer = [
-      0x1b, 0x4a, 0x50,        // ESC J 80 (feed 80 dots = 10mm = 1 cm)
+      0x1b, 0x4a, 0x8c,        // ESC J 140 (feed 140 dots = 17.5mm = 1.75 cm)
       0x1d, 0x56, 0x42, 0x00,  // GS V 66 0 (partial cut with feed)
       0x1d, 0x56, 0x01         // GS V 1 (partial cut standard)
     ];
@@ -915,8 +1231,8 @@ export function buildEscPosBytes(receiptData: ThermalReceiptData): Uint8Array {
   const footerBytes = encoder.encode('================================\nشكراً لتعاملكم معنا\n');
   parts.push(...Array.from(footerBytes));
 
-  // Feed precisely 1cm (80 dots / 10mm) & Paper Cut: ESC J 80 + GS V 66 0 + GS V 1
-  parts.push(0x1b, 0x4a, 0x50, 0x1d, 0x56, 0x42, 0x00, 0x1d, 0x56, 0x01);
+  // Feed precisely 1.75cm (140 dots / 17.5mm) & Paper Cut: ESC J 140 + GS V 66 0 + GS V 1
+  parts.push(0x1b, 0x4a, 0x8c, 0x1d, 0x56, 0x42, 0x00, 0x1d, 0x56, 0x01);
 
   return new Uint8Array(parts);
 }
@@ -1263,7 +1579,7 @@ export function formatReceiptForRawBTText(receiptData: any): string {
     txt += `<b>المبلغ الكلي:</b> ${total.toLocaleString('en-US')} دينار\n`;
   }
   txt += `--------------------------------\n`;
-  txt += `<center>شكراً لتعاملكم معنا</center>\n\n`;
+  txt += `<center>شكراً لتعاملكم معنا</center>\n\n\n\n\n`;
   return txt;
 }
 
@@ -1319,6 +1635,7 @@ export function sendReceiptToRawBTIntent(receiptData: any): boolean {
     </tbody>
   </table>
   <div class="line">====================</div>
+  <div style="height: 17.5mm; min-height: 17.5mm; width: 100%; display: flex; align-items: flex-end; justify-content: center; overflow: hidden;" aria-hidden="true"><span style="font-size: 6px; line-height: 1; color: #94a3b8;">.</span></div>
 </body>
 </html>`.trim();
 
@@ -1562,8 +1879,7 @@ ${titlePart}رقم الوصل: ${receiptData.receiptNo || ''}
 المبلغ كتابة: ${amountInWordsText || 'صفر دينار'}
 تاريخ الدفع: ${receiptData.dateStr || ''}
 الوقت: ${receiptData.timeStr || ''}
-================================
-`.trim();
+================================`.trimStart() + '\n\n\n\n\n';
 }
 
 /**
@@ -1641,9 +1957,9 @@ export function openThermalPrintWindow(receiptData: ThermalReceiptData) {
   const htmlContent = isTemplate2 ? `
     <div style="width: 100%; max-width: 54mm; margin: 0 auto; text-align: center; font-family: system-ui, -apple-system, sans-serif; font-size: 13px; font-weight: bold; color: #000; background: #fff; padding: 2mm 2.5mm 0 2.5mm; box-sizing: border-box;" dir="rtl" lang="ar">
       <div style="font-size: 21px; font-weight: 900; margin-bottom: 4px; padding-bottom: 4px; border-bottom: 2px solid #000; color: #000;">الكرار للموبايل</div>
-      <table style="width: 100%; border-collapse: collapse; border: 1.5px solid #000; font-size: 13px; font-weight: bold; margin: 3px 0; color: #000;">
+      <table style="width: 100%; table-layout: fixed; border-collapse: collapse; border: 1.5px solid #000; font-size: 13px; font-weight: bold; margin: 3px 0; color: #000;">
         <tbody>
-          <tr><td style="width: 38%; background: #f1f5f9; border-left: 1.5px solid #000; text-align: right; padding: 4px; white-space: nowrap;">الزبون</td><td style="text-align: left; padding: 4px; direction: ltr; font-size: 15px; font-weight: 900;">${receiptData.customerName || ''}</td></tr>
+          <tr><td style="width: 42%; background: #f1f5f9; border-left: 1.5px solid #000; text-align: right; padding: 4px; white-space: nowrap;">الزبون</td><td style="width: 58%; text-align: left; padding: 4px; direction: ltr; font-size: 15px; font-weight: 900; word-break: break-word;">${receiptData.customerName || ''}</td></tr>
         </tbody>
       </table>
 
@@ -1654,20 +1970,20 @@ export function openThermalPrintWindow(receiptData: ThermalReceiptData) {
       </div>
       ` : ''}
 
-      <table style="width: 100%; border-collapse: collapse; border: 1.5px solid #000; font-size: 13px; font-weight: bold; margin: 4px 0; color: #000;">
+      <table style="width: 100%; table-layout: fixed; border-collapse: collapse; border: 1.5px solid #000; font-size: 13px; font-weight: bold; margin: 4px 0; color: #000;">
         <tbody>
-          <tr style="border-bottom: 1.5px solid #000;"><td style="width: 42%; background: #f1f5f9; border-left: 1.5px solid #000; text-align: right; padding: 3px 4px; white-space: nowrap;">المبلغ الكلي</td><td style="text-align: left; padding: 3px 4px; direction: ltr; font-weight: 900;">${Number(receiptData.totalPrice || 0).toLocaleString('en-US')} د.ع</td></tr>
-          <tr style="border-bottom: 1.5px solid #000;"><td style="width: 42%; background: #f1f5f9; border-left: 1.5px solid #000; text-align: right; padding: 3px 4px; white-space: nowrap;">المبلغ الواصل</td><td style="text-align: left; padding: 3px 4px; direction: ltr; font-weight: 900;">${Number(receiptData.totalPaid || 0).toLocaleString('en-US')} د.ع</td></tr>
-          <tr style="border-bottom: 2px solid #000; background: #e2e8f0;"><td style="width: 42%; border-left: 1.5px solid #000; text-align: right; padding: 4px; white-space: nowrap; font-size: 14px; font-weight: 900;">المبلغ المتبقي</td><td style="text-align: left; padding: 4px; direction: ltr; font-size: 17px; font-weight: 900;">${Number(receiptData.remainingBalance || 0).toLocaleString('en-US')} د.ع</td></tr>
-          <tr style="border: 2px solid #000; background: #f8fafc;"><td style="width: 42%; border-left: 2px solid #000; text-align: right; padding: 6px 4px; white-space: nowrap; font-size: 14px; font-weight: 900;">المبلغ المدفوع</td><td style="text-align: left; padding: 6px 4px; direction: ltr; font-size: 20px; font-weight: 900; color: #047857;">${Number(receiptData.paidAmount || 0).toLocaleString('en-US')} د.ع</td></tr>
+          <tr style="border-bottom: 1.5px solid #000;"><td style="width: 42%; background: #f1f5f9; border-left: 1.5px solid #000; text-align: right; padding: 3px 4px; white-space: nowrap;">المبلغ الكلي</td><td style="width: 58%; text-align: left; padding: 3px 4px; direction: ltr; font-weight: 900;">${Number(receiptData.totalPrice || 0).toLocaleString('en-US')} د.ع</td></tr>
+          <tr style="border-bottom: 1.5px solid #000;"><td style="width: 42%; background: #f1f5f9; border-left: 1.5px solid #000; text-align: right; padding: 3px 4px; white-space: nowrap;">المبلغ الواصل</td><td style="width: 58%; text-align: left; padding: 3px 4px; direction: ltr; font-weight: 900;">${Number(receiptData.totalPaid || 0).toLocaleString('en-US')} د.ع</td></tr>
+          <tr style="border-bottom: 2px solid #000; background: #e2e8f0;"><td style="width: 42%; border-left: 1.5px solid #000; text-align: right; padding: 4px; white-space: nowrap; font-size: 14px; font-weight: 900;">المبلغ المتبقي</td><td style="width: 58%; text-align: left; padding: 4px; direction: ltr; font-size: 17px; font-weight: 900;">${Number(receiptData.remainingBalance || 0).toLocaleString('en-US')} د.ع</td></tr>
+          <tr style="border: 2px solid #000; background: #f8fafc;"><td style="width: 42%; border-left: 1.5px solid #000; text-align: right; padding: 6px 4px; white-space: nowrap; font-size: 14px; font-weight: 900;">المبلغ المدفوع</td><td style="width: 58%; text-align: left; padding: 6px 4px; direction: ltr; font-size: 20px; font-weight: 900; color: #047857;">${Number(receiptData.paidAmount || 0).toLocaleString('en-US')} د.ع</td></tr>
         </tbody>
       </table>
 
-      <table style="width: 100%; border-collapse: collapse; border: 1.5px solid #000; font-size: 12px; font-weight: bold; margin: 3px 0; color: #000;">
+      <table style="width: 100%; table-layout: fixed; border-collapse: collapse; border: 1.5px solid #000; font-size: 12px; font-weight: bold; margin: 3px 0; color: #000;">
         <tbody>
-          <tr style="border-bottom: 1.5px solid #000;"><td style="width: 35%; background: #f1f5f9; border-left: 1.5px solid #000; text-align: right; padding: 3px 4px; white-space: nowrap;">المبلغ كتابة</td><td style="text-align: left; padding: 3px 4px; direction: ltr; font-size: 13px; font-weight: 900;">${amountInWordsText || 'صفر دينار'}</td></tr>
-          <tr style="border-bottom: 1.5px solid #000;"><td style="width: 35%; background: #f1f5f9; border-left: 1.5px solid #000; text-align: right; padding: 2px 4px; white-space: nowrap;">تاريخ الدفع</td><td style="text-align: left; padding: 2px 4px; direction: ltr;">${receiptData.dateStr || ''}</td></tr>
-          <tr><td style="width: 35%; background: #f1f5f9; border-left: 1.5px solid #000; text-align: right; padding: 2px 4px; white-space: nowrap;">الوقت</td><td style="text-align: left; padding: 2px 4px; direction: ltr;">${receiptData.timeStr || ''}</td></tr>
+          <tr style="border-bottom: 1.5px solid #000;"><td style="width: 42%; background: #f1f5f9; border-left: 1.5px solid #000; text-align: right; padding: 3px 4px; white-space: nowrap;">المبلغ كتابة</td><td style="width: 58%; text-align: left; padding: 3px 4px; direction: ltr; font-size: 13px; font-weight: 900; word-break: break-word;">${amountInWordsText || 'صفر دينار'}</td></tr>
+          <tr style="border-bottom: 1.5px solid #000;"><td style="width: 42%; background: #f1f5f9; border-left: 1.5px solid #000; text-align: right; padding: 2px 4px; white-space: nowrap;">تاريخ الدفع</td><td style="width: 58%; text-align: left; padding: 2px 4px; direction: ltr;">${receiptData.dateStr || ''}</td></tr>
+          <tr><td style="width: 42%; background: #f1f5f9; border-left: 1.5px solid #000; text-align: right; padding: 2px 4px; white-space: nowrap;">الوقت</td><td style="width: 58%; text-align: left; padding: 2px 4px; direction: ltr;">${receiptData.timeStr || ''}</td></tr>
         </tbody>
       </table>
       <div style="text-align: center; font-size: 12px; font-weight: bold; margin: 4px 0; color: #000;">شكراً لتعاملكم معنا</div>
@@ -3042,7 +3358,7 @@ export function silentIframePrint(htmlContent: string, title: string = 'وصل �
               max-width: ${safePaperWidthMm}mm !important;
               height: auto !important;
               margin: 0 auto !important;
-              padding: 1mm 1mm 10mm 1mm !important;
+              padding: 1mm 1mm 0 1mm !important;
               background: #ffffff !important;
               color: #000000 !important;
               box-sizing: border-box !important;
@@ -3109,7 +3425,10 @@ export function silentIframePrint(htmlContent: string, title: string = 'وصل �
       rootEl.id = printRootId;
       rootEl.setAttribute('dir', 'rtl');
       rootEl.setAttribute('lang', 'ar');
-      rootEl.innerHTML = bodyInnerHtml;
+      const thermalSpacerHtml = isThermalPrint
+        ? '<div style="height: 17.5mm; min-height: 17.5mm; width: 100%; display: flex; align-items: flex-end; justify-content: center; overflow: hidden; break-inside: avoid; page-break-inside: avoid; pointer-events: none;" aria-hidden="true"><span style="font-size: 6px; line-height: 1; color: #94a3b8;">.</span></div>'
+        : '';
+      rootEl.innerHTML = `${bodyInnerHtml}${thermalSpacerHtml}`;
       document.body.appendChild(rootEl);
 
       activeSilentPrintCleanupTimer = setTimeout(() => cleanupRootForSeq(currentSeq), 60000);
@@ -3121,8 +3440,9 @@ export function silentIframePrint(htmlContent: string, title: string = 'وصل �
 
     const androidBridge = (window as any).AndroidPrinter || (window as any).AndroidInterface || (window as any).Android;
     if (androidBridge && typeof androidBridge.printHtmlDocument === 'function') {
+      const thermalBottomSpacer = '<div style="height: 17.5mm; min-height: 17.5mm; width: 100%; display: flex; align-items: flex-end; justify-content: center; overflow: hidden; break-inside: avoid; page-break-inside: avoid;" aria-hidden="true"><span style="font-size: 6px; line-height: 1; color: #94a3b8;">.</span></div>';
       const standaloneHtml = isThermalPrint
-        ? `<!DOCTYPE html><html dir="rtl" lang="ar"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><title>${title}</title><style>@page{size:${safePaperWidthMm}mm auto;margin:0;}*{box-sizing:border-box;}html,body{width:${safePaperWidthMm}mm;max-width:${safePaperWidthMm}mm;margin:0 auto;padding:1mm 1mm 10mm 1mm;background:#ffffff;color:#000000;font-family:system-ui,-apple-system,'Noto Sans Arabic',Tahoma,sans-serif;direction:rtl;text-align:right;writing-mode:horizontal-tb;}</style></head><body>${htmlContent}</body></html>`
+        ? `<!DOCTYPE html><html dir="rtl" lang="ar"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><title>${title}</title><style>@page{size:${safePaperWidthMm}mm auto;margin:0;}*{box-sizing:border-box;}html,body{width:${safePaperWidthMm}mm;max-width:${safePaperWidthMm}mm;margin:0 auto;padding:1mm 1mm 0 1mm;background:#ffffff;color:#000000;font-family:system-ui,-apple-system,'Noto Sans Arabic',Tahoma,sans-serif;direction:rtl;text-align:right;writing-mode:horizontal-tb;}</style></head><body>${htmlContent}${thermalBottomSpacer}</body></html>`
         : (/<\s*html[\s>]/i.test(htmlContent)
             ? htmlContent
             : `<!DOCTYPE html><html dir="rtl" lang="ar"><head><meta charset="utf-8"><title>${title}</title></head><body>${htmlContent}</body></html>`);

@@ -135,7 +135,7 @@ ${repsLines}
 المجموع (${count} تسديد): ${totalMoney}
 (${amountWords})
 تاريخ الطباعة: ${receipt.dateStr} - ${receipt.timeStr}
-\n\n\n`;
+\n\n\n\n\n`;
   }
 
   if (!hasPayments) {
@@ -146,7 +146,7 @@ ${repsLines}
 ================================
 إجمالي التحصيلات: ${totalMoney}
 تاريخ الطباعة: ${receipt.dateStr} - ${receipt.timeStr}
-\n\n\n`;
+\n\n\n\n\n`;
   }
 
   const paymentsText = receipt.paymentsList!
@@ -168,7 +168,7 @@ ${paymentsText}
 المجموع (${count} تسديد): ${totalMoney}
 (${amountWords})
 تاريخ الطباعة: ${receipt.dateStr} - ${receipt.timeStr}
-\n\n\n`;
+\n\n\n\n\n`;
 }
 
 /**
@@ -406,7 +406,7 @@ export function buildRepReceiptCanvas(receipt: RepReceiptData): HTMLCanvasElemen
     ? 78 + wordsLines.length * 18
     : 82;
   const outerBoxHeight = headerSectionH + listHeaderH + itemsTotalH + totalBoxH + 14;
-  const totalHeight = 8 + outerBoxHeight + 76; // 8 top margin + box + footer + ~45px roll margin
+  const totalHeight = 8 + outerBoxHeight + 162; // 8 top margin + box + footer (22px) + 1.75cm (140 dots / 17.5mm) roll margin
 
   const canvas = document.createElement('canvas');
   canvas.width = width;
