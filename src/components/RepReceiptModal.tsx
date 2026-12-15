@@ -631,6 +631,8 @@ export function buildRepReceiptCanvas(receipt: RepReceiptData): HTMLCanvasElemen
   return canvas;
 }
 
+let repPrintRequestSeq = 0;
+
 /**
  * Direct Print Rep Receipt: Instantly sends receipt to printer without intermediate steps
  */
@@ -638,6 +640,7 @@ export async function directPrintRepReceipt(
   receipt: RepReceiptData,
   onProgress?: (status: string) => void
 ): Promise<{ success: boolean; message?: string }> {
+  const currentSeq = ++repPrintRequestSeq;
   const config = getSavedPrinterConfig();
   const printerDisplayName = config.deviceName || config.deviceId || 'طابعة البلوتوث المباشرة';
 
@@ -660,12 +663,18 @@ export async function directPrintRepReceipt(
       onProgress(`جاري فحص البلوتوث والاتصال المباشر بالطابعة (${printerDisplayName})...`);
     }
     await ensureBluetoothEnabled(onProgress);
+    if (currentSeq !== repPrintRequestSeq) {
+      return { success: false, message: 'تم استبدال طلب الطباعة بطلب أحدث' };
+    }
 
     const canvas = buildRepReceiptCanvas(receipt);
     const escPosBytes = buildEscPosBitmapBytesFromCanvas(canvas);
     const fallbackText = formatRepReceiptAsPlainText(receipt);
 
     const res = await printCustomEscPosViaBluetooth(escPosBytes, fallbackText, onProgress);
+    if (currentSeq !== repPrintRequestSeq) {
+      return { success: false, message: 'تم استبدال طلب الطباعة بطلب أحدث' };
+    }
     if (res.success) return res;
 
     // Direct RawBT Intent fallback on Android
@@ -677,6 +686,10 @@ export async function directPrintRepReceipt(
         console.warn('RawBT direct failed:', e);
       }
     }
+  }
+
+  if (currentSeq !== repPrintRequestSeq) {
+    return { success: false, message: 'تم استبدال طلب الطباعة بطلب أحدث' };
   }
 
   // 2. Direct 57mm Thermal Print Window

@@ -518,7 +518,7 @@ export const RepsPaymentsSummaryBox: React.FC<RepsPaymentsSummaryBoxProps> = ({
           </div>
         ) : (
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-3.5 sm:gap-4 md:gap-5">
-            {activeRepStats.map(({ rep, totalCollected, totalDebt, paymentsCount, activeDebts, repPayments }) => {
+            {activeRepStats.map(({ rep, totalCollected, totalDebt, paymentsCount, activeDebts, repPayments }, idx) => {
               const repListsNames = (rep.allowedListIds || []).includes('all')
                 ? (isAr ? 'جميع القوائم' : 'All Lists')
                 : customerLists
@@ -528,7 +528,7 @@ export const RepsPaymentsSummaryBox: React.FC<RepsPaymentsSummaryBoxProps> = ({
 
               return (
                 <div
-                  key={rep.id}
+                  key={rep.id || `${rep.name}_${idx}`}
                   onClick={() => {
                     setSelectedRepDetails(rep);
                   }}
@@ -572,6 +572,7 @@ export const RepsPaymentsSummaryBox: React.FC<RepsPaymentsSummaryBoxProps> = ({
                   <button
                     type="button"
                     onClick={(e) => {
+                      e.preventDefault();
                       e.stopPropagation();
                       handlePrintRepReceipt(rep, totalCollected, paymentsCount, repPayments, false);
                     }}
