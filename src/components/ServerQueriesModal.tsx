@@ -334,8 +334,8 @@ export const ServerQueriesModal: React.FC<ServerQueriesModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-1 sm:p-2 md:p-3 bg-slate-950/80 backdrop-blur-sm animate-fade-in">
-      <div className="bg-white dark:bg-slate-900 rounded-2xl sm:rounded-3xl shadow-2xl border border-slate-200 dark:border-slate-800 w-full max-w-[99vw] xl:max-w-[1550px] 2xl:max-w-[1680px] h-[97vh] sm:h-auto sm:max-h-[96vh] flex flex-col overflow-hidden text-right dir-rtl">
+    <div className="fixed inset-0 z-50 flex items-center justify-center p-0 sm:p-2 md:p-3 bg-slate-950/80 backdrop-blur-sm animate-fade-in">
+      <div className="bg-white dark:bg-slate-900 rounded-none sm:rounded-3xl shadow-2xl border-0 sm:border border-slate-200 dark:border-slate-800 w-full max-w-full sm:max-w-[99vw] xl:max-w-[1550px] 2xl:max-w-[1680px] h-[100dvh] sm:h-auto sm:max-h-[96vh] flex flex-col overflow-hidden text-right dir-rtl">
         
         {/* Header - Compact, clean, and neatly aligned */}
         <div className="px-3 py-2 sm:px-4 sm:py-2.5 bg-gradient-to-r from-slate-900 via-indigo-950 to-slate-900 text-white flex items-center justify-between border-b border-slate-800 shrink-0 gap-2">

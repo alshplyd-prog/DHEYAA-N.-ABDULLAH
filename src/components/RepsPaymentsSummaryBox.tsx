@@ -357,7 +357,7 @@ export const RepsPaymentsSummaryBox: React.FC<RepsPaymentsSummaryBoxProps> = ({
     : null;
 
   const content = (
-    <div className="bg-white dark:bg-slate-800 border-0 lg:border-2 border-slate-200 dark:border-slate-700 rounded-none lg:rounded-3xl p-2 sm:p-3.5 md:p-4 shadow-2xl dir-rtl space-y-2 sm:space-y-3 h-full lg:h-[95vh] max-h-full lg:max-h-[95vh] flex flex-col overflow-hidden w-full max-w-full lg:max-w-7xl xl:max-w-[1600px] 2xl:max-w-[1800px] mx-auto">
+    <div className="bg-white dark:bg-slate-800 border-0 lg:border-2 border-slate-200 dark:border-slate-700 rounded-none lg:rounded-3xl p-2 sm:p-3.5 md:p-4 shadow-2xl dir-rtl space-y-2 sm:space-y-3 h-[100dvh] lg:h-[95vh] max-h-[100dvh] lg:max-h-[95vh] flex flex-col overflow-hidden w-full max-w-full lg:max-w-7xl xl:max-w-[1600px] 2xl:max-w-[1800px] mx-auto">
       {/* Date Range Selection Bar - Responsive across mobile, tablet and desktop */}
       <div className="bg-slate-50 dark:bg-slate-900/70 p-2 sm:p-3 rounded-xl border border-slate-200 dark:border-slate-700/80 space-y-2 shrink-0">
         {/* Filter Row: List Selector + Close on row 1, Dates side-by-side in 2 spacious columns on row 2 for all mobile/tablet widths */}
@@ -617,8 +617,8 @@ export const RepsPaymentsSummaryBox: React.FC<RepsPaymentsSummaryBoxProps> = ({
   );
 
   const repDetailsModalContent = selectedRepDetails && activeRepStat ? (
-    <div className="fixed inset-0 z-50 w-full h-full bg-slate-950/75 backdrop-blur-xs flex items-center justify-center p-0 lg:p-3 dir-rtl">
-      <div className="bg-white dark:bg-slate-800 rounded-none lg:rounded-3xl w-full max-w-full lg:max-w-4xl h-full lg:h-[96vh] max-h-full lg:max-h-[96vh] flex flex-col shadow-2xl border-0 lg:border border-slate-200 dark:border-slate-700 overflow-hidden animate-in fade-in zoom-in-95 duration-150">
+    <div className="fixed inset-0 z-50 w-full h-[100dvh] bg-slate-950/75 backdrop-blur-xs flex items-center justify-center p-0 lg:p-3 dir-rtl">
+      <div className="bg-white dark:bg-slate-800 rounded-none lg:rounded-3xl w-full max-w-full lg:max-w-4xl h-[100dvh] lg:h-[96vh] max-h-[100dvh] lg:max-h-[96vh] flex flex-col shadow-2xl border-0 lg:border border-slate-200 dark:border-slate-700 overflow-hidden animate-in fade-in zoom-in-95 duration-150">
         {/* Modal Header - Compact & Slim */}
         <div className="px-3.5 py-2.5 border-b border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900/80 flex items-center justify-between gap-2 shrink-0">
           <div className="flex items-center gap-2 min-w-0">
@@ -815,7 +815,7 @@ export const RepsPaymentsSummaryBox: React.FC<RepsPaymentsSummaryBoxProps> = ({
   const modalTree = (
     <>
       {onClose ? (
-        <div className="fixed inset-0 z-50 w-full h-full bg-slate-950/70 backdrop-blur-xs flex items-center justify-center p-0 lg:p-4 dir-rtl animate-in fade-in duration-150">
+        <div className="fixed inset-0 z-50 w-full h-[100dvh] bg-slate-950/70 backdrop-blur-xs flex items-center justify-center p-0 lg:p-4 dir-rtl animate-in fade-in duration-150">
           {content}
           {repDetailsModalContent}
         </div>

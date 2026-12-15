@@ -873,7 +873,7 @@ export const CustomerStatementModal: React.FC<CustomerStatementModalProps> = ({
   if (!isOpen) return null;
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-2 sm:p-4 bg-slate-900/70 backdrop-blur-sm animate-in fade-in duration-200 dir-rtl">
+    <div className="fixed inset-0 z-50 flex items-center justify-center p-0 sm:p-4 bg-slate-900/70 backdrop-blur-sm animate-in fade-in duration-200 dir-rtl">
       <style>{`
         @media print {
           body * {
@@ -897,7 +897,7 @@ export const CustomerStatementModal: React.FC<CustomerStatementModalProps> = ({
         }
       `}</style>
       <div
-        className="bg-white dark:bg-slate-800 rounded-none sm:rounded-3xl w-full max-w-7xl shadow-2xl border-0 sm:border border-slate-200 dark:border-slate-700 overflow-hidden flex flex-col h-[98vh] max-h-[98vh] statement-printable-container"
+        className="bg-white dark:bg-slate-800 rounded-none sm:rounded-3xl w-full max-w-full sm:max-w-7xl shadow-2xl border-0 sm:border border-slate-200 dark:border-slate-700 overflow-hidden flex flex-col h-[100dvh] sm:h-[98vh] max-h-[100dvh] sm:max-h-[98vh] statement-printable-container"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Modal Header - Ultra Compact */}
@@ -1542,8 +1542,8 @@ export const CustomerStatementModal: React.FC<CustomerStatementModalProps> = ({
 
       {/* Customer Payment History Detail Modal */}
       {historyModalContract && (
-        <div className="fixed inset-0 z-60 flex items-center justify-center p-3 bg-slate-950/80 backdrop-blur-sm animate-in fade-in duration-150 dir-rtl">
-          <div className="bg-white dark:bg-slate-800 rounded-3xl w-full max-w-2xl shadow-2xl border border-slate-200 dark:border-slate-700 overflow-hidden flex flex-col max-h-[85vh]">
+        <div className="fixed inset-0 z-60 flex items-center justify-center p-0 sm:p-4 bg-slate-950/80 backdrop-blur-sm animate-in fade-in duration-150 dir-rtl">
+          <div className="bg-white dark:bg-slate-800 rounded-none sm:rounded-3xl w-full h-[100dvh] sm:h-auto max-w-full sm:max-w-2xl shadow-2xl border-0 sm:border border-slate-200 dark:border-slate-700 overflow-hidden flex flex-col max-h-[100dvh] sm:max-h-[85vh]">
             <div className="flex items-center justify-between p-4 border-b border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/90">
               <div className="flex items-center gap-2">
                 <div className="p-2 rounded-xl bg-emerald-100 text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300">

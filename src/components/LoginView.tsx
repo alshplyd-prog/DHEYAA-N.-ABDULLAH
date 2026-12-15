@@ -273,7 +273,7 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLogin, reps, lang, onVie
   };
 
   return (
-    <div className="min-h-screen bg-slate-900 text-slate-100 flex items-center justify-center p-4 relative overflow-hidden dir-rtl">
+    <div className="min-h-[100dvh] bg-slate-900 text-slate-100 flex items-center justify-center p-2.5 sm:p-4 relative overflow-x-hidden overflow-y-auto dir-rtl">
       {/* Background Decorative Blur Gradients */}
       <div className="absolute top-1/4 left-1/4 w-96 h-96 bg-blue-600/20 rounded-full blur-3xl pointer-events-none" />
       <div className="absolute bottom-1/4 right-1/4 w-96 h-96 bg-indigo-600/20 rounded-full blur-3xl pointer-events-none" />
@@ -318,7 +318,7 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLogin, reps, lang, onVie
         </div>
 
         {/* Main Card */}
-        <div className="bg-slate-800/90 border border-slate-700/80 rounded-3xl p-6 md:p-8 shadow-2xl backdrop-blur-xl">
+        <div className="bg-slate-800/90 border border-slate-700/80 rounded-2xl sm:rounded-3xl p-4 sm:p-6 md:p-8 shadow-2xl backdrop-blur-xl">
           <div className="space-y-4">
             <div className="flex items-center justify-between mb-1">
               <span className="text-xs font-extrabold text-slate-300 flex items-center gap-1.5">
@@ -428,8 +428,8 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLogin, reps, lang, onVie
 
       {/* Dedicated PIN Code Popup Modal Window (نافذة الرمز السري) */}
       {pinModalRep && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-2 xs:p-4 bg-slate-950/80 backdrop-blur-md animate-in fade-in duration-200">
-          <div className="bg-slate-900 border border-slate-700/90 rounded-2xl xs:rounded-3xl w-full max-w-sm shadow-2xl overflow-y-auto max-h-[96vh] p-3.5 xs:p-5 sm:p-6 relative dir-rtl">
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-2 sm:p-4 bg-slate-950/80 backdrop-blur-md animate-in fade-in duration-200">
+          <div className="bg-slate-900 border border-slate-700/90 rounded-2xl sm:rounded-3xl w-full max-w-sm shadow-2xl overflow-y-auto max-h-[96dvh] p-3.5 sm:p-5 md:p-6 relative dir-rtl">
             <button
               type="button"
               onClick={() => {

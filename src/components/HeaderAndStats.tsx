@@ -1500,8 +1500,8 @@ export const HeaderAndStats: React.FC<HeaderAndStatsProps> = ({
 
       {/* Dedicated Safe My Profile Photo Modal (No Reps List Exposure) */}
       {isMyPhotoModalOpen && currentRep && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs animate-in fade-in duration-200">
-          <div className="bg-white dark:bg-slate-800 rounded-3xl shadow-2xl border border-slate-200 dark:border-slate-700 w-full max-w-sm overflow-hidden text-right">
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-2 sm:p-4 bg-slate-900/60 backdrop-blur-xs animate-in fade-in duration-200">
+          <div className="bg-white dark:bg-slate-800 rounded-2xl sm:rounded-3xl shadow-2xl border border-slate-200 dark:border-slate-700 w-full max-w-sm overflow-y-auto max-h-[94dvh] text-right">
             {/* Modal Header */}
             <div className="flex items-center justify-between p-4 border-b border-slate-100 dark:border-slate-700/80 bg-slate-50/70 dark:bg-slate-800/80">
               <div className="flex items-center gap-2">
@@ -1662,8 +1662,8 @@ export const HeaderAndStats: React.FC<HeaderAndStatsProps> = ({
 
       {/* Dedicated Quick Edit Modal for Excess Payment directly from Notification (Admin only) */}
       {isAdmin && quickExcessEdit && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/70 backdrop-blur-xs p-3 dir-rtl animate-in fade-in duration-200">
-          <div className="bg-white dark:bg-slate-800 rounded-2xl max-w-lg w-full shadow-2xl border border-slate-200 dark:border-slate-700 overflow-hidden">
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/70 backdrop-blur-xs p-2 sm:p-4 dir-rtl animate-in fade-in duration-200">
+          <div className="bg-white dark:bg-slate-800 rounded-2xl max-w-lg w-full shadow-2xl border border-slate-200 dark:border-slate-700 overflow-hidden max-h-[94dvh] flex flex-col">
             {/* Header */}
             <div className="p-4 bg-gradient-to-r from-amber-500 to-orange-600 text-white flex items-center justify-between">
               <div className="flex items-center gap-2.5">
@@ -1688,7 +1688,7 @@ export const HeaderAndStats: React.FC<HeaderAndStatsProps> = ({
               </button>
             </div>
 
-            <div className="p-4 space-y-4">
+            <div className="p-3 sm:p-4 space-y-3 sm:space-y-4 overflow-y-auto flex-1">
               {/* Customer & Rep Details */}
               <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-900/60 border border-slate-200 dark:border-slate-700 space-y-2">
                 <div className="flex items-center justify-between flex-wrap gap-1">

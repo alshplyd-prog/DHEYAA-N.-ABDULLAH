@@ -4719,7 +4719,7 @@ export default function App() {
       />
 
       {/* View Switcher based on Active Tab */}
-      <main className="w-full max-w-full sm:max-w-7xl xl:max-w-[1600px] 2xl:max-w-[1850px] mx-auto px-1.5 xs:px-2.5 sm:px-4 md:px-6 lg:px-8 py-2 sm:py-4 pb-24 sm:pb-28 dir-rtl transition-all duration-300 overflow-x-clip">
+      <main className="w-full max-w-full sm:max-w-7xl xl:max-w-[1600px] 2xl:max-w-[1850px] mx-auto px-1 sm:px-4 md:px-6 lg:px-8 py-2 sm:py-4 pb-24 sm:pb-28 dir-rtl transition-all duration-300 overflow-x-clip">
         {activeTab === 'home' && (
           <div className="space-y-4 sm:space-y-6 pt-1 sm:pt-2">
             {/* Main Menu Cards Grid */}

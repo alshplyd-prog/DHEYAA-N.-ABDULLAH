@@ -5,32 +5,17 @@ import {
   Bluetooth,
   CheckCircle2,
   RefreshCw,
-  Trash2,
   AlertCircle,
   ShieldCheck,
-  Lock,
   Settings,
-  Wifi,
-  Bell,
-  Server,
-  Globe,
   Database,
-  Sparkles,
   FileText,
-  Zap,
-  Power,
-  Radio,
-  Layers,
-  Smartphone,
-  ExternalLink,
-  Eye,
   FileSpreadsheet,
 } from 'lucide-react';
 import { Language } from '../types';
 import {
   getSavedPrinterConfig,
   savePrinterConfig,
-  scanAndSaveBluetoothPrinter,
   listPairedBluetoothDevices,
   listPairedBluetoothDevicesWithStatus,
   requestWebBluetoothDevice,
@@ -50,18 +35,7 @@ import {
   sendToRawBTDirectly,
   Platform,
 } from '../lib/bluetoothPrinter';
-import { initCapacitorPush, requestExternalNotificationPermission } from '../lib/capacitorPush';
-import {
-  flushPendingQueue,
-  requestAllBackgroundAndSyncPermissions,
-  setFieldKeepAliveMode,
-  isKeepAliveModeEnabled,
-  requestDisplayOverAppsPermission,
-  openBatteryOptimizationSettings,
-  openAutoStartSettings,
-} from '../lib/offlineQueue';
-import { checkServerHealth, getConnectionDetailsSummary, getHostingerServerUrl, HOSTINGER_DEFAULT_SERVER, ServerHealthResult, setHostingerServerUrl } from '../lib/apiConfig';
-import { forceRefreshAllDataFromPostgres, reconcileAllLocalWithDatabase } from '../lib/postgresClient';
+import { flushPendingQueue } from '../lib/offlineQueue';
 
 interface PrinterSettingsModalProps {
   isOpen: boolean;
@@ -87,175 +61,17 @@ export const PrinterSettingsModal: React.FC<PrinterSettingsModalProps> = ({
   const [printerProfiles, setPrinterProfiles] = useState<SavedPrinterProfile[]>(() => getSavedPrintersList());
   const [isScanning, setIsScanning] = useState(false);
   const [isTesting, setIsTesting] = useState(false);
-  const [isRequestingPerms, setIsRequestingPerms] = useState(false);
-  const [isEnablingBackground, setIsEnablingBackground] = useState(false);
   const [pairedDevices, setPairedDevices] = useState<BluetoothDevice[] | null>(null);
   const [otherPairedDevices, setOtherPairedDevices] = useState<BluetoothDevice[]>([]);
   const [showAllBondedDevices, setShowAllBondedDevices] = useState<boolean>(false);
   const [btPermissionMissing, setBtPermissionMissing] = useState<boolean>(false);
   const [showDevicePicker, setShowDevicePicker] = useState<boolean>(false);
-
-  // Keep-Alive & Anti-Sleep states
-  const [isKeepAliveOn, setIsKeepAliveOn] = useState<boolean>(false);
-  const [isTogglingKeepAlive, setIsTogglingKeepAlive] = useState<boolean>(false);
-  const [isRequestingOverlay, setIsRequestingOverlay] = useState<boolean>(false);
-  const [isRequestingBattery, setIsRequestingBattery] = useState<boolean>(false);
-  const [isRequestingAutoStart, setIsRequestingAutoStart] = useState<boolean>(false);
-  const [showLockGuide, setShowLockGuide] = useState<boolean>(false);
-
-  // Server & Database connection state
-  const [isTestingServer, setIsTestingServer] = useState<boolean>(false);
-  const [isReconciling, setIsReconciling] = useState<boolean>(false);
-  const [reconcileResult, setReconcileResult] = useState<{ success: boolean; message: string; count?: number } | null>(null);
-  const [serverHealth, setServerHealth] = useState<{
-    tested: boolean;
-    ok: boolean;
-    latencyMs?: number;
-    message?: string;
-    details?: ServerHealthResult;
-  } | null>(null);
-  const connSummary = getConnectionDetailsSummary();
-
   const [statusMessage, setStatusMessage] = useState<{ text: string; type: 'success' | 'error' | 'info' } | null>(null);
-
-  const handleTestAndSaveHostingerUrl = async () => {
-    const cleanUrl = HOSTINGER_DEFAULT_SERVER;
-    setIsTestingServer(true);
-    try {
-      setHostingerServerUrl(cleanUrl);
-      const health = await checkServerHealth(cleanUrl);
-      if (health.ok) {
-        setServerHealth({
-          tested: true,
-          ok: true,
-          latencyMs: health.latencyMs,
-          details: health,
-          message: isAr
-            ? `تم الاتصال بالسيرفر تلقائياً بنجاح (${health.latencyMs}ms) 🟢`
-            : `Server Auto-Connected (${health.latencyMs}ms)`,
-        });
-        setStatusMessage({ text: isAr ? 'تم الاتصال بالسيرفر تلقائياً بنجاح! 🌐' : 'Server connected automatically', type: 'success' });
-        await forceRefreshAllDataFromPostgres();
-      } else {
-        setServerHealth({
-          tested: true,
-          ok: false,
-          latencyMs: health.latencyMs,
-          details: health,
-          message: isAr ? `تنبيه الاتصال: ${health.error}` : `Connection notice: ${health.error}`,
-        });
-        setStatusMessage({ text: isAr ? `نتيجة الفحص التلقائي: ${health.error}` : `Auto server check: ${health.error}`, type: 'info' });
-      }
-    } catch (e: any) {
-      setStatusMessage({ text: e?.message || 'خطأ أثناء اختبار الاتصال', type: 'error' });
-    } finally {
-      setIsTestingServer(false);
-    }
-  };
-
-  const handleRunReconciliation = async () => {
-    setIsReconciling(true);
-    setReconcileResult(null);
-    try {
-      const res = await reconcileAllLocalWithDatabase({ force: true, forcePushAll: true });
-      setReconcileResult({
-        success: res.success,
-        message: res.message,
-        count: res.totalInserted,
-      });
-      setStatusMessage({ text: res.message, type: res.success ? 'success' : 'error' });
-    } catch (e: any) {
-      setReconcileResult({
-        success: false,
-        message: e?.message || 'حدث خطأ أثناء مطابقة قاعدة البيانات',
-      });
-      setStatusMessage({ text: e?.message || 'خطأ أثناء المطابقة', type: 'error' });
-    } finally {
-      setIsReconciling(false);
-    }
-  };
 
   const loadSavedData = () => {
     const saved = getSavedPrinterConfig();
     setConfig(saved);
     setPrinterProfiles(getSavedPrintersList());
-    setIsKeepAliveOn(isKeepAliveModeEnabled());
-  };
-
-  React.useEffect(() => {
-    if (!isOpen) return;
-    const urlToCheck = getHostingerServerUrl();
-    setHostingerServerUrl(HOSTINGER_DEFAULT_SERVER);
-    checkServerHealth(urlToCheck).then((health) => {
-      setServerHealth({
-        tested: true,
-        ok: health.ok,
-        latencyMs: health.latencyMs,
-        details: health,
-        message: health.ok
-          ? (isAr ? `متصل بالسيرفر بنجاح (${health.latencyMs}ms) 🟢` : `Connected (${health.latencyMs}ms)`)
-          : (isAr ? `غير متصل بالسيرفر: ${health.error}` : `Disconnected: ${health.error}`),
-      });
-    }).catch(() => {});
-  }, [isOpen, isAr]);
-
-  const handleToggleKeepAlive = async () => {
-    setIsTogglingKeepAlive(true);
-    try {
-      const next = !isKeepAliveOn;
-      await setFieldKeepAliveMode(next);
-      setIsKeepAliveOn(next);
-      setStatusMessage({
-        text: isAr
-          ? next
-            ? '⚡ تم تفعيل وضع العمل الميداني المستمر (مانع النوم + النبض الصامت + إبقاء الشاشة حية) بنجاح!'
-            : 'تم إيقاف وضع العمل الميداني المستمر.'
-          : next
-            ? 'Field Keep-Alive mode activated!'
-            : 'Field Keep-Alive mode deactivated.',
-        type: 'success',
-      });
-    } catch (e: any) {
-      setStatusMessage({ text: e?.message || 'خطأ في تفعيل وضع البقاء مستيقظاً', type: 'error' });
-    } finally {
-      setIsTogglingKeepAlive(false);
-    }
-  };
-
-  const handleRequestOverlay = async () => {
-    setIsRequestingOverlay(true);
-    try {
-      const res = await requestDisplayOverAppsPermission();
-      setStatusMessage({ text: res.message, type: res.success ? 'success' : 'error' });
-    } catch (e: any) {
-      setStatusMessage({ text: e?.message || 'خطأ أثناء طلب صلاحية الظهور فوق التطبيقات', type: 'error' });
-    } finally {
-      setIsRequestingOverlay(false);
-    }
-  };
-
-  const handleOpenBattery = async () => {
-    setIsRequestingBattery(true);
-    try {
-      const res = await openBatteryOptimizationSettings();
-      setStatusMessage({ text: res.message, type: res.success ? 'success' : 'error' });
-    } catch (e: any) {
-      setStatusMessage({ text: e?.message || 'خطأ أثناء فتح إعدادات البطارية', type: 'error' });
-    } finally {
-      setIsRequestingBattery(false);
-    }
-  };
-
-  const handleOpenAutoStart = async () => {
-    setIsRequestingAutoStart(true);
-    try {
-      const res = await openAutoStartSettings();
-      setStatusMessage({ text: res.message, type: res.success ? 'success' : 'error' });
-    } catch (e: any) {
-      setStatusMessage({ text: e?.message || 'خطأ أثناء فتح إعدادات التشغيل التلقائي', type: 'error' });
-    } finally {
-      setIsRequestingAutoStart(false);
-    }
   };
 
   useEffect(() => {
@@ -268,7 +84,6 @@ export const PrinterSettingsModal: React.FC<PrinterSettingsModalProps> = ({
       setShowAllBondedDevices(false);
       setBtPermissionMissing(false);
       setShowDevicePicker(false);
-      setServerHealth(null);
     }
   }, [isOpen]);
 
@@ -298,42 +113,6 @@ export const PrinterSettingsModal: React.FC<PrinterSettingsModalProps> = ({
       document.removeEventListener('visibilitychange', refreshOnReturn);
     };
   }, [isOpen, showDevicePicker]);
-
-  const handleTestServerConnection = async () => {
-    setIsTestingServer(true);
-    setServerHealth(null);
-    try {
-      const res = await checkServerHealth();
-      if (res.ok) {
-        setServerHealth({
-          tested: true,
-          ok: true,
-          latencyMs: res.latencyMs,
-          message: isAr
-            ? `متصل بنجاح بقاعدة بيانات السيرفر (${res.latencyMs}ms)`
-            : `Connected to Cloud PostgreSQL DB (${res.latencyMs}ms)`,
-        });
-        // Also trigger fresh data pull
-        await forceRefreshAllDataFromPostgres().catch(() => {});
-      } else {
-        setServerHealth({
-          tested: true,
-          ok: false,
-          latencyMs: res.latencyMs,
-          message: res.error || (isAr ? 'تعذر الاتصال بالخادم' : 'Failed to connect to server'),
-        });
-      }
-    } catch (e: any) {
-      setServerHealth({
-        tested: true,
-        ok: false,
-        message: e?.message || (isAr ? 'خطأ في الاتصال' : 'Connection error'),
-      });
-    } finally {
-      setIsTestingServer(false);
-    }
-  };
-
 
   if (!isOpen) return null;
 
@@ -368,52 +147,6 @@ export const PrinterSettingsModal: React.FC<PrinterSettingsModalProps> = ({
         type: 'success',
       });
     }
-  };
-
-  const handleRequestAllPermissions = async (e?: React.MouseEvent) => {
-    if (e) {
-      e.preventDefault();
-      e.stopPropagation();
-    }
-    setIsRequestingPerms(true);
-    setStatusMessage({
-      text: isAr ? 'جاري فحص وتفعيل اتصال البلوتوث والمزامنة في الخلفية...' : 'Requesting Bluetooth & background sync...',
-      type: 'info',
-    });
-
-    try {
-      // Trigger native Android bridge & background permissions
-      const androidBridge = (window as any).AndroidPrinter || (window as any).AndroidInterface || (window as any).Android;
-      if (androidBridge && typeof androidBridge.requestPermissions === 'function') {
-        androidBridge.requestPermissions();
-      }
-
-      await requestAllBackgroundAndSyncPermissions();
-      await requestAndroidBluetoothPermissions();
-      await ensureBluetoothEnabled();
-      await flushPendingQueue();
-    } catch (e) {
-      console.warn('Permissions check error:', e);
-    }
-
-    try {
-      await initCapacitorPush(undefined, undefined, currentRep);
-      await requestExternalNotificationPermission(currentRep);
-    } catch (e) {}
-
-    try {
-      localStorage.setItem('alkarrar_all_perms_granted', 'true');
-      localStorage.setItem('sami_app_pin_unlocked', 'true');
-      sessionStorage.setItem('sami_app_pin_unlocked', 'true');
-    } catch (e) {}
-
-    setIsRequestingPerms(false);
-    setStatusMessage({
-      text: isAr
-        ? 'تم تفعيل الإشعارات الخارجية واتصال البلوتوث والمزامنة الحية في الخلفية بنجاح.'
-        : 'External notifications, Bluetooth & background live sync enabled successfully.',
-      type: 'success',
-    });
   };
 
   const handleScanAndSave = async () => {
@@ -638,36 +371,36 @@ export const PrinterSettingsModal: React.FC<PrinterSettingsModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-slate-900/75 backdrop-blur-sm animate-in fade-in duration-200 dir-rtl">
+    <div className="fixed inset-0 z-50 flex items-center justify-center p-0 sm:p-4 bg-slate-900/75 backdrop-blur-sm animate-in fade-in duration-200 dir-rtl">
       <div
-        className="bg-white dark:bg-slate-800 rounded-3xl w-full max-w-3xl lg:max-w-4xl shadow-2xl border border-slate-200 dark:border-slate-700 overflow-hidden flex flex-col max-h-[92vh]"
+        className="bg-white dark:bg-slate-800 rounded-none sm:rounded-3xl w-full h-[100dvh] sm:h-auto max-w-full sm:max-w-3xl lg:max-w-4xl shadow-2xl border-0 sm:border border-slate-200 dark:border-slate-700 overflow-hidden flex flex-col max-h-[100dvh] sm:max-h-[92vh]"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}
-        <div className="p-3.5 sm:p-4 bg-teal-700 text-white flex items-center justify-between">
-          <div className="flex items-center gap-2.5">
-            <div className="p-2 bg-white/10 rounded-xl">
+        <div className="p-3 sm:p-4 bg-teal-700 text-white flex items-center justify-between shrink-0">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <div className="p-2 bg-white/10 rounded-xl shrink-0">
               <Settings className="w-4 h-4 text-teal-200" />
             </div>
-            <div>
-              <h2 className="text-sm sm:text-base font-black text-white">
+            <div className="min-w-0">
+              <h2 className="text-sm sm:text-base font-black text-white truncate">
                 {isAr ? 'الإعدادات والمزامنة الشاملة' : 'Application Settings & Sync'}
               </h2>
-              <p className="text-[11px] text-teal-100 font-bold opacity-90">
-                {isAr ? 'إدارة الإعدادات، مطابقة قاعدة البيانات، الأذونات، وطابعة البلوتوث' : 'Manage settings, database audit, permissions & Bluetooth'}
+              <p className="text-[11px] text-teal-100 font-bold opacity-90 truncate">
+                {isAr ? 'إدارة إعدادات طابعة البلوتوث والطباعة' : 'Manage Bluetooth printer & printing settings'}
               </p>
             </div>
           </div>
           <button
             onClick={onClose}
-            className="p-1.5 rounded-xl text-white/80 hover:text-white hover:bg-white/10 transition-colors cursor-pointer"
+            className="p-1.5 rounded-xl text-white/80 hover:text-white hover:bg-white/10 transition-colors cursor-pointer shrink-0"
           >
             <X className="w-4 h-4" />
           </button>
         </div>
 
         {/* Content Body */}
-        <div className="p-4 sm:p-5 space-y-4 overflow-y-auto">
+        <div className="p-2.5 sm:p-5 space-y-3 sm:space-y-4 overflow-y-auto overflow-x-hidden flex-1">
           {/* Status Alert Banner */}
           {statusMessage && (
             <div
@@ -1083,161 +816,9 @@ export const PrinterSettingsModal: React.FC<PrinterSettingsModalProps> = ({
             </button>
           </div>
 
-          {/* 2. قسم جميع الأذونات والمزامنة والعمل في الخلفية */}
-          <div className="p-3.5 bg-indigo-50/80 dark:bg-indigo-950/40 rounded-2xl border-2 border-indigo-200 dark:border-indigo-900 space-y-3">
-            <div className="flex items-center justify-between">
-              <div>
-                <span className="text-xs sm:text-sm font-black text-slate-900 dark:text-slate-100 block">
-                  {isAr ? 'جميع الأذونات وإعدادات المزامنة الشاملة' : 'All Permissions & Sync Settings'}
-                </span>
-                <span className="text-[10px] font-bold text-slate-500 dark:text-slate-400 block">
-                  {isAr ? 'تفعيل الصلاحيات، تشغيل الخلفية، ومطابقة البيانات' : 'Grant permissions, background sync & database audit'}
-                </span>
-              </div>
-              <button
-                type="button"
-                onClick={handleRequestAllPermissions}
-                disabled={isRequestingPerms}
-                className="px-3 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 active:scale-95 text-white text-[11px] font-black flex items-center justify-center gap-1.5 cursor-pointer transition-all shadow-sm disabled:opacity-50"
-              >
-                {isRequestingPerms && <RefreshCw className="w-3.5 h-3.5 animate-spin" />}
-                <span>{isAr ? 'منح كافة الصلاحيات' : 'All Permissions'}</span>
-              </button>
-            </div>
-
-            {/* أزرار سريعة لصلاحيات الأندرويد المتقدمة واستثناء البطارية */}
-            <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 pt-1">
-              <button
-                type="button"
-                onClick={openBatteryOptimizationSettings}
-                className="px-2.5 py-1.5 rounded-xl bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800 border border-indigo-200 dark:border-indigo-800 text-[10px] font-black text-indigo-700 dark:text-indigo-300 flex items-center justify-center gap-1 transition-all cursor-pointer"
-                title={isAr ? 'استثناء من توفير البطارية لضمان المزامنة الدائمة' : 'Disable battery optimization'}
-              >
-                <Zap className="w-3 h-3 text-amber-500" />
-                <span>{isAr ? 'استثناء البطارية' : 'No Battery Saver'}</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={openAutoStartSettings}
-                className="px-2.5 py-1.5 rounded-xl bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800 border border-indigo-200 dark:border-indigo-800 text-[10px] font-black text-indigo-700 dark:text-indigo-300 flex items-center justify-center gap-1 transition-all cursor-pointer"
-                title={isAr ? 'تشغيل تلقائي في الخلفية بدون توقف' : 'Allow auto-start'}
-              >
-                <Power className="w-3 h-3 text-emerald-500" />
-                <span>{isAr ? 'تشغيل تلقائي' : 'Auto-Start'}</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={requestDisplayOverAppsPermission}
-                className="px-2.5 py-1.5 rounded-xl bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800 border border-indigo-200 dark:border-indigo-800 text-[10px] font-black text-indigo-700 dark:text-indigo-300 flex items-center justify-center gap-1 transition-all cursor-pointer col-span-2 sm:col-span-1"
-                title={isAr ? 'السماح بالظهور فوق التطبيقات' : 'Display over other apps'}
-              >
-                <ExternalLink className="w-3 h-3 text-blue-500" />
-                <span>{isAr ? 'الظهور بالأعلى' : 'Overlay Perm'}</span>
-              </button>
-            </div>
-
-            {reconcileResult && (
-              <div className={`p-2.5 rounded-xl text-[11px] font-medium flex items-center gap-2 ${
-                reconcileResult.success
-                  ? 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-800 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800'
-                  : 'bg-rose-50 dark:bg-rose-950/60 text-rose-800 dark:text-rose-300 border border-rose-200 dark:border-rose-800'
-              }`}>
-                <div>
-                  <p className="font-bold">{reconcileResult.message}</p>
-                  {reconcileResult.count !== undefined && reconcileResult.count > 0 && (
-                    <p className="text-[10px] mt-0.5 opacity-90">
-                      {isAr ? `تمت مزامنة وإدراج ${reconcileResult.count} سجل جديد بنجاح` : `Successfully reconciled ${reconcileResult.count} records`}
-                    </p>
-                  )}
-                </div>
-              </div>
-            )}
-
-            {/* مؤشر الفحص والمطابقة التلقائية في الخلفية */}
-            <div className="p-2.5 rounded-xl bg-white/80 dark:bg-slate-900/60 border border-indigo-100 dark:border-indigo-900/60 flex items-center justify-between text-xs">
-              <div className="flex items-center gap-2">
-                <span className="w-2.5 h-2.5 rounded-full bg-emerald-500 animate-pulse" />
-                <span className="font-bold text-slate-800 dark:text-slate-200">
-                  {isAr ? 'الفحص والمطابقة والمزامنة بالخلفية:' : 'Background Audit & Sync:'}
-                </span>
-              </div>
-              <span className="text-[10px] font-black text-emerald-700 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/80 px-2.5 py-0.5 rounded-lg border border-emerald-200 dark:border-emerald-800">
-                {isAr ? 'تعمل تلقائياً 100%' : '100% Automatic'}
-              </span>
-            </div>
-
-            {serverHealth?.message && (
-              <p
-                className={`text-[11px] font-bold px-2.5 py-1.5 rounded-xl ${
-                  serverHealth.ok
-                    ? 'text-emerald-700 bg-emerald-50 dark:bg-emerald-950/60 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800'
-                    : 'text-rose-700 bg-rose-50 dark:bg-rose-950/60 dark:text-rose-300 border border-rose-200 dark:border-rose-800'
-                }`}
-              >
-                {serverHealth.message}
-              </p>
-            )}
-
-            {/* حالة خادم المزامنة وبيانات الاتصال */}
-            <div className="pt-2 border-t border-indigo-100 dark:border-indigo-900/60 space-y-2 text-[11px]">
-              <div className="flex items-center justify-between gap-2">
-                <span className="font-bold text-slate-600 dark:text-slate-400">
-                  {isAr ? 'خادم المزامنة التلقائي:' : 'Auto Sync Server:'}
-                </span>
-                <div className="flex items-center gap-1.5">
-                  <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full border ${
-                    serverHealth?.tested && !serverHealth.ok
-                      ? 'text-rose-600 dark:text-rose-400 bg-rose-50 dark:bg-rose-950/60 border-rose-200 dark:border-rose-800'
-                      : 'text-emerald-600 dark:text-emerald-400 bg-emerald-50 dark:bg-emerald-950/60 border-emerald-200 dark:border-emerald-800'
-                  }`}>
-                    {serverHealth?.tested
-                      ? serverHealth.ok
-                        ? (isAr ? 'متصل تلقائياً ✓' : 'Auto Connected ✓')
-                        : (isAr ? 'السيرفر غير متاح حالياً (وضع محلي)' : 'Server Unreachable (Local Mode)')
-                      : (isAr ? 'يتم التحقق من السيرفر...' : 'Checking server...')}
-                  </span>
-                  <button
-                    type="button"
-                    onClick={handleTestAndSaveHostingerUrl}
-                    disabled={isTestingServer}
-                    className="px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-[10px] font-black transition-all cursor-pointer flex items-center gap-1 shrink-0 disabled:opacity-50"
-                  >
-                    {isTestingServer ? <RefreshCw className="w-3 h-3 animate-spin" /> : <Globe className="w-3 h-3" />}
-                    <span>{isAr ? 'فحص الاتصال' : 'Test'}</span>
-                  </button>
-                </div>
-              </div>
-
-              <div className="p-2.5 rounded-xl bg-slate-50/90 dark:bg-slate-900/60 border border-slate-200/80 dark:border-slate-700/80 grid grid-cols-1 sm:grid-cols-2 gap-1.5 text-[10px]">
-                <div>
-                  <span className="text-slate-500 dark:text-slate-400 font-bold">{isAr ? 'السيرفر الرئيسي: ' : 'Main VPS: '}</span>
-                  <span className="font-mono font-bold text-slate-800 dark:text-slate-200" dir="ltr">
-                    {serverHealth?.details?.upstreamServerUrl || connSummary.hostingerServerUrl}
-                  </span>
-                </div>
-                <div>
-                  <span className="text-slate-500 dark:text-slate-400 font-bold">{isAr ? 'القاعدة: ' : 'DB: '}</span>
-                  <span className="font-mono font-bold text-slate-800 dark:text-slate-200" dir="ltr">
-                    {serverHealth?.details?.database || 'postgresql'}
-                    {serverHealth?.details?.dbConfig
-                      ? ` (${serverHealth.details.dbConfig.host}:${serverHealth.details.dbConfig.port}/${serverHealth.details.dbConfig.database})`
-                      : ''}
-                  </span>
-                </div>
-                <div className="sm:col-span-2 truncate">
-                  <span className="text-slate-500 dark:text-slate-400 font-bold">{isAr ? 'نقطة الاتصال الحالية: ' : 'Active URL: '}</span>
-                  <span className="font-mono font-bold text-slate-800 dark:text-slate-200" dir="ltr">
-                    {connSummary.activeApiUrl || serverHealth?.details?.serverUrl || '/api'}
-                  </span>
-                </div>
-              </div>
-            </div>
-
             {/* قسم استيراد الزبائن من ملف Excel أو CSV - خاص بالمدير فقط */}
             {((currentRep ? currentRep.role === 'admin' : true) || isAdmin) && onOpenImportExcel && (
-              <div className="p-3 sm:p-3.5 rounded-2xl bg-gradient-to-r from-emerald-900/10 via-teal-900/10 to-indigo-900/10 border-2 border-emerald-300 dark:border-emerald-800 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 sm:gap-3 shadow-xs mt-2">
+              <div className="p-3 sm:p-3.5 rounded-2xl bg-gradient-to-r from-emerald-900/10 via-teal-900/10 to-indigo-900/10 border-2 border-emerald-300 dark:border-emerald-800 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 sm:gap-3 shadow-xs">
                 <div className="flex items-center gap-2.5 min-w-0">
                   <div className="p-2 rounded-xl bg-emerald-600 text-white shadow-sm shrink-0">
                     <FileSpreadsheet className="w-5 h-5 animate-pulse" />
@@ -1274,7 +855,7 @@ export const PrinterSettingsModal: React.FC<PrinterSettingsModalProps> = ({
 
             {/* قسم استعلامات السيرفر المباشرة - خاص بالمدير فقط */}
             {((currentRep ? currentRep.role === 'admin' : true) || isAdmin) && onOpenServerQueries && (
-              <div className="p-3 sm:p-3.5 rounded-2xl bg-gradient-to-r from-emerald-900/10 via-teal-900/10 to-indigo-900/10 border-2 border-emerald-300 dark:border-emerald-800 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 sm:gap-3 shadow-xs mt-2">
+              <div className="p-3 sm:p-3.5 rounded-2xl bg-gradient-to-r from-emerald-900/10 via-teal-900/10 to-indigo-900/10 border-2 border-emerald-300 dark:border-emerald-800 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 sm:gap-3 shadow-xs">
                 <div className="flex items-center gap-2.5 min-w-0">
                   <div className="p-2 rounded-xl bg-emerald-600 text-white shadow-sm shrink-0">
                     <Database className="w-5 h-5 animate-pulse" />
@@ -1308,7 +889,6 @@ export const PrinterSettingsModal: React.FC<PrinterSettingsModalProps> = ({
                 </button>
               </div>
             )}
-          </div>
 
 
 

@@ -296,9 +296,9 @@ export const PaymentsHistoryModal: React.FC<PaymentsHistoryModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-2 sm:p-4 bg-slate-900/65 backdrop-blur-sm animate-in fade-in duration-200 dir-rtl">
+    <div className="fixed inset-0 z-50 flex items-center justify-center p-0 sm:p-4 bg-slate-900/65 backdrop-blur-sm animate-in fade-in duration-200 dir-rtl">
       <div
-        className="bg-white dark:bg-slate-800 rounded-3xl w-full max-w-6xl xl:max-w-7xl shadow-2xl border border-slate-200 dark:border-slate-700 overflow-hidden flex flex-col max-h-[92vh]"
+        className="bg-white dark:bg-slate-800 rounded-none sm:rounded-3xl w-full h-[100dvh] sm:h-auto max-w-full sm:max-w-6xl xl:max-w-7xl shadow-2xl border-0 sm:border border-slate-200 dark:border-slate-700 overflow-hidden flex flex-col max-h-[100dvh] sm:max-h-[92vh]"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Compact Top Bar without big title */}
@@ -894,9 +894,9 @@ export const PaymentsHistoryModal: React.FC<PaymentsHistoryModalProps> = ({
 
         {/* Edit Payment Modal (Admin Only) */}
         {editingPayment && (
-          <div className="fixed inset-0 z-60 flex items-center justify-center p-3 sm:p-4 bg-slate-900/70 backdrop-blur-xs animate-in fade-in duration-150 dir-rtl">
+          <div className="fixed inset-0 z-60 flex items-center justify-center p-2 sm:p-4 bg-slate-900/70 backdrop-blur-xs animate-in fade-in duration-150 dir-rtl">
             <div
-              className="bg-white dark:bg-slate-800 rounded-3xl w-full max-w-md shadow-2xl border border-amber-200 dark:border-amber-800/80 overflow-hidden"
+              className="bg-white dark:bg-slate-800 rounded-2xl sm:rounded-3xl w-full max-w-md shadow-2xl border border-amber-200 dark:border-amber-800/80 overflow-hidden max-h-[94dvh] flex flex-col"
               onClick={(e) => e.stopPropagation()}
             >
               <div className="flex items-center justify-between px-4 py-3 bg-amber-500 text-white">

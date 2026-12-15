@@ -412,13 +412,13 @@ _الكرار للموبايل والتقسيط_`.trim();
   );
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-2 sm:p-4 bg-slate-900/65 backdrop-blur-sm animate-in fade-in duration-200 dir-rtl">
+    <div className="fixed inset-0 z-50 flex items-center justify-center p-0 sm:p-4 bg-slate-900/65 backdrop-blur-sm animate-in fade-in duration-200 dir-rtl">
       <div
-        className="bg-white dark:bg-slate-800 rounded-3xl w-full max-w-4xl lg:max-w-5xl shadow-2xl border border-slate-200 dark:border-slate-700 overflow-hidden flex flex-col max-h-[94vh]"
+        className="bg-white dark:bg-slate-800 rounded-none sm:rounded-3xl w-full h-[100dvh] sm:h-auto max-w-full sm:max-w-4xl lg:max-w-5xl shadow-2xl border-0 sm:border border-slate-200 dark:border-slate-700 overflow-hidden flex flex-col max-h-[100dvh] sm:max-h-[94vh]"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Modal Top Header */}
-        <div className="relative p-6 bg-gradient-to-br from-slate-900 to-blue-950 text-white border-b border-slate-800">
+        <div className="relative p-3.5 sm:p-6 bg-gradient-to-br from-slate-900 to-blue-950 text-white border-b border-slate-800 shrink-0">
           <button
             onClick={onClose}
             className="absolute ltr:right-4 rtl:left-4 top-4 p-2 rounded-xl text-slate-400 hover:text-white hover:bg-white/10 transition-colors"
@@ -935,9 +935,9 @@ _الكرار للموبايل والتقسيط_`.trim();
 
           {/* Edit Payment Modal (Admin Only) */}
           {editingPayment && (
-            <div className="fixed inset-0 z-60 flex items-center justify-center p-3 sm:p-4 bg-slate-900/70 backdrop-blur-xs animate-in fade-in duration-150 dir-rtl">
+            <div className="fixed inset-0 z-60 flex items-center justify-center p-2 sm:p-4 bg-slate-900/70 backdrop-blur-xs animate-in fade-in duration-150 dir-rtl">
               <div
-                className="bg-white dark:bg-slate-800 rounded-3xl w-full max-w-md shadow-2xl border border-amber-200 dark:border-amber-800/80 overflow-hidden"
+                className="bg-white dark:bg-slate-800 rounded-2xl sm:rounded-3xl w-full max-w-md shadow-2xl border border-amber-200 dark:border-amber-800/80 overflow-hidden max-h-[94dvh] flex flex-col"
                 onClick={(e) => e.stopPropagation()}
               >
                 <div className="flex items-center justify-between px-4 py-3 bg-amber-500 text-white">

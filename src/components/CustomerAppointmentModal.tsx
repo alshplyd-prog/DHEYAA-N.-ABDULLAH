@@ -236,8 +236,8 @@ export const CustomerAppointmentModal: React.FC<CustomerAppointmentModalProps> =
   if (!isOpen || !contract) return null;
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-3 animate-fadeIn" dir="rtl">
-      <div className="bg-white dark:bg-slate-800 rounded-3xl w-full max-w-lg max-h-[92vh] flex flex-col shadow-2xl border border-slate-200 dark:border-slate-700 overflow-hidden">
+    <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-0 sm:p-4 animate-fadeIn" dir="rtl">
+      <div className="bg-white dark:bg-slate-800 rounded-none sm:rounded-3xl w-full h-[100dvh] sm:h-auto max-w-full sm:max-w-lg max-h-[100dvh] sm:max-h-[92vh] flex flex-col shadow-2xl border-0 sm:border border-slate-200 dark:border-slate-700 overflow-hidden">
         {/* Header */}
         <div className="p-4 bg-gradient-to-r from-purple-600 to-indigo-600 text-white flex items-center justify-between">
           <div className="flex items-center gap-2.5">

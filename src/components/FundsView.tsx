@@ -1278,8 +1278,8 @@ export const FundsView: React.FC<FundsViewProps> = ({
 
       {/* Deposit / Withdraw / Expense Modal */}
       {isDepositWithdrawModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-2 sm:p-4 bg-slate-900/60 backdrop-blur-sm animate-in fade-in duration-200 dir-rtl">
-          <div className="bg-white dark:bg-slate-800 rounded-3xl w-full max-w-xl sm:max-w-2xl p-6 shadow-2xl border border-slate-200 dark:border-slate-700 space-y-4">
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-1.5 sm:p-4 bg-slate-900/60 backdrop-blur-sm animate-in fade-in duration-200 dir-rtl">
+          <div className="bg-white dark:bg-slate-800 rounded-2xl sm:rounded-3xl w-full max-w-xl sm:max-w-2xl p-4 sm:p-6 shadow-2xl border border-slate-200 dark:border-slate-700 space-y-3 sm:space-y-4 max-h-[95dvh] overflow-y-auto overflow-x-hidden">
             <div className="flex items-center justify-between border-b border-slate-100 dark:border-slate-700 pb-3">
               <h3 className="text-base font-extrabold text-slate-900 dark:text-slate-100 flex items-center gap-2">
                 {dwType === 'deposit' ? (
@@ -1429,8 +1429,8 @@ export const FundsView: React.FC<FundsViewProps> = ({
 
       {/* Transfer Modal */}
       {isTransferModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-2 sm:p-4 bg-slate-900/60 backdrop-blur-sm animate-in fade-in duration-200 dir-rtl">
-          <div className="bg-white dark:bg-slate-800 rounded-3xl w-full max-w-xl sm:max-w-2xl p-6 shadow-2xl border border-slate-200 dark:border-slate-700 space-y-4">
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-1.5 sm:p-4 bg-slate-900/60 backdrop-blur-sm animate-in fade-in duration-200 dir-rtl">
+          <div className="bg-white dark:bg-slate-800 rounded-2xl sm:rounded-3xl w-full max-w-xl sm:max-w-2xl p-4 sm:p-6 shadow-2xl border border-slate-200 dark:border-slate-700 space-y-3 sm:space-y-4 max-h-[95dvh] overflow-y-auto overflow-x-hidden">
             <div className="flex items-center justify-between border-b border-slate-100 dark:border-slate-700 pb-3">
               <h3 className="text-base font-extrabold text-slate-900 dark:text-slate-100 flex items-center gap-2">
                 <ArrowRightLeft className="w-5 h-5 text-blue-500" />
@@ -1561,8 +1561,8 @@ export const FundsView: React.FC<FundsViewProps> = ({
 
       {/* Add / Edit Fund Modal */}
       {isFundModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-2 sm:p-4 bg-slate-900/60 backdrop-blur-sm animate-in fade-in duration-200 dir-rtl">
-          <div className="bg-white dark:bg-slate-800 rounded-3xl w-full max-w-xl sm:max-w-2xl p-6 shadow-2xl border border-slate-200 dark:border-slate-700 space-y-4">
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-1.5 sm:p-4 bg-slate-900/60 backdrop-blur-sm animate-in fade-in duration-200 dir-rtl">
+          <div className="bg-white dark:bg-slate-800 rounded-2xl sm:rounded-3xl w-full max-w-xl sm:max-w-2xl p-4 sm:p-6 shadow-2xl border border-slate-200 dark:border-slate-700 space-y-3 sm:space-y-4 max-h-[95dvh] overflow-y-auto overflow-x-hidden">
             <div className="flex items-center justify-between border-b border-slate-100 dark:border-slate-700 pb-3">
               <h3 className="text-base font-extrabold text-slate-900 dark:text-slate-100 flex items-center gap-2">
                 <Wallet className="w-5 h-5 text-blue-500" />
@@ -1648,8 +1648,8 @@ export const FundsView: React.FC<FundsViewProps> = ({
 
       {/* Add / Edit List Modal */}
       {isListModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-2 sm:p-4 bg-slate-900/60 backdrop-blur-sm animate-in fade-in duration-200 dir-rtl">
-          <div className="bg-white dark:bg-slate-800 rounded-3xl w-full max-w-xl sm:max-w-2xl p-6 shadow-2xl border border-slate-200 dark:border-slate-700 space-y-4">
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-1.5 sm:p-4 bg-slate-900/60 backdrop-blur-sm animate-in fade-in duration-200 dir-rtl">
+          <div className="bg-white dark:bg-slate-800 rounded-2xl sm:rounded-3xl w-full max-w-xl sm:max-w-2xl p-4 sm:p-6 shadow-2xl border border-slate-200 dark:border-slate-700 space-y-3 sm:space-y-4 max-h-[95dvh] overflow-y-auto overflow-x-hidden">
             <div className="flex items-center justify-between border-b border-slate-100 dark:border-slate-700 pb-3">
               <h3 className="text-base font-extrabold text-slate-900 dark:text-slate-100 flex items-center gap-2">
                 <FolderKanban className="w-5 h-5 text-amber-500" />
@@ -1772,8 +1772,8 @@ export const FundsView: React.FC<FundsViewProps> = ({
       )}
       {/* Edit Transaction Modal */}
       {editingTx && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-2 sm:p-4 bg-slate-900/60 backdrop-blur-sm animate-in fade-in duration-200 dir-rtl">
-          <div className="bg-white dark:bg-slate-800 rounded-3xl w-full max-w-xl sm:max-w-2xl p-6 shadow-2xl border border-slate-200 dark:border-slate-700 space-y-4">
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-1.5 sm:p-4 bg-slate-900/60 backdrop-blur-sm animate-in fade-in duration-200 dir-rtl">
+          <div className="bg-white dark:bg-slate-800 rounded-2xl sm:rounded-3xl w-full max-w-xl sm:max-w-2xl p-4 sm:p-6 shadow-2xl border border-slate-200 dark:border-slate-700 space-y-3 sm:space-y-4 max-h-[95dvh] overflow-y-auto overflow-x-hidden">
             <div className="flex items-center justify-between border-b border-slate-100 dark:border-slate-700 pb-3">
               <h3 className="text-base font-extrabold text-slate-900 dark:text-slate-100 flex items-center gap-2">
                 <Edit2 className="w-5 h-5 text-blue-500" />

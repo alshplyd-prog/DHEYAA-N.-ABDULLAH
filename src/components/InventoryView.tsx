@@ -256,8 +256,8 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
 
       {/* Add / Edit Inventory Modal */}
       {isAddModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-sm animate-in fade-in">
-          <div className="bg-white dark:bg-slate-800 rounded-3xl w-full max-w-md p-6 shadow-2xl border border-slate-200 dark:border-slate-700 space-y-4">
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-2 sm:p-4 bg-slate-900/60 backdrop-blur-sm animate-in fade-in">
+          <div className="bg-white dark:bg-slate-800 rounded-2xl sm:rounded-3xl w-full max-w-md p-4 sm:p-6 shadow-2xl border border-slate-200 dark:border-slate-700 space-y-3 sm:space-y-4 max-h-[95dvh] overflow-y-auto overflow-x-hidden">
             <div className="flex items-center justify-between border-b border-slate-100 dark:border-slate-700 pb-3">
               <h3 className="font-bold text-slate-900 dark:text-slate-100 text-base">
                 {editingItem

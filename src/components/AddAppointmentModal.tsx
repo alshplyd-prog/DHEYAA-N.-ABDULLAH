@@ -173,9 +173,9 @@ export const AddAppointmentModal: React.FC<AddAppointmentModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-2 sm:p-4 bg-slate-900/80 backdrop-blur-xs animate-in fade-in duration-200 dir-rtl">
+    <div className="fixed inset-0 z-50 flex items-center justify-center p-0 sm:p-4 bg-slate-900/80 backdrop-blur-xs animate-in fade-in duration-200 dir-rtl">
       <div
-        className="bg-white dark:bg-slate-800 rounded-2xl sm:rounded-3xl w-full max-w-md shadow-2xl border border-slate-200 dark:border-slate-700 overflow-hidden flex flex-col max-h-[96vh] text-right"
+        className="bg-white dark:bg-slate-800 rounded-none sm:rounded-3xl w-full h-[100dvh] sm:h-auto max-w-full sm:max-w-md shadow-2xl border-0 sm:border border-slate-200 dark:border-slate-700 overflow-hidden flex flex-col max-h-[100dvh] sm:max-h-[96vh] text-right"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Compact Header */}
@@ -422,11 +422,11 @@ export const AddAppointmentModal: React.FC<AddAppointmentModalProps> = ({
       {/* Pop-up Modal for Circular Clock (تظهر عند الضغط على الساعة حتى لا تطول القائمة) */}
       {showClockPicker && (
         <div
-          className="fixed inset-0 z-60 flex items-center justify-center p-3 bg-black/60 backdrop-blur-xs animate-in fade-in zoom-in-95 duration-150"
+          className="fixed inset-0 z-60 flex items-center justify-center p-2 sm:p-3 bg-black/60 backdrop-blur-xs animate-in fade-in zoom-in-95 duration-150"
           onClick={() => setShowClockPicker(false)}
         >
           <div
-            className="bg-white dark:bg-slate-900 rounded-3xl p-4 shadow-2xl border border-slate-200 dark:border-slate-800 max-w-sm w-full space-y-3 relative"
+            className="bg-white dark:bg-slate-900 rounded-2xl sm:rounded-3xl p-3 sm:p-4 shadow-2xl border border-slate-200 dark:border-slate-800 max-w-sm w-full space-y-3 relative max-h-[94dvh] overflow-y-auto"
             onClick={(e) => e.stopPropagation()}
           >
             {/* Modal Header */}

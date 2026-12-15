@@ -842,9 +842,9 @@ export const RepReceiptModal: React.FC<RepReceiptModalProps> = ({
     : 'وصل تسديدات';
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-slate-900/85 backdrop-blur-md animate-in fade-in duration-200 dir-rtl">
+    <div className="fixed inset-0 z-50 flex items-center justify-center p-0 sm:p-4 bg-slate-900/85 backdrop-blur-md animate-in fade-in duration-200 dir-rtl">
       <div
-        className="bg-white dark:bg-slate-900 rounded-3xl w-full max-w-sm sm:max-w-md shadow-2xl border border-slate-200 dark:border-slate-800 overflow-hidden flex flex-col max-h-[94vh]"
+        className="bg-white dark:bg-slate-900 rounded-none sm:rounded-3xl w-full h-[100dvh] sm:h-auto max-w-full sm:max-w-md shadow-2xl border-0 sm:border border-slate-200 dark:border-slate-800 overflow-hidden flex flex-col max-h-[100dvh] sm:max-h-[94vh]"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Modal Header */}

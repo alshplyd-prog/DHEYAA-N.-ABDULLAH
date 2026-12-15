@@ -346,14 +346,14 @@ const ContractCardInner: React.FC<ContractCardProps> = ({
 
       {showMoveModal && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-xs animate-fadeIn"
+          className="fixed inset-0 z-50 flex items-center justify-center p-2 sm:p-4 bg-black/60 backdrop-blur-xs animate-fadeIn"
           onClick={(e) => {
             e.stopPropagation();
             setShowMoveModal(false);
           }}
         >
           <div
-            className="bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-2xl w-full max-w-sm p-5 shadow-2xl space-y-4 dir-rtl text-right animate-scaleUp"
+            className="bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-2xl w-full max-w-sm p-4 sm:p-5 shadow-2xl space-y-3 sm:space-y-4 dir-rtl text-right animate-scaleUp max-h-[94dvh] overflow-y-auto"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-center justify-between pb-3 border-b border-slate-100 dark:border-slate-700/60">

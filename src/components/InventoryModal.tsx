@@ -116,8 +116,8 @@ export const InventoryModal: React.FC<InventoryModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-2 sm:p-4 bg-slate-900/70 backdrop-blur-md animate-in fade-in duration-200 dir-rtl">
-      <div className="bg-white dark:bg-slate-800 rounded-3xl w-full max-w-5xl lg:max-w-6xl max-h-[94vh] shadow-2xl border-2 border-slate-300 dark:border-slate-700 overflow-hidden flex flex-col">
+    <div className="fixed inset-0 z-50 flex items-center justify-center p-0 sm:p-4 bg-slate-900/70 backdrop-blur-md animate-in fade-in duration-200 dir-rtl">
+      <div className="bg-white dark:bg-slate-800 rounded-none sm:rounded-3xl w-full h-[100dvh] sm:h-auto max-w-full sm:max-w-5xl lg:max-w-6xl max-h-[100dvh] sm:max-h-[94vh] shadow-2xl border-0 sm:border-2 border-slate-300 dark:border-slate-700 overflow-hidden flex flex-col">
         {/* Header */}
         <div className="flex items-center justify-between px-5 py-3.5 border-b-2 border-slate-200 dark:border-slate-700 bg-slate-100 dark:bg-slate-900">
           <div className="flex items-center gap-3">
@@ -273,8 +273,8 @@ export const InventoryModal: React.FC<InventoryModalProps> = ({
 
       {/* Add/Edit Sub-Modal */}
       {isFormOpen && (
-        <div className="fixed inset-0 z-60 flex items-center justify-center p-4 bg-slate-900/80 backdrop-blur-sm">
-          <div className="bg-white dark:bg-slate-800 rounded-2xl w-full max-w-sm p-5 border-2 border-slate-300 dark:border-slate-700 shadow-2xl space-y-4">
+        <div className="fixed inset-0 z-60 flex items-center justify-center p-2 sm:p-4 bg-slate-900/80 backdrop-blur-sm">
+          <div className="bg-white dark:bg-slate-800 rounded-2xl w-full max-w-sm p-4 sm:p-5 border-2 border-slate-300 dark:border-slate-700 shadow-2xl space-y-4 max-h-[94dvh] overflow-y-auto">
             <div className="flex items-center justify-between border-b border-slate-200 dark:border-slate-700 pb-2">
               <h3 className="font-extrabold text-slate-900 dark:text-slate-100 text-sm">
                 {editingItem ? (isAr ? 'تعديل المادة' : 'Edit Item') : (isAr ? 'إضافة مادة للمخزن' : 'Add Stock Item')}

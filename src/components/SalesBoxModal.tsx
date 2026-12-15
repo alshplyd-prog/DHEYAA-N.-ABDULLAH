@@ -33,7 +33,7 @@ export const SalesBoxModal: React.FC<SalesBoxModalProps> = ({
       onClick={onClose}
     >
       <div
-        className="bg-white dark:bg-slate-900 w-full h-full max-w-full max-h-full shadow-2xl border-0 overflow-hidden flex flex-col"
+        className="bg-white dark:bg-slate-900 w-full h-[100dvh] max-w-full max-h-[100dvh] shadow-2xl border-0 overflow-hidden flex flex-col"
         onClick={(e) => e.stopPropagation()}
       >
         <SalesBox

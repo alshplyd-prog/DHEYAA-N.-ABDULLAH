@@ -189,11 +189,11 @@ export const AppointmentsBoxModal: React.FC<AppointmentsBoxModalProps> = ({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center p-1 sm:p-4 bg-slate-900/80 backdrop-blur-xs animate-in fade-in duration-150 dir-rtl"
+      className="fixed inset-0 z-50 flex items-center justify-center p-0 sm:p-4 bg-slate-900/80 backdrop-blur-xs animate-in fade-in duration-150 dir-rtl"
       onClick={onClose}
     >
       <div
-        className="w-full max-w-5xl lg:max-w-6xl xl:max-w-7xl bg-white dark:bg-slate-900 rounded-3xl shadow-2xl border border-slate-200 dark:border-slate-800 overflow-hidden flex flex-col max-h-[96vh] animate-in zoom-in-95 duration-150 text-right"
+        className="w-full h-[100dvh] sm:h-auto max-w-full sm:max-w-5xl lg:max-w-6xl xl:max-w-7xl bg-white dark:bg-slate-900 rounded-none sm:rounded-3xl shadow-2xl border-0 sm:border border-slate-200 dark:border-slate-800 overflow-hidden flex flex-col max-h-[100dvh] sm:max-h-[96vh] animate-in zoom-in-95 duration-150 text-right"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Filter and Search Bar at the very top */}
