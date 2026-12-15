@@ -1280,34 +1280,33 @@ export function buildReceiptHtml(invoiceData: any): string {
   * { box-sizing: border-box; }
   body {
     margin: 0;
-    padding: 6px 4px;
+    padding: 1mm 1.5mm 0 1.5mm;
     font-family: system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
     text-align: center;
     direction: rtl;
-    width: 57mm;
-    max-width: 57mm;
-    font-size: 18px;
+    width: 54mm;
+    max-width: 54mm;
+    font-size: 9.5px;
     font-weight: 800;
     color: #000000;
     background: #ffffff;
-    line-height: 1.4;
+    line-height: 1.3;
   }
   .title {
-    font-size: 26px;
+    font-size: 13px;
     font-weight: 900;
-    margin-bottom: 10px;
+    margin-bottom: 4px;
     color: #000000;
     text-align: center;
-    letter-spacing: 0.5px;
   }
   table {
     width: 100%;
     border-collapse: collapse;
-    margin-bottom: 8px;
+    margin-bottom: 3px;
   }
   td {
-    padding: 5px 2px;
-    font-size: 18px;
+    padding: 1.5px 1px;
+    font-size: 9.5px;
     font-weight: 800;
     vertical-align: top;
     color: #000000;
@@ -1324,28 +1323,28 @@ export function buildReceiptHtml(invoiceData: any): string {
     word-break: break-word;
   }
   .highlight-remaining td {
-    font-size: 22px !important;
+    font-size: 11.5px !important;
     font-weight: 900 !important;
   }
   .highlight-words td {
-    font-size: 20px !important;
+    font-size: 9.5px !important;
     font-weight: 900 !important;
   }
   .line {
     text-align: center;
-    font-size: 18px;
+    font-size: 8.5px;
     font-weight: 900;
-    margin: 8px 0;
-    letter-spacing: -1px;
+    margin: 3px 0;
+    letter-spacing: -0.5px;
     color: #000000;
   }
   .footer {
     display: flex;
     justify-content: space-between;
     align-items: center;
-    font-size: 15px;
+    font-size: 8.5px;
     font-weight: 800;
-    margin-top: 6px;
+    margin-top: 3px;
     color: #000000;
   }
 </style>
@@ -1955,77 +1954,77 @@ export function openThermalPrintWindow(receiptData: ThermalReceiptData) {
   const isTemplate2 = receiptData.template === 'template_2';
 
   const htmlContent = isTemplate2 ? `
-    <div style="width: 100%; max-width: 54mm; margin: 0 auto; text-align: center; font-family: system-ui, -apple-system, 'Noto Sans Arabic', Tahoma, sans-serif; font-size: 12px; font-weight: bold; color: #000; background: #fff; padding: 1mm 1.5mm 0 1.5mm; box-sizing: border-box;" dir="rtl" lang="ar">
-      <div style="font-size: 16px; font-weight: 900; margin-bottom: 3px; padding-bottom: 3px; border-bottom: 1.5px solid #000; color: #000;">الكرار للموبايل</div>
-      <table style="width: 100%; table-layout: fixed; border-collapse: collapse; border: 1.5px solid #000; font-size: 12px; font-weight: bold; margin: 2px 0; color: #000;">
+    <div style="width: 100%; max-width: 54mm; margin: 0 auto; text-align: center; font-family: system-ui, -apple-system, 'Noto Sans Arabic', Tahoma, sans-serif; font-size: 9px; font-weight: bold; color: #000; background: #fff; padding: 1mm 1.5mm 0 1.5mm; box-sizing: border-box;" dir="rtl" lang="ar">
+      <div style="font-size: 13.5px; font-weight: 900; margin-bottom: 2px; padding-bottom: 2px; border-bottom: 1.5px solid #000; color: #000;">الكرار للموبايل</div>
+      <table style="width: 100%; table-layout: fixed; border-collapse: collapse; border: 1.5px solid #000; font-size: 9.5px; font-weight: bold; margin: 2px 0; color: #000;">
         <tbody>
-          <tr><td style="width: 42%; background: #f1f5f9; border-left: 1.5px solid #000; text-align: right; padding: 2px 3px; white-space: nowrap;">الزبون</td><td style="width: 58%; text-align: left; padding: 2px 3px; direction: ltr; font-size: 13.5px; font-weight: 900; word-break: break-word;">${receiptData.customerName || ''}</td></tr>
+          <tr><td style="width: 42%; background: #f1f5f9; border-left: 1.5px solid #000; text-align: right; padding: 1.5px 3px; white-space: nowrap;">الزبون</td><td style="width: 58%; text-align: left; padding: 1.5px 3px; direction: ltr; font-size: 11px; font-weight: 900; word-break: break-word;">${receiptData.customerName || ''}</td></tr>
         </tbody>
       </table>
 
       ${(receiptData.isDuplicate || receiptData.warningNote) ? `
-      <div style="border: 2px solid #000; border-radius: 5px; padding: 4px; margin: 2px 0; background: #ffffff; text-align: center; color: #000;">
-        <div style="font-size: 12.5px; font-weight: 900; margin-bottom: 2px;">⚠️ تنبية هام ⚠️</div>
-        <div style="font-size: 11px; font-weight: 800; line-height: 1.3;">${receiptData.warningNote || DEFAULT_DUPLICATE_RECEIPT_WARNING}</div>
+      <div style="border: 1.5px solid #000; border-radius: 4px; padding: 3px; margin: 2px 0; background: #ffffff; text-align: center; color: #000;">
+        <div style="font-size: 9.5px; font-weight: 900; margin-bottom: 1px;">⚠️ تنبية هام ⚠️</div>
+        <div style="font-size: 8px; font-weight: 800; line-height: 1.25;">${receiptData.warningNote || DEFAULT_DUPLICATE_RECEIPT_WARNING}</div>
       </div>
       ` : ''}
 
-      <table style="width: 100%; table-layout: fixed; border-collapse: collapse; border: 1.5px solid #000; font-size: 12px; font-weight: bold; margin: 2px 0; color: #000;">
+      <table style="width: 100%; table-layout: fixed; border-collapse: collapse; border: 1.5px solid #000; font-size: 9px; font-weight: bold; margin: 2px 0; color: #000;">
         <tbody>
-          <tr style="border-bottom: 1.5px solid #000;"><td style="width: 42%; background: #f1f5f9; border-left: 1.5px solid #000; text-align: right; padding: 2px 3px; white-space: nowrap;">المبلغ الكلي</td><td style="width: 58%; text-align: left; padding: 2px 3px; direction: ltr; font-weight: 900; white-space: nowrap;">${Number(receiptData.totalPrice || 0).toLocaleString('en-US')} د.ع</td></tr>
-          <tr style="border-bottom: 1.5px solid #000;"><td style="width: 42%; background: #f1f5f9; border-left: 1.5px solid #000; text-align: right; padding: 2px 3px; white-space: nowrap;">المبلغ الواصل</td><td style="width: 58%; text-align: left; padding: 2px 3px; direction: ltr; font-weight: 900; white-space: nowrap;">${Number(receiptData.totalPaid || 0).toLocaleString('en-US')} د.ع</td></tr>
-          <tr style="border-bottom: 1.5px solid #000; background: #e2e8f0;"><td style="width: 42%; border-left: 1.5px solid #000; text-align: right; padding: 2px 3px; white-space: nowrap; font-size: 12px; font-weight: 900;">المبلغ المتبقي</td><td style="width: 58%; text-align: left; padding: 2px 3px; direction: ltr; font-size: 13.5px; font-weight: 900; white-space: nowrap;">${Number(receiptData.remainingBalance || 0).toLocaleString('en-US')} د.ع</td></tr>
-          <tr style="border: 1.5px solid #000; background: #f8fafc;"><td style="width: 42%; border-left: 1.5px solid #000; text-align: right; padding: 3px 3px; white-space: nowrap; font-size: 12px; font-weight: 900;">المبلغ المدفوع</td><td style="width: 58%; text-align: left; padding: 3px 3px; direction: ltr; font-size: 15px; font-weight: 900; color: #047857; white-space: nowrap;">${Number(receiptData.paidAmount || 0).toLocaleString('en-US')} د.ع</td></tr>
+          <tr style="border-bottom: 1.5px solid #000;"><td style="width: 42%; background: #f1f5f9; border-left: 1.5px solid #000; text-align: right; padding: 1.5px 3px; white-space: nowrap; font-size: 8.5px;">المبلغ الكلي</td><td style="width: 58%; text-align: left; padding: 1.5px 3px; direction: ltr; font-weight: 900; font-size: 9px; white-space: nowrap;">${Number(receiptData.totalPrice || 0).toLocaleString('en-US')} د.ع</td></tr>
+          <tr style="border-bottom: 1.5px solid #000;"><td style="width: 42%; background: #f1f5f9; border-left: 1.5px solid #000; text-align: right; padding: 1.5px 3px; white-space: nowrap; font-size: 8.5px;">المبلغ الواصل</td><td style="width: 58%; text-align: left; padding: 1.5px 3px; direction: ltr; font-weight: 900; font-size: 9px; white-space: nowrap;">${Number(receiptData.totalPaid || 0).toLocaleString('en-US')} د.ع</td></tr>
+          <tr style="border-bottom: 1.5px solid #000; background: #e2e8f0;"><td style="width: 42%; border-left: 1.5px solid #000; text-align: right; padding: 1.5px 3px; white-space: nowrap; font-size: 9.5px; font-weight: 900;">المبلغ المتبقي</td><td style="width: 58%; text-align: left; padding: 1.5px 3px; direction: ltr; font-size: 11px; font-weight: 900; white-space: nowrap;">${Number(receiptData.remainingBalance || 0).toLocaleString('en-US')} د.ع</td></tr>
+          <tr style="border: 1.5px solid #000; background: #f8fafc;"><td style="width: 42%; border-left: 1.5px solid #000; text-align: right; padding: 2px 3px; white-space: nowrap; font-size: 9.5px; font-weight: 900;">المبلغ المدفوع</td><td style="width: 58%; text-align: left; padding: 2px 3px; direction: ltr; font-size: 12px; font-weight: 900; color: #047857; white-space: nowrap;">${Number(receiptData.paidAmount || 0).toLocaleString('en-US')} د.ع</td></tr>
         </tbody>
       </table>
 
-      <table style="width: 100%; table-layout: fixed; border-collapse: collapse; border: 1.5px solid #000; font-size: 11.5px; font-weight: bold; margin: 2px 0; color: #000;">
+      <table style="width: 100%; table-layout: fixed; border-collapse: collapse; border: 1.5px solid #000; font-size: 9px; font-weight: bold; margin: 2px 0; color: #000;">
         <tbody>
-          <tr style="border-bottom: 1.5px solid #000;"><td style="width: 42%; background: #f1f5f9; border-left: 1.5px solid #000; text-align: right; padding: 2px 3px; white-space: nowrap;">المبلغ كتابة</td><td style="width: 58%; text-align: left; padding: 2px 3px; direction: ltr; font-size: 11.5px; font-weight: 900; word-break: break-word;">${amountInWordsText || 'صفر دينار'}</td></tr>
-          <tr style="border-bottom: 1.5px solid #000;"><td style="width: 42%; background: #f1f5f9; border-left: 1.5px solid #000; text-align: right; padding: 2px 3px; white-space: nowrap;">تاريخ الدفع</td><td style="width: 58%; text-align: left; padding: 2px 3px; direction: ltr; white-space: nowrap;">${receiptData.dateStr || ''}</td></tr>
-          <tr><td style="width: 42%; background: #f1f5f9; border-left: 1.5px solid #000; text-align: right; padding: 2px 3px; white-space: nowrap;">الوقت</td><td style="width: 58%; text-align: left; padding: 2px 3px; direction: ltr; white-space: nowrap;">${receiptData.timeStr || ''}</td></tr>
+          <tr style="border-bottom: 1.5px solid #000;"><td style="width: 42%; background: #f1f5f9; border-left: 1.5px solid #000; text-align: right; padding: 1.5px 3px; white-space: nowrap; font-size: 8.5px;">المبلغ كتابة</td><td style="width: 58%; text-align: left; padding: 1.5px 3px; direction: ltr; font-size: 9px; font-weight: 900; word-break: break-word;">${amountInWordsText || 'صفر دينار'}</td></tr>
+          <tr style="border-bottom: 1.5px solid #000;"><td style="width: 42%; background: #f1f5f9; border-left: 1.5px solid #000; text-align: right; padding: 1.5px 3px; white-space: nowrap; font-size: 8.5px;">تاريخ الدفع</td><td style="width: 58%; text-align: left; padding: 1.5px 3px; direction: ltr; font-size: 9px; white-space: nowrap;">${receiptData.dateStr || ''}</td></tr>
+          <tr><td style="width: 42%; background: #f1f5f9; border-left: 1.5px solid #000; text-align: right; padding: 1.5px 3px; white-space: nowrap; font-size: 8.5px;">الوقت</td><td style="width: 58%; text-align: left; padding: 1.5px 3px; direction: ltr; font-size: 9px; white-space: nowrap;">${receiptData.timeStr || ''}</td></tr>
         </tbody>
       </table>
-      <div style="text-align: center; font-size: 11px; font-weight: bold; margin: 2px 0; color: #000;">شكراً لتعاملكم معنا</div>
+      <div style="text-align: center; font-size: 8px; font-weight: bold; margin: 2px 0; color: #000;">شكراً لتعاملكم معنا</div>
     </div>
   ` : `
-    <div style="width: 100%; max-width: 54mm; margin: 0 auto; text-align: center; font-family: system-ui, -apple-system, 'Noto Sans Arabic', Tahoma, sans-serif; font-size: 12px; font-weight: bold; color: #000; background: #fff; padding: 1mm 1.5mm 0 1.5mm; box-sizing: border-box;" dir="rtl" lang="ar">
-      ${hasCustomTitle ? `<div style="font-size: 15.5px; font-weight: 900; margin-bottom: 3px; color: #000;">${receiptData.shopTitle}</div>` : ''}
-      <table style="width: 100%; border-collapse: collapse; font-size: 12px; font-weight: bold; margin: 1px 0; color: #000;">
+    <div style="width: 100%; max-width: 54mm; margin: 0 auto; text-align: center; font-family: system-ui, -apple-system, 'Noto Sans Arabic', Tahoma, sans-serif; font-size: 9.5px; font-weight: bold; color: #000; background: #fff; padding: 1mm 1.5mm 0 1.5mm; box-sizing: border-box;" dir="rtl" lang="ar">
+      ${hasCustomTitle ? `<div style="font-size: 13px; font-weight: 900; margin-bottom: 2px; color: #000;">${receiptData.shopTitle}</div>` : ''}
+      <table style="width: 100%; border-collapse: collapse; font-size: 9.5px; font-weight: bold; margin: 1px 0; color: #000;">
         <tbody>
-          ${receiptData.receiptNo ? `<tr><td style="text-align: right; padding: 1.5px 2px 1.5px 1px; white-space: nowrap; font-size: 12px;">رقم الوصل</td><td style="text-align: left; padding: 1.5px 1px; direction: ltr; font-size: 12px; font-weight: 900; white-space: nowrap;">${receiptData.receiptNo}</td></tr>` : ''}
-          <tr style="border-bottom: 1px dashed #94a3b8;"><td style="text-align: right; padding: 2px 2px 2px 1px; white-space: nowrap; font-size: 13.5px; font-weight: 900;">الزبون</td><td style="text-align: left; padding: 2px 1px; direction: ltr; font-size: 14px; font-weight: 900; word-break: break-word;">${receiptData.customerName || ''}</td></tr>
+          ${receiptData.receiptNo ? `<tr><td style="text-align: right; padding: 1px 2px 1px 1px; white-space: nowrap; font-size: 9.5px;">رقم الوصل</td><td style="text-align: left; padding: 1px 1px; direction: ltr; font-size: 9.5px; font-weight: 900; white-space: nowrap;">${receiptData.receiptNo}</td></tr>` : ''}
+          <tr style="border-bottom: 1px dashed #94a3b8;"><td style="text-align: right; padding: 1.5px 2px 1.5px 1px; white-space: nowrap; font-size: 11.5px; font-weight: 900;">الزبون</td><td style="text-align: left; padding: 1.5px 1px; direction: ltr; font-size: 12px; font-weight: 900; word-break: break-word;">${receiptData.customerName || ''}</td></tr>
           ${(receiptData.isDuplicate || receiptData.warningNote) ? `
           <tr>
-            <td colspan="2" style="padding: 3px 0;">
-              <div style="border: 2px solid #000; border-radius: 6px; padding: 4px; margin: 2px 0; background: #ffffff; text-align: center; color: #000;">
-                <div style="font-size: 12.5px; font-weight: 900; margin-bottom: 2px;">⚠️ تنبية هام ⚠️</div>
-                <div style="font-size: 11px; font-weight: 800; line-height: 1.3;">${receiptData.warningNote || DEFAULT_DUPLICATE_RECEIPT_WARNING}</div>
+            <td colspan="2" style="padding: 2px 0;">
+              <div style="border: 1.5px solid #000; border-radius: 5px; padding: 3px; margin: 1.5px 0; background: #ffffff; text-align: center; color: #000;">
+                <div style="font-size: 10px; font-weight: 900; margin-bottom: 1px;">⚠️ تنبية هام ⚠️</div>
+                <div style="font-size: 8.5px; font-weight: 800; line-height: 1.25;">${receiptData.warningNote || DEFAULT_DUPLICATE_RECEIPT_WARNING}</div>
               </div>
             </td>
           </tr>
           ` : ''}
-          <tr><td style="text-align: right; padding: 1.5px 2px 1.5px 1px; white-space: nowrap; font-size: 12px;">المادة المباعة</td><td style="text-align: left; padding: 1.5px 1px; direction: ltr; font-size: 12px; word-break: break-word;">${receiptData.itemName || ''}</td></tr>
-          <tr><td style="text-align: right; padding: 1.5px 2px 1.5px 1px; white-space: nowrap; font-size: 12px;">المبلغ الكلي</td><td style="text-align: left; padding: 1.5px 1px; direction: ltr; font-size: 12px; font-weight: 900; white-space: nowrap;">${Number(receiptData.totalPrice || 0).toLocaleString('en-US')} د.ع</td></tr>
-          <tr><td style="text-align: right; padding: 1.5px 2px 1.5px 1px; white-space: nowrap; font-size: 12px;">المبلغ الواصل</td><td style="text-align: left; padding: 1.5px 1px; direction: ltr; font-size: 12px; font-weight: 900; white-space: nowrap;">${Number(receiptData.totalPaid || 0).toLocaleString('en-US')} د.ع</td></tr>
-          <tr style="border-bottom: 1.5px dashed #475569; background: #f8fafc;"><td style="text-align: right; padding: 2px 2px 2px 1px; white-space: nowrap; font-size: 13px; font-weight: 900;">المبلغ المتبقي</td><td style="text-align: left; padding: 2px 1px; direction: ltr; font-size: 14px; font-weight: 900; white-space: nowrap;">${Number(receiptData.remainingBalance || 0).toLocaleString('en-US')} د.ع</td></tr>
+          <tr><td style="text-align: right; padding: 1px 2px 1px 1px; white-space: nowrap; font-size: 9.5px;">المادة المباعة</td><td style="text-align: left; padding: 1px 1px; direction: ltr; font-size: 9.5px; word-break: break-word;">${receiptData.itemName || ''}</td></tr>
+          <tr><td style="text-align: right; padding: 1px 2px 1px 1px; white-space: nowrap; font-size: 9.5px;">المبلغ الكلي</td><td style="text-align: left; padding: 1px 1px; direction: ltr; font-size: 9.5px; font-weight: 900; white-space: nowrap;">${Number(receiptData.totalPrice || 0).toLocaleString('en-US')} د.ع</td></tr>
+          <tr><td style="text-align: right; padding: 1px 2px 1px 1px; white-space: nowrap; font-size: 9.5px;">المبلغ الواصل</td><td style="text-align: left; padding: 1px 1px; direction: ltr; font-size: 9.5px; font-weight: 900; white-space: nowrap;">${Number(receiptData.totalPaid || 0).toLocaleString('en-US')} د.ع</td></tr>
+          <tr style="border-bottom: 1.5px dashed #475569; background: #f8fafc;"><td style="text-align: right; padding: 1.5px 2px 1.5px 1px; white-space: nowrap; font-size: 11px; font-weight: 900;">المبلغ المتبقي</td><td style="text-align: left; padding: 1.5px 1px; direction: ltr; font-size: 12px; font-weight: 900; white-space: nowrap;">${Number(receiptData.remainingBalance || 0).toLocaleString('en-US')} د.ع</td></tr>
           
           <!-- مستطيل بارز على المبلغ المدفوع -->
           <tr>
-            <td colspan="2" style="padding: 3px 0;">
-              <div style="border: 1.5px solid #000; border-radius: 6px; padding: 3px 6px; background: #f8fafc; display: flex; justify-content: space-between; align-items: center; gap: 4px; box-sizing: border-box;">
-                <span style="font-size: 12.5px; font-weight: 900; color: #000; white-space: nowrap;">المبلغ المدفوع:</span>
-                <span style="font-size: 16px; font-weight: 900; color: #047857; direction: ltr; white-space: nowrap;">${Number(receiptData.paidAmount || 0).toLocaleString('en-US')} د.ع</span>
+            <td colspan="2" style="padding: 2px 0;">
+              <div style="border: 1.5px solid #000; border-radius: 5px; padding: 2px 5px; background: #f8fafc; display: flex; justify-content: space-between; align-items: center; gap: 4px; box-sizing: border-box;">
+                <span style="font-size: 10px; font-weight: 900; color: #000; white-space: nowrap;">المبلغ المدفوع:</span>
+                <span style="font-size: 13.5px; font-weight: 900; color: #047857; direction: ltr; white-space: nowrap;">${Number(receiptData.paidAmount || 0).toLocaleString('en-US')} د.ع</span>
               </div>
             </td>
           </tr>
 
-          <tr style="background: #f8fafc;"><td style="text-align: right; padding: 2px 2px 2px 1px; white-space: nowrap; font-size: 12.5px; font-weight: 900;">المبلغ كتابة</td><td style="text-align: left; padding: 2px 1px; font-size: 12px; font-weight: 900; direction: ltr; word-break: break-word;">${amountInWordsText || 'صفر دينار'}</td></tr>
-          <tr><td style="text-align: right; padding: 1.5px 2px 1.5px 1px; white-space: nowrap; font-size: 11.5px;">تاريخ الدفع</td><td style="text-align: left; padding: 1.5px 1px; direction: ltr; font-size: 11.5px; white-space: nowrap;">${receiptData.dateStr || ''}</td></tr>
-          <tr><td style="text-align: right; padding: 1.5px 2px 1.5px 1px; white-space: nowrap; font-size: 11.5px;">الوقت</td><td style="text-align: left; padding: 1.5px 1px; direction: ltr; font-size: 11.5px; white-space: nowrap;">${receiptData.timeStr || ''}</td></tr>
+          <tr style="background: #f8fafc;"><td style="text-align: right; padding: 1.5px 2px 1.5px 1px; white-space: nowrap; font-size: 10px; font-weight: 900;">المبلغ كتابة</td><td style="text-align: left; padding: 1.5px 1px; font-size: 9.5px; font-weight: 900; direction: ltr; word-break: break-word;">${amountInWordsText || 'صفر دينار'}</td></tr>
+          <tr><td style="text-align: right; padding: 1px 2px 1px 1px; white-space: nowrap; font-size: 9px;">تاريخ الدفع</td><td style="text-align: left; padding: 1px 1px; direction: ltr; font-size: 9px; white-space: nowrap;">${receiptData.dateStr || ''}</td></tr>
+          <tr><td style="text-align: right; padding: 1px 2px 1px 1px; white-space: nowrap; font-size: 9px;">الوقت</td><td style="text-align: left; padding: 1px 1px; direction: ltr; font-size: 9px; white-space: nowrap;">${receiptData.timeStr || ''}</td></tr>
         </tbody>
       </table>
-      <div style="text-align: center; font-size: 11.5px; font-weight: 900; margin: 2px 0; letter-spacing: -0.5px; color: #000;">====================</div>
+      <div style="text-align: center; font-size: 8.5px; font-weight: 900; margin: 2px 0; letter-spacing: -0.5px; color: #000;">====================</div>
     </div>
   `;
 
