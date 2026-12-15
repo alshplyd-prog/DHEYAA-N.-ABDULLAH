@@ -3112,17 +3112,34 @@ export function silentIframePrint(htmlContent: string, title: string = 'وصل �
       rootEl.innerHTML = bodyInnerHtml;
       document.body.appendChild(rootEl);
 
-      activeSilentPrintCleanupTimer = setTimeout(() => cleanupRootForSeq(currentSeq), 45000);
+      activeSilentPrintCleanupTimer = setTimeout(() => cleanupRootForSeq(currentSeq), 60000);
       activeAfterPrintHandler = () => {
-        setTimeout(() => cleanupRootForSeq(currentSeq), 300);
+        setTimeout(() => cleanupRootForSeq(currentSeq), 15000);
       };
       window.addEventListener('afterprint', activeAfterPrintHandler, { once: true });
     };
 
+    const androidBridge = (window as any).AndroidPrinter || (window as any).AndroidInterface || (window as any).Android;
+    if (androidBridge && typeof androidBridge.printHtmlDocument === 'function') {
+      const standaloneHtml = isThermalPrint
+        ? `<!DOCTYPE html><html dir="rtl" lang="ar"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><title>${title}</title><style>@page{size:${safePaperWidthMm}mm auto;margin:0;}*{box-sizing:border-box;}html,body{width:${safePaperWidthMm}mm;max-width:${safePaperWidthMm}mm;margin:0 auto;padding:1mm 1mm 10mm 1mm;background:#ffffff;color:#000000;font-family:system-ui,-apple-system,'Noto Sans Arabic',Tahoma,sans-serif;direction:rtl;text-align:right;writing-mode:horizontal-tb;}</style></head><body>${htmlContent}</body></html>`
+        : (/<\s*html[\s>]/i.test(htmlContent)
+            ? htmlContent
+            : `<!DOCTYPE html><html dir="rtl" lang="ar"><head><meta charset="utf-8"><title>${title}</title></head><body>${htmlContent}</body></html>`);
+      activeSilentPrintTriggerTimer = setTimeout(() => {
+        if (currentSeq !== activeSilentPrintSeq) return;
+        try {
+          androidBridge.printHtmlDocument(standaloneHtml, title);
+        } catch (e) {
+          console.warn('androidBridge.printHtmlDocument error:', e);
+        }
+      }, 40);
+      return true;
+    }
+
     mountMainDocumentPrintRoot();
 
     // Native Android PrintManager prints main WebView via isolated @media print root
-    const androidBridge = (window as any).AndroidPrinter || (window as any).AndroidInterface || (window as any).Android;
     if (androidBridge && typeof androidBridge.printSystemDocument === 'function') {
       activeSilentPrintTriggerTimer = setTimeout(() => {
         if (currentSeq !== activeSilentPrintSeq) return;
@@ -3131,7 +3148,7 @@ export function silentIframePrint(htmlContent: string, title: string = 'وصل �
         } catch (e) {
           console.warn('androidBridge.printSystemDocument error:', e);
         }
-      }, 80);
+      }, 150);
       return true;
     }
 
@@ -3144,7 +3161,7 @@ export function silentIframePrint(htmlContent: string, title: string = 'وصل �
       } catch (printErr) {
         console.warn('window.print() exception:', printErr);
       }
-    }, 100);
+    }, 150);
     return true;
   } catch (err) {
     console.warn('silentIframePrint fallback notice:', err);

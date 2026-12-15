@@ -71,6 +71,7 @@ public class MainActivity extends BridgeActivity {
     private BroadcastReceiver syncReceiver;
     private boolean webViewInterfaceAttached = false;
     private final AtomicBoolean isApkDownloading = new AtomicBoolean(false);
+    private WebView activePrintWebView = null;
 
     @Override
     public void onCreate(Bundle savedInstanceState) {
@@ -1382,6 +1383,53 @@ public class MainActivity extends BridgeActivity {
                         }
                     } catch (Throwable e) {
                         Log.e(TAG, "printSystemDocument error: " + e.getMessage());
+                    }
+                }
+            });
+            return true;
+        }
+
+        @JavascriptInterface
+        public boolean printHtmlDocument(final String htmlContent, final String jobTitle) {
+            runOnUiThread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.KITKAT) {
+                            if (activePrintWebView != null) {
+                                try {
+                                    activePrintWebView.stopLoading();
+                                    activePrintWebView.destroy();
+                                } catch (Throwable ignored) {}
+                                activePrintWebView = null;
+                            }
+                            final WebView printWebView = new WebView(MainActivity.this);
+                            activePrintWebView = printWebView;
+                            WebSettings settings = printWebView.getSettings();
+                            settings.setJavaScriptEnabled(false);
+                            settings.setDefaultTextEncodingName("utf-8");
+                            final String title = (jobTitle != null && !jobTitle.trim().isEmpty()) ? jobTitle : "وصل تسديد";
+                            printWebView.setWebViewClient(new android.webkit.WebViewClient() {
+                                private boolean printStarted = false;
+                                @Override
+                                public void onPageFinished(WebView view, String url) {
+                                    if (printStarted) return;
+                                    printStarted = true;
+                                    try {
+                                        android.print.PrintManager printManager = (android.print.PrintManager) getSystemService(Context.PRINT_SERVICE);
+                                        if (printManager != null) {
+                                            android.print.PrintDocumentAdapter printAdapter = view.createPrintDocumentAdapter(title);
+                                            printManager.print(title, printAdapter, new android.print.PrintAttributes.Builder().build());
+                                        }
+                                    } catch (Throwable e) {
+                                        Log.e(TAG, "printHtmlDocument onPageFinished error: " + e.getMessage());
+                                    }
+                                }
+                            });
+                            printWebView.loadDataWithBaseURL(null, htmlContent != null ? htmlContent : "", "text/html", "UTF-8", null);
+                        }
+                    } catch (Throwable e) {
+                        Log.e(TAG, "printHtmlDocument error: " + e.getMessage());
                     }
                 }
             });
