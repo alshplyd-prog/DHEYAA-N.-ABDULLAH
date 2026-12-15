@@ -1,5 +1,5 @@
 {
-  "timestamp": 1797347155837,
+  "timestamp": 1797348425025,
   "contracts": [
     {
       "id": "contract_1790065355001_6tpr7",
@@ -219,15 +219,15 @@
       "listName": "ماهر 1",
       "totalPrice": 845000,
       "advancePayment": 0,
-      "remainingBalance": 179000,
+      "remainingBalance": 172000,
       "dailyInstallment": 8000,
       "startDate": "2026-08-08",
       "notes": "",
       "status": "active",
-      "lastPaymentDate": "2026-12-14",
-      "totalPaid": 666000,
+      "lastPaymentDate": "2026-12-15",
+      "totalPaid": 673000,
       "excessAmount": 0,
-      "rawTotalPaid": 666000,
+      "rawTotalPaid": 673000,
       "repName": "ضياء المحاسب",
       "latitude": 31.9742417,
       "longitude": 44.965665,
@@ -7908,6 +7908,19 @@
     }
   ],
   "payments": [
+    {
+      "id": "pay_78bbc475-dfc1-403c-aa99-f4a9fae0bcaa",
+      "contractId": "contract_1790066217087_clsrz",
+      "customerName": "حليم عصفور حمد",
+      "amountPaid": 7000,
+      "paymentDate": "2026-12-15",
+      "repName": "ماهر",
+      "note": "",
+      "fundId": "fund-4",
+      "updatedAt": null,
+      "createdAt": "2026-12-15T15:13:05.295Z",
+      "isEdited": false
+    },
     {
       "id": "pay_fd387f02-6b94-4411-a2cb-919cd9132d46",
       "contractId": "contract_1795863868124_0u1e9",
@@ -35510,7 +35523,7 @@
     {
       "id": "fund-4",
       "name": "صندوق ماهر 1",
-      "balance": 5235000,
+      "balance": 5242000,
       "description": "",
       "orderIndex": 0,
       "createdAt": "2026-09-04T18:20:53.845Z"
