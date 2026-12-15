@@ -153,9 +153,8 @@ ${repsLines}
     .map((p, idx) => {
       const cleanNote = getCleanPaymentNote(p.note);
       const line1 = `${idx + 1}. ${p.customerName} : ${Number(p.amount || 0).toLocaleString('en-US')} د.ع`;
-      const line2 = p.timeStr ? `   (${p.dateStr} - ${p.timeStr})` : `   (${p.dateStr})`;
-      const line3 = cleanNote ? `   ملاحظة: ${cleanNote}` : '';
-      return [line1, line2, line3].filter(Boolean).join('\n');
+      const line2 = cleanNote ? `   ملاحظة: ${cleanNote}` : '';
+      return [line1, line2].filter(Boolean).join('\n');
     })
     .join('\n--------------------------------\n');
 
@@ -212,13 +211,10 @@ export function openRepReceiptThermalPrintWindow(receipt: RepReceiptData) {
         return `
         <div style="padding: 4px 0; border-bottom: 1px dashed #cbd5e1;">
           <div style="display: flex; justify-content: space-between; align-items: baseline; gap: 4px; font-weight: 900;">
-            <span style="color: #0f172a; font-size: 11px; flex: 1; min-width: 0; word-break: break-word; line-height: 1.25;">${idx + 1}. ${p.customerName}</span>
+            <span style="color: #0f172a; font-size: 11px; flex: 1; min-width: 0; word-break: keep-all; overflow-wrap: break-word; line-height: 1.25;">${idx + 1}. ${p.customerName}</span>
             <span style="color: #047857; font-size: 12px; font-weight: 900; direction: ltr; white-space: nowrap; flex-shrink: 0;">${Number(p.amount || 0).toLocaleString('en-US')} د.ع</span>
           </div>
-          <div style="display: flex; justify-content: space-between; gap: 4px; color: #475569; font-size: 9.5px; font-weight: 700; margin-top: 2px;">
-            <span style="white-space: nowrap;">${p.dateStr}${p.timeStr ? ' - ' + p.timeStr : ''}</span>
-            ${cleanNote ? `<span style="color: #334155; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">${cleanNote}</span>` : ''}
-          </div>
+          ${cleanNote ? `<div style="color: #334155; font-size: 9.5px; font-weight: 700; margin-top: 2px; white-space: normal; word-break: keep-all; overflow-wrap: break-word;">${cleanNote}</div>` : ''}
         </div>
       `;
       })
@@ -254,10 +250,10 @@ export function openRepReceiptThermalPrintWindow(receipt: RepReceiptData) {
         ${
           !hasAllReps
             ? `
-        <!-- Collector Name: اسم الجابي (Full-width row so it never splits vertically letter-by-letter) -->
-        <div style="margin-bottom: 5px; font-size: 12px; font-weight: 900; border-bottom: 1px dashed #94a3b8; padding-bottom: 4px; text-align: right; line-height: 1.4; white-space: normal;">
+        <!-- Collector Name: اسم الجابي (Full-width horizontal row so it never wraps letter-by-letter vertically) -->
+        <div style="width: 100%; display: block; margin-bottom: 5px; font-size: 12px; font-weight: 900; border-bottom: 1px dashed #94a3b8; padding-bottom: 4px; text-align: right; line-height: 1.45; white-space: normal; writing-mode: horizontal-tb; box-sizing: border-box;">
           <span style="color: #334155; font-weight: 800;">اسم الجابي: </span>
-          <span style="color: #000; font-size: 13.5px; font-weight: 900; word-break: normal; overflow-wrap: break-word;">${receipt.repName}</span>
+          <span style="color: #000; font-size: 13.5px; font-weight: 900; word-break: keep-all; overflow-wrap: break-word; writing-mode: horizontal-tb;">${receipt.repName}</span>
         </div>
         `
             : ''
@@ -370,10 +366,10 @@ export function buildRepReceiptCanvas(receipt: RepReceiptData): HTMLCanvasElemen
       const nameLines = wrapTextLines(mCtx, `${idx + 1}. ${p.customerName}`, maxCustW);
 
       const cleanNote = getCleanPaymentNote(p.note);
-      const subtitle = `${p.dateStr}${p.timeStr ? ' - ' + p.timeStr : ''}${cleanNote ? ' | ' + cleanNote : ''}`;
+      const subtitle = cleanNote;
 
       const nameBlockH = Math.max(24, nameLines.length * 22);
-      const rowHeight = nameBlockH + 28; // subtitle + divider padding
+      const rowHeight = cleanNote ? nameBlockH + 26 : nameBlockH + 10; // compact height without date/time row
       preparedPayments.push({ nameLines, amountText, subtitle, rowHeight });
     });
   }
@@ -569,11 +565,13 @@ export function buildRepReceiptCanvas(receipt: RepReceiptData): HTMLCanvasElemen
         ctx.fillText(line, 354, cursorY + 18 + lIdx * 22);
       });
 
-      const subY = cursorY + Math.max(24, item.nameLines.length * 22) + 14;
-      ctx.textAlign = 'right';
-      ctx.fillStyle = '#475569';
-      ctx.font = 'bold 12px system-ui, Arial, sans-serif';
-      ctx.fillText(item.subtitle, 354, subY, 326);
+      if (item.subtitle) {
+        const subY = cursorY + Math.max(24, item.nameLines.length * 22) + 12;
+        ctx.textAlign = 'right';
+        ctx.fillStyle = '#475569';
+        ctx.font = 'bold 12px system-ui, Arial, sans-serif';
+        ctx.fillText(item.subtitle, 354, subY, 326);
+      }
 
       ctx.beginPath();
       ctx.moveTo(18, cursorY + item.rowHeight - 5);
@@ -861,9 +859,9 @@ export const RepReceiptModal: React.FC<RepReceiptModalProps> = ({
 
             {/* Collector Name: اسم الجابي */}
             {!hasAllReps && (
-              <div className="flex items-center justify-between py-1.5 border-b border-dashed border-slate-300 text-xs font-black mb-2 gap-2">
-                <span className="text-slate-600 shrink-0">اسم الجابي:</span>
-                <span className="text-slate-900 font-extrabold text-sm text-left break-words">{receipt.repName}</span>
+              <div className="py-1.5 border-b border-dashed border-slate-300 text-xs font-black mb-2 text-right leading-relaxed">
+                <span className="text-slate-600">اسم الجابي: </span>
+                <span className="text-slate-900 font-extrabold text-sm">{receipt.repName}</span>
               </div>
             )}
 
@@ -904,17 +902,16 @@ export const RepReceiptModal: React.FC<RepReceiptModalProps> = ({
                 {receipt.paymentsList.map((p, idx) => {
                   const cleanNote = getCleanPaymentNote(p.note);
                   return (
-                    <div key={idx} className="py-1 border-b border-dashed border-slate-200 flex flex-col">
+                    <div key={idx} className="py-1.5 border-b border-dashed border-slate-200 flex flex-col">
                       <div className="flex justify-between items-baseline gap-1">
-                        <span className="text-slate-900 font-black text-[11px] break-words min-w-0 flex-1">{idx + 1}. {p.customerName}</span>
+                        <span className="text-slate-900 font-black text-[11px] min-w-0 flex-1 leading-snug">{idx + 1}. {p.customerName}</span>
                         <span className="text-emerald-700 font-black text-xs dir-ltr whitespace-nowrap shrink-0">{Number(p.amount || 0).toLocaleString('en-US')} د.ع</span>
                       </div>
-                      <div className="flex justify-between text-[9px] font-bold text-slate-500 mt-0.5 gap-1">
-                        <span className="whitespace-nowrap">{p.dateStr}{p.timeStr ? ` - ${p.timeStr}` : ''}</span>
-                        {cleanNote && (
-                          <span className="text-slate-600 truncate max-w-[100px]">{cleanNote}</span>
-                        )}
-                      </div>
+                      {cleanNote && (
+                        <div className="text-[9.5px] font-bold text-slate-600 mt-0.5 truncate">
+                          {cleanNote}
+                        </div>
+                      )}
                     </div>
                   );
                 })}

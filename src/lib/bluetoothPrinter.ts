@@ -2949,6 +2949,10 @@ export function silentIframePrint(htmlContent: string, title: string = 'وصل �
           height: auto !important;
           margin: 0 auto !important;
           padding: 0 !important;
+          padding-top: 0 !important;
+          padding-bottom: 0 !important;
+          padding-left: 0 !important;
+          padding-right: 0 !important;
           background: #ffffff !important;
           color: #000000 !important;
           overflow: visible !important;
@@ -2964,6 +2968,7 @@ export function silentIframePrint(htmlContent: string, title: string = 'وصل �
           visibility: visible !important;
           position: static !important;
           width: ${safePaperWidthMm}mm !important;
+          min-width: ${safePaperWidthMm}mm !important;
           max-width: ${safePaperWidthMm}mm !important;
           margin: 0 auto !important;
           padding: 1mm 1mm 10mm 1mm !important;
@@ -2973,9 +2978,11 @@ export function silentIframePrint(htmlContent: string, title: string = 'وصل �
           font-family: system-ui, -apple-system, 'Segoe UI', Roboto, 'Noto Sans Arabic', Tahoma, sans-serif !important;
           direction: rtl !important;
           text-align: right !important;
+          writing-mode: horizontal-tb !important;
         }
         #${printRootId} * {
           visibility: visible !important;
+          writing-mode: horizontal-tb !important;
         }
       }
     `;
