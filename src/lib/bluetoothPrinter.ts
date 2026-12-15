@@ -1452,14 +1452,12 @@ export function openUniversalPdfPrintWindow(
   receiptData?: ThermalReceiptData,
   paperWidthMm: number = 58
 ) {
-  // Silent direct printing via offscreen thermal iframe (never displays any modal/preview on screen)
+  // Silent direct printing via isolated print root (never leaks screen cards or displays modal)
   try {
-    silentIframePrint(contentHtml, title, paperWidthMm);
+    const targetWidthMm = isThermal ? (paperWidthMm === 57 ? 57 : 58) : 0;
+    silentIframePrint(contentHtml, title, targetWidthMm);
   } catch (err) {
     console.error('Error in openUniversalPdfPrintWindow silent print:', err);
-    try {
-      window.print();
-    } catch (e) {}
   }
 }
 
@@ -2915,14 +2913,19 @@ export async function scanAndSaveBluetoothPrinter(): Promise<{ success: boolean;
 }
 
 /**
- * Triggers silent background printing using a hidden iframe directly to the system default printer
- * without opening full window popups or preview screens.
+ * Triggers isolated background printing for a single receipt/document by hiding #root and all
+ * screen UI elements during @media print and rendering strictly the target HTML inside #__universal_thermal_print_root__.
  */
 let activeSilentPrintCleanupTimer: ReturnType<typeof setTimeout> | null = null;
 let activeSilentPrintTriggerTimer: ReturnType<typeof setTimeout> | null = null;
+let activeSilentPrintSeq = 0;
+let activeAfterPrintHandler: (() => void) | null = null;
 
 export function silentIframePrint(htmlContent: string, title: string = 'وصل تسديد', paperWidthMm: number = 58) {
+  const isThermalPrint = paperWidthMm > 0;
   const safePaperWidthMm = paperWidthMm === 57 ? 57 : 58;
+  const currentSeq = ++activeSilentPrintSeq;
+
   try {
     const printRootId = '__universal_thermal_print_root__';
     const printStyleId = '__universal_thermal_print_style__';
@@ -2936,14 +2939,14 @@ export function silentIframePrint(htmlContent: string, title: string = 'وصل �
       clearTimeout(activeSilentPrintTriggerTimer);
       activeSilentPrintTriggerTimer = null;
     }
-
-    document.querySelectorAll(`#${printRootId}, #${printStyleId}, #${frameId}`).forEach((el) => {
+    if (activeAfterPrintHandler) {
       try {
-        if (el.parentNode) el.parentNode.removeChild(el);
+        window.removeEventListener('afterprint', activeAfterPrintHandler);
       } catch (e) {}
-    });
+      activeAfterPrintHandler = null;
+    }
 
-    const cleanupRoot = () => {
+    const removeAllPrintNodes = () => {
       try {
         document.querySelectorAll(`#${printRootId}, #${printStyleId}, #${frameId}`).forEach((el) => {
           try {
@@ -2953,98 +2956,176 @@ export function silentIframePrint(htmlContent: string, title: string = 'وصل �
       } catch (e) {}
     };
 
-    const mountMainDocumentPrintRoot = () => {
-      document.querySelectorAll(`#${printRootId}, #${printStyleId}`).forEach((el) => {
+    const cleanupRootForSeq = (seqToClean: number) => {
+      if (seqToClean !== activeSilentPrintSeq) return;
+      if (activeSilentPrintCleanupTimer) {
+        clearTimeout(activeSilentPrintCleanupTimer);
+        activeSilentPrintCleanupTimer = null;
+      }
+      if (activeAfterPrintHandler) {
         try {
-          if (el.parentNode) el.parentNode.removeChild(el);
+          window.removeEventListener('afterprint', activeAfterPrintHandler);
         } catch (e) {}
-      });
+        activeAfterPrintHandler = null;
+      }
+      removeAllPrintNodes();
+    };
+
+    removeAllPrintNodes();
+
+    let extractedStyles = '';
+    let bodyInnerHtml = htmlContent;
+
+    if (!isThermalPrint && typeof DOMParser !== 'undefined' && /<\s*html[\s>]|<\s*body[\s>]/i.test(htmlContent)) {
+      try {
+        const parsed = new DOMParser().parseFromString(htmlContent, 'text/html');
+        const styleNodes = parsed.querySelectorAll('style');
+        extractedStyles = Array.from(styleNodes)
+          .map((s) => s.textContent || '')
+          .join('\n');
+        if (parsed.body && parsed.body.innerHTML.trim()) {
+          bodyInnerHtml = parsed.body.innerHTML;
+        }
+      } catch (parseErr) {
+        console.warn('DOMParser notice for A4 HTML print:', parseErr);
+      }
+    }
+
+    const mountMainDocumentPrintRoot = () => {
+      removeAllPrintNodes();
 
       const styleEl = document.createElement('style');
       styleEl.id = printStyleId;
-      styleEl.textContent = `
-        #${printRootId} {
-          display: none;
-        }
-        @media print {
-          @page {
-            size: ${safePaperWidthMm}mm auto;
-            margin: 0;
-          }
-          html, body {
-            width: ${safePaperWidthMm}mm !important;
-            min-width: ${safePaperWidthMm}mm !important;
-            max-width: ${safePaperWidthMm}mm !important;
-            height: auto !important;
-            margin: 0 auto !important;
-            padding: 0 !important;
-            padding-top: 0 !important;
-            padding-bottom: 0 !important;
-            padding-left: 0 !important;
-            padding-right: 0 !important;
-            background: #ffffff !important;
-            color: #000000 !important;
-            overflow: visible !important;
-          }
-          html body > *:not(#${printRootId}),
-          html body #root,
-          html body #root *,
-          html body #thermal-receipt-printable,
-          html body #thermal-receipt-printable * {
-            display: none !important;
-            visibility: hidden !important;
-          }
+
+      if (isThermalPrint) {
+        styleEl.textContent = `
           #${printRootId} {
-            display: block !important;
-            visibility: visible !important;
-            position: static !important;
-            width: ${safePaperWidthMm}mm !important;
-            min-width: ${safePaperWidthMm}mm !important;
-            max-width: ${safePaperWidthMm}mm !important;
-            margin: 0 auto !important;
-            padding: 1mm 1mm 10mm 1mm !important;
-            background: #ffffff !important;
-            color: #000000 !important;
-            box-sizing: border-box !important;
-            font-family: system-ui, -apple-system, 'Segoe UI', Roboto, 'Noto Sans Arabic', Tahoma, sans-serif !important;
-            direction: rtl !important;
-            text-align: right !important;
-            writing-mode: horizontal-tb !important;
+            display: none !important;
           }
-          #${printRootId} * {
-            visibility: visible !important;
-            writing-mode: horizontal-tb !important;
+          @media print {
+            @page {
+              size: ${safePaperWidthMm}mm auto;
+              margin: 0;
+            }
+            html, body {
+              width: ${safePaperWidthMm}mm !important;
+              min-width: ${safePaperWidthMm}mm !important;
+              max-width: ${safePaperWidthMm}mm !important;
+              height: auto !important;
+              min-height: 0 !important;
+              max-height: none !important;
+              margin: 0 auto !important;
+              padding: 0 !important;
+              background: #ffffff !important;
+              color: #000000 !important;
+              overflow: visible !important;
+              display: block !important;
+              -webkit-print-color-adjust: exact !important;
+              print-color-adjust: exact !important;
+            }
+            html body > *:not(#${printRootId}):not(#${printStyleId}),
+            html body #root,
+            html body #root *,
+            html body #thermal-receipt-printable,
+            html body #thermal-receipt-printable *,
+            html body .statement-printable-container,
+            html body .statement-printable-container * {
+              display: none !important;
+              visibility: hidden !important;
+            }
+            html body #${printRootId} {
+              display: block !important;
+              visibility: visible !important;
+              position: static !important;
+              width: ${safePaperWidthMm}mm !important;
+              min-width: ${safePaperWidthMm}mm !important;
+              max-width: ${safePaperWidthMm}mm !important;
+              height: auto !important;
+              margin: 0 auto !important;
+              padding: 1mm 1mm 10mm 1mm !important;
+              background: #ffffff !important;
+              color: #000000 !important;
+              box-sizing: border-box !important;
+              font-family: system-ui, -apple-system, 'Segoe UI', Roboto, 'Noto Sans Arabic', Tahoma, sans-serif !important;
+              direction: rtl !important;
+              text-align: right !important;
+              writing-mode: horizontal-tb !important;
+            }
+            html body #${printRootId} * {
+              visibility: visible !important;
+              writing-mode: horizontal-tb !important;
+            }
           }
-        }
-      `;
-      document.head.appendChild(styleEl);
+        `;
+      } else {
+        styleEl.textContent = `
+          #${printRootId} {
+            display: none !important;
+          }
+          @media print {
+            ${extractedStyles}
+            html, body {
+              width: 100% !important;
+              height: auto !important;
+              min-height: 0 !important;
+              margin: 0 !important;
+              padding: 0 !important;
+              background: #ffffff !important;
+              color: #0f172a !important;
+              overflow: visible !important;
+              display: block !important;
+              -webkit-print-color-adjust: exact !important;
+              print-color-adjust: exact !important;
+            }
+            html body > *:not(#${printRootId}):not(#${printStyleId}),
+            html body #root,
+            html body #root *,
+            html body #thermal-receipt-printable,
+            html body #thermal-receipt-printable * {
+              display: none !important;
+              visibility: hidden !important;
+            }
+            html body #${printRootId} {
+              display: block !important;
+              visibility: visible !important;
+              position: static !important;
+              width: 100% !important;
+              background: #ffffff !important;
+              color: #0f172a !important;
+              padding: 10px !important;
+              box-sizing: border-box !important;
+              direction: rtl !important;
+            }
+            html body #${printRootId} * {
+              visibility: visible !important;
+            }
+          }
+        `;
+      }
+
+      document.body.appendChild(styleEl);
 
       const rootEl = document.createElement('div');
       rootEl.id = printRootId;
       rootEl.setAttribute('dir', 'rtl');
       rootEl.setAttribute('lang', 'ar');
-      rootEl.innerHTML = htmlContent;
+      rootEl.innerHTML = bodyInnerHtml;
       document.body.appendChild(rootEl);
 
-      activeSilentPrintCleanupTimer = setTimeout(cleanupRoot, 45000);
-      window.addEventListener(
-        'afterprint',
-        () => {
-          if (activeSilentPrintCleanupTimer) {
-            clearTimeout(activeSilentPrintCleanupTimer);
-            activeSilentPrintCleanupTimer = null;
-          }
-          setTimeout(cleanupRoot, 300);
-        },
-        { once: true }
-      );
+      activeSilentPrintCleanupTimer = setTimeout(() => cleanupRootForSeq(currentSeq), 45000);
+      activeAfterPrintHandler = () => {
+        setTimeout(() => cleanupRootForSeq(currentSeq), 300);
+      };
+      window.addEventListener('afterprint', activeAfterPrintHandler, { once: true });
     };
+
+    mountMainDocumentPrintRoot();
 
     // Native Android PrintManager prints main WebView via isolated @media print root
     const androidBridge = (window as any).AndroidPrinter || (window as any).AndroidInterface || (window as any).Android;
     if (androidBridge && typeof androidBridge.printSystemDocument === 'function') {
-      mountMainDocumentPrintRoot();
       activeSilentPrintTriggerTimer = setTimeout(() => {
+        if (currentSeq !== activeSilentPrintSeq) return;
         try {
           androidBridge.printSystemDocument(title);
         } catch (e) {
@@ -3054,111 +3135,19 @@ export function silentIframePrint(htmlContent: string, title: string = 'وصل �
       return true;
     }
 
-    // Standard Web / Desktop: use clean offscreen iframe containing ONLY this single receipt
-    const iframe = document.createElement('iframe');
-    iframe.id = frameId;
-    iframe.style.position = 'fixed';
-    iframe.style.left = '-9999px';
-    iframe.style.top = '-9999px';
-    iframe.style.width = `${safePaperWidthMm}mm`;
-    iframe.style.height = '600px';
-    iframe.style.border = '0';
-    iframe.style.opacity = '0';
-    iframe.style.pointerEvents = 'none';
-    iframe.style.zIndex = '-9999';
-    document.body.appendChild(iframe);
-
-    const doc = iframe.contentWindow?.document || iframe.contentDocument;
-    if (doc) {
-      doc.open();
-      doc.write(`<!DOCTYPE html>
-<html dir="rtl" lang="ar">
-<head>
-  <meta charset="utf-8">
-  <title>${title}</title>
-  <style>
-    @page {
-      size: ${safePaperWidthMm}mm auto;
-      margin: 0;
-    }
-    @media print {
-      html, body {
-        width: ${safePaperWidthMm}mm !important;
-        max-width: ${safePaperWidthMm}mm !important;
-        margin: 0 auto !important;
-        padding: 0 !important;
-        background: #ffffff !important;
-        color: #000000 !important;
-        -webkit-print-color-adjust: exact !important;
-        print-color-adjust: exact !important;
-      }
-      body * {
-        visibility: visible !important;
-      }
-    }
-    * {
-      box-sizing: border-box;
-      -webkit-font-smoothing: antialiased;
-    }
-    body {
-      margin: 0 auto;
-      padding: 1mm 1mm 10mm 1mm; /* 10mm = 1cm after text ends */
-      width: ${safePaperWidthMm}mm;
-      max-width: ${safePaperWidthMm}mm;
-      font-family: system-ui, -apple-system, 'Segoe UI', Roboto, 'Noto Sans Arabic', Tahoma, sans-serif;
-      font-size: 11px;
-      direction: rtl;
-      background: #ffffff;
-      color: #000000;
-      text-align: right;
-    }
-  </style>
-</head>
-<body>
-  <div style="width: 100%; max-width: ${safePaperWidthMm}mm; margin: 0 auto;">
-    ${htmlContent}
-  </div>
-</body>
-</html>`);
-      doc.close();
-
+    // Standard Web / Mobile Browsers (Chrome Android, Safari iOS, Desktop):
+    // Calling window.print() with #root completely hidden under @media print guarantees ONLY #__universal_thermal_print_root__ prints.
+    activeSilentPrintTriggerTimer = setTimeout(() => {
+      if (currentSeq !== activeSilentPrintSeq) return;
       try {
-        iframe.contentWindow?.addEventListener(
-          'afterprint',
-          () => {
-            if (activeSilentPrintCleanupTimer) {
-              clearTimeout(activeSilentPrintCleanupTimer);
-              activeSilentPrintCleanupTimer = null;
-            }
-            setTimeout(cleanupRoot, 300);
-          },
-          { once: true }
-        );
-      } catch (e) {}
-
-      activeSilentPrintCleanupTimer = setTimeout(cleanupRoot, 45000);
-      activeSilentPrintTriggerTimer = setTimeout(() => {
-        try {
-          if (iframe.contentWindow) {
-            iframe.contentWindow.focus();
-            iframe.contentWindow.print();
-          } else {
-            mountMainDocumentPrintRoot();
-            window.print();
-          }
-        } catch (printErr) {
-          console.warn('iframe print exception, falling back to window.print():', printErr);
-          try {
-            mountMainDocumentPrintRoot();
-            window.print();
-          } catch (e) {}
-        }
-      }, 250);
-      return true;
-    }
+        window.print();
+      } catch (printErr) {
+        console.warn('window.print() exception:', printErr);
+      }
+    }, 100);
+    return true;
   } catch (err) {
     console.warn('silentIframePrint fallback notice:', err);
-    try { window.print(); return true; } catch (e) {}
   }
   return false;
 }
