@@ -2098,8 +2098,7 @@ export async function flushPendingQueue(): Promise<{ flushed: number; remaining:
             for (const rec of list) {
               if (!rec) continue;
               const recId = String(rec.id || '');
-              const stillQueued = remainingQueue.some((r) => String(r.payload?.id || '') === recId);
-              if ((verifiedEntityIds.has(recId) || !stillQueued) && (rec._syncStatus === 'pending' || rec._unsynced === true)) {
+              if (verifiedEntityIds.has(recId) && (rec._syncStatus === 'pending' || rec._unsynced === true)) {
                 rec._syncStatus = 'synced';
                 rec._unsynced = false;
                 changed = true;

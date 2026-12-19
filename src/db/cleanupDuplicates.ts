@@ -284,23 +284,12 @@ export async function cleanupDuplicateEntities() {
            OR id LIKE 'emp_%' 
            OR id LIKE 'item_%'
            OR id LIKE 'fund_%'
-           OR (
-             TRIM(COALESCE(contract_id, '')) != ''
-             AND TRIM(contract_id) NOT IN (
-               SELECT TRIM(id) FROM sales
-               WHERE TRIM(COALESCE(customer_name, '')) != ''
-                 AND id NOT LIKE 'pay_%' AND id NOT LIKE 'fund_%' AND id NOT LIKE 'emp_%' AND id NOT LIKE 'item_%' AND id NOT LIKE 'ft_%' AND id NOT LIKE 'emptx_%' AND id NOT LIKE 'conflict_%'
-                 AND NOT EXISTS (SELECT 1 FROM deleted_records dr WHERE dr.record_id = sales.id AND (dr.table_name IN ('sales', 'contracts', 'unknown') OR dr.table_name IS NULL))
-             )
-           )
-           OR id IN (SELECT record_id FROM deleted_records WHERE table_name IN ('payments', 'unknown') OR table_name IS NULL);
+           OR id IN (SELECT record_id FROM deleted_records WHERE table_name = 'payments');
       `).catch(() => {});
     }
     const currentPayments = fileDb.get<any>('payments') || [];
-    const validContracts = new Set((fileDb.get<any>('contracts') || []).map((c: any) => String(c.id || '').trim()).filter(Boolean));
     const validPayments = currentPayments.filter((p: any) => {
       const amt = Number(p?.amountPaid) || Number(p?.amount_paid) || Number(p?.amount) || 0;
-      const pCid = p?.contractId ? String(p.contractId).trim() : '';
       return (
         p &&
         p.id &&
@@ -308,8 +297,7 @@ export async function cleanupDuplicateEntities() {
         !p.id.startsWith('contract_') &&
         !p.id.startsWith('emp_') &&
         !p.id.startsWith('item_') &&
-        !p.id.startsWith('fund_') &&
-        (!pCid || validContracts.has(pCid))
+        !p.id.startsWith('fund_')
       );
     });
     if (validPayments.length !== currentPayments.length) {

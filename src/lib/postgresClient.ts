@@ -2538,8 +2538,16 @@ async function saveToPostgres(endpoint: string, method: string = 'POST', data?: 
     }, 5800).catch(() => null);
 
     const ct = res?.headers?.get('content-type') || '';
+    let parsedBody: any = null;
     if (res && res.ok && res.status >= 200 && res.status < 300 && !ct.includes('text/html')) {
-      writeSucceeded = true;
+      try {
+        parsedBody = await res.json();
+      } catch {
+        parsedBody = {};
+      }
+      if (parsedBody?.success !== false && !parsedBody?.error) {
+        writeSucceeded = true;
+      }
     }
 
     if (writeSucceeded && directActionId) {
@@ -2563,8 +2571,8 @@ async function saveToPostgres(endpoint: string, method: string = 'POST', data?: 
       scheduleCacheEmit(rawTable);
     }
 
-    if (res && res.ok) {
-      return await res.json().catch(() => ({}));
+    if (writeSucceeded && parsedBody !== null) {
+      return parsedBody;
     }
   } catch (e) {
     console.warn(`Database write notice for ${endpoint}:`, e);
@@ -2742,8 +2750,15 @@ export async function reconcileAllLocalWithDatabase(options?: {
         // Apply authoritative datasets from server cleanly
         // 1. Process payments first so incoming payments from other reps are saved
         if (Array.isArray(data.payments)) {
-          const mergedPayments = mergeRemoteWithPendingLocal('payments', data.payments, { skipContractRecalc: true });
-          setLocalCache('payments', mergedPayments, { fromRemote: true, skipMirror: true });
+          const existingLocalPayments = getLocalCache<any>('payments');
+          const serverContractsCount = Array.isArray(data.contracts) ? data.contracts.length : 0;
+          const looksSuspiciousEmpty = data.payments.length === 0 && existingLocalPayments.length > 0 && serverContractsCount > 0;
+          if (!looksSuspiciousEmpty) {
+            const mergedPayments = mergeRemoteWithPendingLocal('payments', data.payments, { skipContractRecalc: true });
+            setLocalCache('payments', mergedPayments, { fromRemote: true, skipMirror: true });
+          } else {
+            console.warn('[Sync] Skipping empty remote payments payload while local payments exist and contracts are non-empty');
+          }
         }
 
         if (Array.isArray(data.customers)) {
@@ -5411,7 +5426,16 @@ export async function forceRefreshAllDataFromPostgres(options?: { skipFlush?: bo
             if (activeServerIds.length > 0) pruneDeletedIds(activeServerIds);
 
             // Process payments first so payments from other reps are saved
-            if (Array.isArray(data.payments)) setLocalCache('payments', mergeRemoteWithPendingLocal('payments', data.payments, { skipContractRecalc: true }), { fromRemote: true, skipMirror: true });
+            if (Array.isArray(data.payments)) {
+              const existingLocalPayments = getLocalCache<any>('payments');
+              const serverContractsCount = Array.isArray(data.contracts) ? data.contracts.length : 0;
+              const looksSuspiciousEmpty = data.payments.length === 0 && existingLocalPayments.length > 0 && serverContractsCount > 0;
+              if (!looksSuspiciousEmpty) {
+                setLocalCache('payments', mergeRemoteWithPendingLocal('payments', data.payments, { skipContractRecalc: true }), { fromRemote: true, skipMirror: true });
+              } else {
+                console.warn('[Reconcile] Skipping empty remote payments payload while local payments exist and contracts are non-empty');
+              }
+            }
             if (Array.isArray(data.customers)) setLocalCache('customers', mergeRemoteWithPendingLocal('customers', data.customers), { fromRemote: true, skipMirror: true });
             // Recalculate contracts with all payments
             if (Array.isArray(data.contracts)) {

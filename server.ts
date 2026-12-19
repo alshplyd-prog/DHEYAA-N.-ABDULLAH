@@ -505,11 +505,9 @@ const pgActiveSalesWhere = (alias = 's') => {
 const pgActivePaymentsWhere = (alias = 'p') => {
   const prefix = alias ? `${alias}.` : '';
   const idCol = `${prefix}id`;
-  const cidCol = `${prefix}contract_id`;
   return `${pgPaymentAmtExpr(alias)} > 0
     AND (${idCol} LIKE 'pay_%' OR (${idCol} NOT LIKE 'contract_%' AND ${idCol} NOT LIKE 'emp_%' AND ${idCol} NOT LIKE 'item_%' AND ${idCol} NOT LIKE 'fund_%'))
-    AND NOT EXISTS (SELECT 1 FROM deleted_records dr WHERE dr.record_id = ${idCol} AND (dr.table_name IN ('payments', 'unknown') OR dr.table_name IS NULL))
-    AND (TRIM(COALESCE(${cidCol}, '')) = '' OR EXISTS (SELECT 1 FROM sales s_ref WHERE TRIM(s_ref.id) = TRIM(${cidCol}) AND ${pgActiveSalesWhere('s_ref')}))`;
+    AND NOT EXISTS (SELECT 1 FROM deleted_records dr WHERE dr.record_id = ${idCol} AND dr.table_name = 'payments')`;
 };
 
 function mapContractRow(r: any) {
@@ -3653,16 +3651,12 @@ async function startServer() {
 
     if (isPgConfigured()) {
       try {
-        // Purge any payments that are tombstoned, invalid, or whose contract no longer exists in active sales
+        // Purge only invalid/zero-amount/wrong-prefix/explicitly tombstoned payments (never auto-delete valid payments whose contract may still be syncing)
         await executePg(`
           DELETE FROM payments 
           WHERE ${pgPaymentAmtExpr('payments')} <= 0
              OR id LIKE 'contract_%' OR id LIKE 'emp_%' OR id LIKE 'item_%' OR id LIKE 'fund_%'
-             OR (
-               TRIM(COALESCE(contract_id, '')) != ''
-               AND TRIM(contract_id) NOT IN (SELECT TRIM(id) FROM sales s_ref WHERE ${pgActiveSalesWhere('s_ref')})
-             )
-             OR id IN (SELECT record_id FROM deleted_records WHERE table_name IN ('payments', 'unknown') OR table_name IS NULL);
+             OR id IN (SELECT record_id FROM deleted_records WHERE table_name = 'payments');
         `).catch(() => {});
 
         // Permanently bind any legacy orphan payments (without contract_id) to at most the earliest active matching contract
@@ -5103,21 +5097,32 @@ async function startServer() {
       const sql1 = `INSERT INTO payments (id, contract_id, customer_name, amount, amount_paid, payment_date, rep_name, note, fund_id, updated_at, created_at, is_edited, latitude, longitude)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
          ON CONFLICT (id) DO UPDATE SET
-           contract_id = EXCLUDED.contract_id,
-           customer_name = EXCLUDED.customer_name,
+           contract_id = COALESCE(NULLIF(EXCLUDED.contract_id, ''), payments.contract_id),
+           customer_name = COALESCE(NULLIF(EXCLUDED.customer_name, ''), payments.customer_name),
            amount = EXCLUDED.amount,
            amount_paid = EXCLUDED.amount_paid,
-           payment_date = EXCLUDED.payment_date,
-           rep_name = EXCLUDED.rep_name,
-           note = EXCLUDED.note,
-           fund_id = EXCLUDED.fund_id,
+           payment_date = COALESCE(NULLIF(EXCLUDED.payment_date, ''), payments.payment_date),
+           rep_name = COALESCE(NULLIF(EXCLUDED.rep_name, ''), payments.rep_name),
+           note = COALESCE(EXCLUDED.note, payments.note),
+           fund_id = COALESCE(EXCLUDED.fund_id, payments.fund_id),
            updated_at = EXCLUDED.updated_at,
            is_edited = EXCLUDED.is_edited,
            latitude = COALESCE(EXCLUDED.latitude, payments.latitude),
            longitude = COALESCE(EXCLUDED.longitude, payments.longitude)`;
       const vals = [id, contractId, customerName, amountVal, amountVal, paymentDate, repName, note, resolvedFundId, p.updatedAt || null, createdAt, isEdited, latitude, longitude];
 
-      await executePg(sql1, vals);
+      if (isPgConfigured()) {
+        try {
+          await executePgStrict(sql1, vals);
+        } catch (pgErr: any) {
+          console.error(`[POST /api/payments] PostgreSQL write failed for ${id}:`, pgErr?.message || pgErr);
+          return res.status(503).json({
+            success: false,
+            error: "Database write failed, please retry",
+            retryable: true,
+          });
+        }
+      }
 
       const paySideTasks: Promise<any>[] = [
         executePg("DELETE FROM deleted_records WHERE record_id = $1", [id]).catch(() => {}),
@@ -8902,23 +8907,30 @@ async function startServer() {
             isEdited: isEd,
           });
 
-          await executePg(
-            `INSERT INTO payments (id, contract_id, customer_name, amount, amount_paid, payment_date, note, rep_name, fund_id, created_at, is_edited, latitude, longitude)
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
-             ON CONFLICT (id) DO UPDATE SET
-               contract_id = COALESCE(NULLIF(EXCLUDED.contract_id, ''), payments.contract_id),
-               customer_name = COALESCE(NULLIF(EXCLUDED.customer_name, ''), payments.customer_name),
-               amount = EXCLUDED.amount,
-               amount_paid = EXCLUDED.amount_paid,
-               payment_date = COALESCE(NULLIF(EXCLUDED.payment_date, ''), payments.payment_date),
-               note = COALESCE(EXCLUDED.note, payments.note),
-               rep_name = COALESCE(NULLIF(EXCLUDED.rep_name, ''), payments.rep_name),
-               fund_id = COALESCE(EXCLUDED.fund_id, payments.fund_id),
-               is_edited = EXCLUDED.is_edited,
-               latitude = COALESCE(EXCLUDED.latitude, payments.latitude),
-               longitude = COALESCE(EXCLUDED.longitude, payments.longitude)`,
-            [saved.id, cId, cName, amt, amt, pDate, pNote, rName, resolvedFundId, cAt, isEd, pLat, pLng]
-          ).catch((err) => console.warn("Error upserting payment in sync:", err));
+          if (isPgConfigured()) {
+            try {
+              await executePgStrict(
+                `INSERT INTO payments (id, contract_id, customer_name, amount, amount_paid, payment_date, note, rep_name, fund_id, created_at, is_edited, latitude, longitude)
+                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
+                 ON CONFLICT (id) DO UPDATE SET
+                   contract_id = COALESCE(NULLIF(EXCLUDED.contract_id, ''), payments.contract_id),
+                   customer_name = COALESCE(NULLIF(EXCLUDED.customer_name, ''), payments.customer_name),
+                   amount = EXCLUDED.amount,
+                   amount_paid = EXCLUDED.amount_paid,
+                   payment_date = COALESCE(NULLIF(EXCLUDED.payment_date, ''), payments.payment_date),
+                   note = COALESCE(EXCLUDED.note, payments.note),
+                   rep_name = COALESCE(NULLIF(EXCLUDED.rep_name, ''), payments.rep_name),
+                   fund_id = COALESCE(EXCLUDED.fund_id, payments.fund_id),
+                   is_edited = EXCLUDED.is_edited,
+                   latitude = COALESCE(EXCLUDED.latitude, payments.latitude),
+                   longitude = COALESCE(EXCLUDED.longitude, payments.longitude)`,
+                [saved.id, cId, cName, amt, amt, pDate, pNote, rName, resolvedFundId, cAt, isEd, pLat, pLng]
+              );
+            } catch (err) {
+              console.warn("Error upserting payment in sync:", err);
+              return false;
+            }
+          }
           await executePg("DELETE FROM deleted_records WHERE record_id = $1", [saved.id]).catch(() => {});
 
           if (cId && pLat != null && pLng != null && !isNaN(pLat) && !isNaN(pLng) && pLat !== 0 && pLng !== 0) {
@@ -10039,6 +10051,8 @@ async function startServer() {
         await ensureRep1OnceInPg().catch(() => {});
 
         // Wave 1 (5 heavy core tables)
+        let pgContractsFailed = false;
+        let pgPaymentsFailed = false;
         const [
           contractsRows,
           customersRows,
@@ -10046,7 +10060,7 @@ async function startServer() {
           inventoryRows,
           repsRows,
         ] = await Promise.all([
-          executePg(`
+          executePgStrict(`
             WITH active_payments AS (
               SELECT p.contract_id,
                      ${pgNormName('p.customer_name')} AS norm_name,
@@ -10097,18 +10111,26 @@ async function startServer() {
             LEFT JOIN by_name bn ON bn.contract_id = TRIM(c.id)
             WHERE ${pgActiveSalesWhere('c')}
             ORDER BY c.created_at ASC, c.id ASC
-          `).catch(() => []),
+          `).catch((err) => {
+            pgContractsFailed = true;
+            console.warn('[Sync/All] contracts query failed:', err?.message || err);
+            return [];
+          }),
           executePg(`
             SELECT * FROM customers c
             WHERE NOT EXISTS (SELECT 1 FROM deleted_records dr WHERE dr.record_id = c.id AND (dr.table_name IN ('customers', 'unknown') OR dr.table_name IS NULL))
             ORDER BY c.name ASC
           `).catch(() => []),
-          executePg(`
+          executePgStrict(`
             SELECT p.*
             FROM payments p
             WHERE ${pgActivePaymentsWhere('p')}
             ORDER BY p.payment_date DESC, p.created_at DESC, p.id DESC
-          `).catch(() => []),
+          `).catch((err) => {
+            pgPaymentsFailed = true;
+            console.warn('[Sync/All] payments query failed:', err?.message || err);
+            return [];
+          }),
           executePg(`
             SELECT * FROM inventory_items
             WHERE (id LIKE 'item_%' OR (id NOT LIKE 'emp_%' AND id NOT LIKE 'pay_%' AND id NOT LIKE 'contract_%' AND id NOT LIKE 'ft_%' AND id NOT LIKE 'emptx_%' AND id NOT LIKE 'conflict_%'))
@@ -10121,6 +10143,14 @@ async function startServer() {
             ORDER BY name ASC
           `).catch(() => []),
         ]);
+
+        if (pgContractsFailed || pgPaymentsFailed) {
+          return res.status(503).json({
+            success: false,
+            error: "Temporary database error during sync, please retry",
+            retryable: true,
+          });
+        }
 
         // Wave 2 (4 secondary tables)
         const [
@@ -10353,12 +10383,13 @@ async function startServer() {
         const isDelete = act?.type?.startsWith('DELETE_');
 
         // If previously deleted entity (and NOT a new creation/payment), mark as processed and skip
-        if (!isDelete && act?.type !== 'CREATE_PAYMENT' && targetId && deletedSet.has(targetId)) {
+        const isPaymentCreate = act?.type === 'CREATE_PAYMENT' || act?.type === 'RECORD_PAYMENT' || act?.type === 'ADD_PAYMENT';
+        if (!isDelete && !isPaymentCreate && targetId && deletedSet.has(targetId)) {
           if (act?.id) processedIds.push(act.id);
           continue;
         }
 
-        if (act?.type === 'CREATE_PAYMENT' || act?.type === 'RECORD_PAYMENT' || act?.type === 'ADD_PAYMENT') {
+        if (isPaymentCreate) {
           // If payment was previously erroneously recorded in deletedSet, unblock it
           if (targetId && deletedSet.has(targetId)) {
             deletedSet.delete(targetId);
@@ -10371,7 +10402,176 @@ async function startServer() {
         }
       }
 
-      // 2. High-Performance Bulk Upsert for Payments (jsonb_to_recordset in 1 single SQL statement)
+      // 2. High-Performance Bulk Upsert for Contracts FIRST so newly created offline contracts exist before their payments are inserted
+      if (contractActions.length > 0) {
+        const batchRecNums = await allocateBatchRecordNumbers(
+          contractActions
+            .map((act) => act?.payload)
+            .filter((c: any) => c && c.id)
+            .map((c: any) => ({ id: String(c.id), preferred: c.recordNumber ?? c.record_number }))
+        );
+        const contractFileBatch: any[] = [];
+        const contractRows = contractActions.map((act) => {
+          const c = act.payload || {};
+          if (c.id && (String(c.id).startsWith('pay_') || String(c.id).startsWith('ft_') || String(c.id).startsWith('emptx_') || String(c.id).startsWith('conflict_'))) {
+            return null;
+          }
+          const totalPrice = Number(c.totalPrice ?? c.total_price) || 0;
+          const adv = Number(c.advancePayment ?? c.advance_payment) || 0;
+          const paid = Number(c.totalPaid ?? c.total_paid) || 0;
+          const rem = Math.max(0, totalPrice - adv - paid);
+          const daily = Number(c.dailyInstallment ?? c.daily_installment) || 0;
+          const stat = rem <= 0 ? 'completed' : (c.status || 'active');
+          const recNum = batchRecNums.get(String(c.id)) || (Number(c.recordNumber ?? c.record_number) || 1);
+
+          if (c.id) affectedContractIds.add(c.id);
+
+          contractFileBatch.push({
+            ...c,
+            recordNumber: recNum,
+            totalPrice,
+            advancePayment: adv,
+            totalPaid: paid,
+            remainingBalance: rem,
+            dailyInstallment: daily,
+            status: stat,
+          });
+
+          return {
+            id: String(c.id),
+            record_number: recNum,
+            customer_name: String(c.customerName ?? c.customer_name ?? ''),
+            customer_phone: String(c.customerPhone ?? c.customer_phone ?? ''),
+            customer_address: c.customerAddress ?? c.customer_address ?? null,
+            item_id: c.itemId ?? c.item_id ?? null,
+            item_name: String(c.itemName ?? c.item_name ?? ''),
+            item_quantity: Number(c.itemQuantity ?? c.item_quantity) || 1,
+            purchase_price: Number(c.purchasePrice ?? c.purchase_price) || 0,
+            list_id: c.listId ?? c.list_id ?? null,
+            list_name: c.listName ?? c.list_name ?? null,
+            total_price: totalPrice,
+            advance_payment: adv,
+            remaining_balance: rem,
+            daily_installment: daily,
+            start_date: String(c.startDate ?? c.start_date ?? new Date().toISOString().split('T')[0]),
+            notes: c.notes ?? null,
+            status: stat,
+            last_payment_date: c.lastPaymentDate ?? c.last_payment_date ?? null,
+            total_paid: paid,
+            rep_name: c.repName ?? c.rep_name ?? null,
+            created_at: String(c.createdAt ?? c.created_at ?? new Date().toISOString()),
+            completed_at: c.completedAt ?? c.completed_at ?? null,
+            updated_at: c.updatedAt ?? c.updated_at ?? new Date().toISOString(),
+            is_edited: Boolean(c.isEdited ?? c.is_edited),
+          };
+        }).filter((r): r is NonNullable<typeof r> => Boolean(r && r.id));
+
+        if (contractFileBatch.length > 0) {
+          try {
+            fileDb.upsertMany("contracts", contractFileBatch);
+          } catch {}
+        }
+
+        const uniqueContractRowsMap = new Map<string, any>();
+        for (const row of contractRows) {
+          if (row && row.id) {
+            uniqueContractRowsMap.set(row.id, row);
+          }
+        }
+        const dedupedContractRows = Array.from(uniqueContractRowsMap.values());
+
+        if (dedupedContractRows.length > 0) {
+          let existingContractSet = new Set<string>(
+            (fileDb.get<any>("contracts") || []).map((x: any) => String(x?.id || ''))
+          );
+          if (isPgConfigured()) {
+            const cIds = dedupedContractRows.map((r) => r.id);
+            const exRows = await executePg(`SELECT id FROM sales WHERE id = ANY($1)`, [cIds]).catch(() => []);
+            if (Array.isArray(exRows)) {
+              existingContractSet = new Set(exRows.map((x: any) => String(x.id)));
+            }
+          }
+          const newlyInsertedContracts = dedupedContractRows.filter((r) => !existingContractSet.has(r.id));
+
+          try {
+            if (isPgConfigured()) {
+              await executePgStrict(`
+                INSERT INTO sales (
+                  id, record_number, customer_name, customer_phone, customer_address,
+                  item_id, item_name, item_quantity, purchase_price,
+                  list_id, list_name, total_price, advance_payment,
+                  remaining_balance, daily_installment, start_date, notes,
+                  status, last_payment_date, total_paid, rep_name,
+                  created_at, completed_at, updated_at, is_edited
+                )
+                SELECT
+                  x.id, x.record_number, x.customer_name, x.customer_phone, x.customer_address,
+                  x.item_id, x.item_name, COALESCE(x.item_quantity, 1), COALESCE(x.purchase_price, 0),
+                  x.list_id, x.list_name, COALESCE(x.total_price, 0), COALESCE(x.advance_payment, 0),
+                  COALESCE(x.remaining_balance, 0), COALESCE(x.daily_installment, 0), COALESCE(x.start_date, NOW()::date::text), x.notes,
+                  COALESCE(x.status, 'active'), x.last_payment_date, COALESCE(x.total_paid, 0), x.rep_name,
+                  COALESCE(x.created_at, NOW()::text), x.completed_at, x.updated_at, COALESCE(x.is_edited, false)
+                FROM jsonb_to_recordset($1::jsonb) AS x(
+                  id text, record_number integer, customer_name text, customer_phone text, customer_address text,
+                  item_id text, item_name text, item_quantity integer, purchase_price double precision,
+                  list_id text, list_name text, total_price double precision, advance_payment double precision,
+                  remaining_balance double precision, daily_installment double precision, start_date text, notes text,
+                  status text, last_payment_date text, total_paid double precision, rep_name text,
+                  created_at text, completed_at text, updated_at text, is_edited boolean
+                )
+                ON CONFLICT (id) DO UPDATE SET
+                  record_number = COALESCE(NULLIF(sales.record_number, 0), EXCLUDED.record_number),
+                  customer_name = COALESCE(NULLIF(EXCLUDED.customer_name, ''), sales.customer_name),
+                  customer_phone = COALESCE(NULLIF(EXCLUDED.customer_phone, ''), sales.customer_phone),
+                  customer_address = COALESCE(EXCLUDED.customer_address, sales.customer_address),
+                  item_id = COALESCE(EXCLUDED.item_id, sales.item_id),
+                  item_name = COALESCE(NULLIF(EXCLUDED.item_name, ''), sales.item_name),
+                  item_quantity = CASE WHEN EXCLUDED.item_quantity > 0 THEN EXCLUDED.item_quantity ELSE sales.item_quantity END,
+                  purchase_price = CASE WHEN EXCLUDED.purchase_price > 0 THEN EXCLUDED.purchase_price ELSE sales.purchase_price END,
+                  list_id = COALESCE(EXCLUDED.list_id, sales.list_id),
+                  list_name = COALESCE(EXCLUDED.list_name, sales.list_name),
+                  total_price = CASE WHEN EXCLUDED.total_price > 0 THEN EXCLUDED.total_price ELSE sales.total_price END,
+                  advance_payment = CASE WHEN EXCLUDED.advance_payment > 0 THEN EXCLUDED.advance_payment ELSE sales.advance_payment END,
+                  remaining_balance = EXCLUDED.remaining_balance,
+                  daily_installment = CASE WHEN EXCLUDED.daily_installment > 0 THEN EXCLUDED.daily_installment ELSE sales.daily_installment END,
+                  start_date = COALESCE(NULLIF(EXCLUDED.start_date, ''), sales.start_date),
+                  notes = COALESCE(EXCLUDED.notes, sales.notes),
+                  status = EXCLUDED.status,
+                  last_payment_date = COALESCE(EXCLUDED.last_payment_date, sales.last_payment_date),
+                  total_paid = EXCLUDED.total_paid,
+                  rep_name = COALESCE(NULLIF(EXCLUDED.rep_name, ''), sales.rep_name),
+                  completed_at = CASE WHEN EXCLUDED.status = 'completed' THEN COALESCE(NULLIF(sales.completed_at, ''), NULLIF(EXCLUDED.completed_at, '')) ELSE NULL END,
+                  updated_at = EXCLUDED.updated_at,
+                  is_edited = EXCLUDED.is_edited
+              `, [JSON.stringify(dedupedContractRows)]);
+              await executePg(
+                `DELETE FROM deleted_records WHERE record_id = ANY($1)`,
+                [dedupedContractRows.map((r) => r.id)]
+              ).catch(() => {});
+            }
+
+            if (newlyInsertedContracts.length > 0) {
+              for (const row of newlyInsertedContracts.slice(0, 15)) {
+                pendingBatchContractNotifications.push(row);
+              }
+            }
+
+            for (const act of contractActions) {
+              if (act?.id) processedIds.push(act.id);
+            }
+          } catch (bulkContractErr) {
+            console.warn('[Batch Sync] Bulk contract upsert error, running per-item fallback:', bulkContractErr);
+            for (const act of contractActions) {
+              try {
+                const ok = await processSingleSyncAction(act, true);
+                if (ok && act?.id) processedIds.push(act.id);
+              } catch (e) {}
+            }
+          }
+        }
+      }
+
+      // 3. High-Performance Bulk Upsert for Payments (jsonb_to_recordset in 1 single SQL statement)
       if (paymentActions.length > 0) {
         const cachedLists = fileDb.get<any>("customer_lists") || [];
         const cachedFunds = fileDb.get<any>("cash_funds") || fileDb.get<any>("funds") || [];
@@ -10509,88 +10709,91 @@ async function startServer() {
         const dedupedPaymentRows = Array.from(uniquePaymentRowsMap.values());
 
         if (dedupedPaymentRows.length === 0) {
+          console.warn('[Batch Sync] Skipping invalid zero-amount/missing-id payment actions:', paymentActions.length);
           for (const act of paymentActions) {
             if (act?.id) processedIds.push(act.id);
           }
         } else if (dedupedPaymentRows.length > 0) {
           try {
-            const hasPaymentCoords = dedupedPaymentRows.some((r) => r.latitude != null && r.longitude != null);
-            if (hasPaymentCoords) {
-              await ensureLocationSchemaInPg();
+            if (isPgConfigured()) {
+              const hasPaymentCoords = dedupedPaymentRows.some((r) => r.latitude != null && r.longitude != null);
+              if (hasPaymentCoords) {
+                await ensureLocationSchemaInPg();
+              }
+              await executePgStrict(`
+                INSERT INTO payments (
+                  id, contract_id, customer_name, amount, amount_paid,
+                  payment_date, note, rep_name, fund_id, created_at, is_edited, latitude, longitude
+                )
+                SELECT
+                  x.id,
+                  x.contract_id,
+                  x.customer_name,
+                  COALESCE(x.amount, 0),
+                  COALESCE(x.amount_paid, x.amount, 0),
+                  x.payment_date,
+                  x.note,
+                  x.rep_name,
+                  x.fund_id,
+                  COALESCE(x.created_at, NOW()::text),
+                  COALESCE(x.is_edited, false),
+                  x.latitude,
+                  x.longitude
+                FROM jsonb_to_recordset($1::jsonb) AS x(
+                  id text,
+                  contract_id text,
+                  customer_name text,
+                  amount double precision,
+                  amount_paid double precision,
+                  payment_date text,
+                  note text,
+                  rep_name text,
+                  fund_id text,
+                  created_at text,
+                  is_edited boolean,
+                  latitude double precision,
+                  longitude double precision
+                )
+                ON CONFLICT (id) DO UPDATE SET
+                  contract_id = COALESCE(NULLIF(EXCLUDED.contract_id, ''), payments.contract_id),
+                  customer_name = COALESCE(NULLIF(EXCLUDED.customer_name, ''), payments.customer_name),
+                  amount = EXCLUDED.amount,
+                  amount_paid = EXCLUDED.amount_paid,
+                  payment_date = COALESCE(NULLIF(EXCLUDED.payment_date, ''), payments.payment_date),
+                  note = COALESCE(EXCLUDED.note, payments.note),
+                  rep_name = COALESCE(NULLIF(EXCLUDED.rep_name, ''), payments.rep_name),
+                  fund_id = COALESCE(EXCLUDED.fund_id, payments.fund_id),
+                  is_edited = EXCLUDED.is_edited,
+                  latitude = COALESCE(EXCLUDED.latitude, payments.latitude),
+                  longitude = COALESCE(EXCLUDED.longitude, payments.longitude)
+              `, [JSON.stringify(dedupedPaymentRows)]);
+
+              // Clear any mistaken tombstones on re-uploaded payments + propagate any missing contract GPS in parallel
+              const gpsUpdates = dedupedPaymentRows.filter((r) => r.contract_id && r.latitude != null && r.longitude != null);
+              const gpsPromise = gpsUpdates.length > 0
+                ? executePg(`
+                    WITH coords AS (
+                      SELECT DISTINCT ON (x.contract_id) x.contract_id, x.latitude, x.longitude
+                      FROM jsonb_to_recordset($1::jsonb) AS x(contract_id text, latitude double precision, longitude double precision)
+                    )
+                    UPDATE sales s
+                    SET latitude = coords.latitude,
+                        longitude = coords.longitude,
+                        location_updated_at = NOW()::text,
+                        location_cleared_at = NULL
+                    FROM coords
+                    WHERE s.id = coords.contract_id AND (s.latitude IS NULL OR s.latitude = 0)
+                  `, [JSON.stringify(gpsUpdates)]).catch(() => {})
+                : Promise.resolve();
+
+              await Promise.all([
+                executePg(
+                  `DELETE FROM deleted_records WHERE record_id = ANY($1)`,
+                  [dedupedPaymentRows.map((r) => r.id)]
+                ).catch(() => {}),
+                gpsPromise,
+              ]);
             }
-            await executePg(`
-              INSERT INTO payments (
-                id, contract_id, customer_name, amount, amount_paid,
-                payment_date, note, rep_name, fund_id, created_at, is_edited, latitude, longitude
-              )
-              SELECT
-                x.id,
-                x.contract_id,
-                x.customer_name,
-                COALESCE(x.amount, 0),
-                COALESCE(x.amount_paid, x.amount, 0),
-                x.payment_date,
-                x.note,
-                x.rep_name,
-                x.fund_id,
-                COALESCE(x.created_at, NOW()::text),
-                COALESCE(x.is_edited, false),
-                x.latitude,
-                x.longitude
-              FROM jsonb_to_recordset($1::jsonb) AS x(
-                id text,
-                contract_id text,
-                customer_name text,
-                amount double precision,
-                amount_paid double precision,
-                payment_date text,
-                note text,
-                rep_name text,
-                fund_id text,
-                created_at text,
-                is_edited boolean,
-                latitude double precision,
-                longitude double precision
-              )
-              ON CONFLICT (id) DO UPDATE SET
-                contract_id = COALESCE(NULLIF(EXCLUDED.contract_id, ''), payments.contract_id),
-                customer_name = COALESCE(NULLIF(EXCLUDED.customer_name, ''), payments.customer_name),
-                amount = EXCLUDED.amount,
-                amount_paid = EXCLUDED.amount_paid,
-                payment_date = COALESCE(NULLIF(EXCLUDED.payment_date, ''), payments.payment_date),
-                note = COALESCE(EXCLUDED.note, payments.note),
-                rep_name = COALESCE(NULLIF(EXCLUDED.rep_name, ''), payments.rep_name),
-                fund_id = COALESCE(EXCLUDED.fund_id, payments.fund_id),
-                is_edited = EXCLUDED.is_edited,
-                latitude = COALESCE(EXCLUDED.latitude, payments.latitude),
-                longitude = COALESCE(EXCLUDED.longitude, payments.longitude)
-            `, [JSON.stringify(dedupedPaymentRows)]);
-
-            // Clear any mistaken tombstones on re-uploaded payments + propagate any missing contract GPS in parallel
-            const gpsUpdates = dedupedPaymentRows.filter((r) => r.contract_id && r.latitude != null && r.longitude != null);
-            const gpsPromise = gpsUpdates.length > 0
-              ? executePg(`
-                  WITH coords AS (
-                    SELECT DISTINCT ON (x.contract_id) x.contract_id, x.latitude, x.longitude
-                    FROM jsonb_to_recordset($1::jsonb) AS x(contract_id text, latitude double precision, longitude double precision)
-                  )
-                  UPDATE sales s
-                  SET latitude = coords.latitude,
-                      longitude = coords.longitude,
-                      location_updated_at = NOW()::text,
-                      location_cleared_at = NULL
-                  FROM coords
-                  WHERE s.id = coords.contract_id AND (s.latitude IS NULL OR s.latitude = 0)
-                `, [JSON.stringify(gpsUpdates)]).catch(() => {})
-              : Promise.resolve();
-
-            await Promise.all([
-              executePg(
-                `DELETE FROM deleted_records WHERE record_id = ANY($1)`,
-                [dedupedPaymentRows.map((r) => r.id)]
-              ).catch(() => {}),
-              gpsPromise,
-            ]);
 
             // Bulk upsert corresponding fund_transactions in 1 single SQL query + 1 fileDb batch
             const touchedFundIds = new Set<string>();
@@ -10656,173 +10859,6 @@ async function startServer() {
           } catch (bulkPayErr) {
             console.warn('[Batch Sync] Bulk payment upsert error, running per-item fallback:', bulkPayErr);
             for (const act of paymentActions) {
-              try {
-                const ok = await processSingleSyncAction(act, true);
-                if (ok && act?.id) processedIds.push(act.id);
-              } catch (e) {}
-            }
-          }
-        }
-      }
-
-      // 3. High-Performance Bulk Upsert for Contracts (jsonb_to_recordset in 1 single SQL statement)
-      if (contractActions.length > 0) {
-        const batchRecNums = await allocateBatchRecordNumbers(
-          contractActions
-            .map((act) => act?.payload)
-            .filter((c: any) => c && c.id)
-            .map((c: any) => ({ id: String(c.id), preferred: c.recordNumber ?? c.record_number }))
-        );
-        const contractFileBatch: any[] = [];
-        const contractRows = contractActions.map((act) => {
-          const c = act.payload || {};
-          if (c.id && (String(c.id).startsWith('pay_') || String(c.id).startsWith('ft_') || String(c.id).startsWith('emptx_') || String(c.id).startsWith('conflict_'))) {
-            return null;
-          }
-          const totalPrice = Number(c.totalPrice ?? c.total_price) || 0;
-          const adv = Number(c.advancePayment ?? c.advance_payment) || 0;
-          const paid = Number(c.totalPaid ?? c.total_paid) || 0;
-          const rem = Math.max(0, totalPrice - adv - paid);
-          const daily = Number(c.dailyInstallment ?? c.daily_installment) || 0;
-          const stat = rem <= 0 ? 'completed' : (c.status || 'active');
-          const recNum = batchRecNums.get(String(c.id)) || (Number(c.recordNumber ?? c.record_number) || 1);
-
-          if (c.id) affectedContractIds.add(c.id);
-
-          contractFileBatch.push({
-            ...c,
-            recordNumber: recNum,
-            totalPrice,
-            advancePayment: adv,
-            totalPaid: paid,
-            remainingBalance: rem,
-            dailyInstallment: daily,
-            status: stat,
-          });
-
-          return {
-            id: String(c.id),
-            record_number: recNum,
-            customer_name: String(c.customerName ?? c.customer_name ?? ''),
-            customer_phone: String(c.customerPhone ?? c.customer_phone ?? ''),
-            customer_address: c.customerAddress ?? c.customer_address ?? null,
-            item_id: c.itemId ?? c.item_id ?? null,
-            item_name: String(c.itemName ?? c.item_name ?? ''),
-            item_quantity: Number(c.itemQuantity ?? c.item_quantity) || 1,
-            purchase_price: Number(c.purchasePrice ?? c.purchase_price) || 0,
-            list_id: c.listId ?? c.list_id ?? null,
-            list_name: c.listName ?? c.list_name ?? null,
-            total_price: totalPrice,
-            advance_payment: adv,
-            remaining_balance: rem,
-            daily_installment: daily,
-            start_date: String(c.startDate ?? c.start_date ?? new Date().toISOString().split('T')[0]),
-            notes: c.notes ?? null,
-            status: stat,
-            last_payment_date: c.lastPaymentDate ?? c.last_payment_date ?? null,
-            total_paid: paid,
-            rep_name: c.repName ?? c.rep_name ?? null,
-            created_at: String(c.createdAt ?? c.created_at ?? new Date().toISOString()),
-            completed_at: c.completedAt ?? c.completed_at ?? null,
-            updated_at: c.updatedAt ?? c.updated_at ?? new Date().toISOString(),
-            is_edited: Boolean(c.isEdited ?? c.is_edited),
-          };
-        }).filter((r): r is NonNullable<typeof r> => Boolean(r && r.id));
-
-        if (contractFileBatch.length > 0) {
-          try {
-            fileDb.upsertMany("contracts", contractFileBatch);
-          } catch {}
-        }
-
-        const uniqueContractRowsMap = new Map<string, any>();
-        for (const row of contractRows) {
-          if (row && row.id) {
-            uniqueContractRowsMap.set(row.id, row);
-          }
-        }
-        const dedupedContractRows = Array.from(uniqueContractRowsMap.values());
-
-        if (dedupedContractRows.length > 0) {
-          let existingContractSet = new Set<string>(
-            (fileDb.get<any>("contracts") || []).map((x: any) => String(x?.id || ''))
-          );
-          if (isPgConfigured()) {
-            const cIds = dedupedContractRows.map((r) => r.id);
-            const exRows = await executePg(`SELECT id FROM sales WHERE id = ANY($1)`, [cIds]).catch(() => []);
-            if (Array.isArray(exRows)) {
-              existingContractSet = new Set(exRows.map((x: any) => String(x.id)));
-            }
-          }
-          const newlyInsertedContracts = dedupedContractRows.filter((r) => !existingContractSet.has(r.id));
-
-          try {
-            await executePg(`
-              INSERT INTO sales (
-                id, record_number, customer_name, customer_phone, customer_address,
-                item_id, item_name, item_quantity, purchase_price,
-                list_id, list_name, total_price, advance_payment,
-                remaining_balance, daily_installment, start_date, notes,
-                status, last_payment_date, total_paid, rep_name,
-                created_at, completed_at, updated_at, is_edited
-              )
-              SELECT
-                x.id, x.record_number, x.customer_name, x.customer_phone, x.customer_address,
-                x.item_id, x.item_name, COALESCE(x.item_quantity, 1), COALESCE(x.purchase_price, 0),
-                x.list_id, x.list_name, COALESCE(x.total_price, 0), COALESCE(x.advance_payment, 0),
-                COALESCE(x.remaining_balance, 0), COALESCE(x.daily_installment, 0), COALESCE(x.start_date, NOW()::date::text), x.notes,
-                COALESCE(x.status, 'active'), x.last_payment_date, COALESCE(x.total_paid, 0), x.rep_name,
-                COALESCE(x.created_at, NOW()::text), x.completed_at, x.updated_at, COALESCE(x.is_edited, false)
-              FROM jsonb_to_recordset($1::jsonb) AS x(
-                id text, record_number integer, customer_name text, customer_phone text, customer_address text,
-                item_id text, item_name text, item_quantity integer, purchase_price double precision,
-                list_id text, list_name text, total_price double precision, advance_payment double precision,
-                remaining_balance double precision, daily_installment double precision, start_date text, notes text,
-                status text, last_payment_date text, total_paid double precision, rep_name text,
-                created_at text, completed_at text, updated_at text, is_edited boolean
-              )
-              ON CONFLICT (id) DO UPDATE SET
-                record_number = COALESCE(NULLIF(sales.record_number, 0), EXCLUDED.record_number),
-                customer_name = COALESCE(NULLIF(EXCLUDED.customer_name, ''), sales.customer_name),
-                customer_phone = COALESCE(NULLIF(EXCLUDED.customer_phone, ''), sales.customer_phone),
-                customer_address = COALESCE(EXCLUDED.customer_address, sales.customer_address),
-                item_id = COALESCE(EXCLUDED.item_id, sales.item_id),
-                item_name = COALESCE(NULLIF(EXCLUDED.item_name, ''), sales.item_name),
-                item_quantity = CASE WHEN EXCLUDED.item_quantity > 0 THEN EXCLUDED.item_quantity ELSE sales.item_quantity END,
-                purchase_price = CASE WHEN EXCLUDED.purchase_price > 0 THEN EXCLUDED.purchase_price ELSE sales.purchase_price END,
-                list_id = COALESCE(EXCLUDED.list_id, sales.list_id),
-                list_name = COALESCE(EXCLUDED.list_name, sales.list_name),
-                total_price = CASE WHEN EXCLUDED.total_price > 0 THEN EXCLUDED.total_price ELSE sales.total_price END,
-                advance_payment = CASE WHEN EXCLUDED.advance_payment > 0 THEN EXCLUDED.advance_payment ELSE sales.advance_payment END,
-                remaining_balance = EXCLUDED.remaining_balance,
-                daily_installment = CASE WHEN EXCLUDED.daily_installment > 0 THEN EXCLUDED.daily_installment ELSE sales.daily_installment END,
-                start_date = COALESCE(NULLIF(EXCLUDED.start_date, ''), sales.start_date),
-                notes = COALESCE(EXCLUDED.notes, sales.notes),
-                status = EXCLUDED.status,
-                last_payment_date = COALESCE(EXCLUDED.last_payment_date, sales.last_payment_date),
-                total_paid = EXCLUDED.total_paid,
-                rep_name = COALESCE(NULLIF(EXCLUDED.rep_name, ''), sales.rep_name),
-                completed_at = CASE WHEN EXCLUDED.status = 'completed' THEN COALESCE(NULLIF(sales.completed_at, ''), NULLIF(EXCLUDED.completed_at, '')) ELSE NULL END,
-                updated_at = EXCLUDED.updated_at,
-                is_edited = EXCLUDED.is_edited
-            `, [JSON.stringify(dedupedContractRows)]);
-            await executePg(
-              `DELETE FROM deleted_records WHERE record_id = ANY($1)`,
-              [dedupedContractRows.map((r) => r.id)]
-            ).catch(() => {});
-
-            if (newlyInsertedContracts.length > 0) {
-              for (const row of newlyInsertedContracts.slice(0, 15)) {
-                pendingBatchContractNotifications.push(row);
-              }
-            }
-
-            for (const act of contractActions) {
-              if (act?.id) processedIds.push(act.id);
-            }
-          } catch (bulkContractErr) {
-            console.warn('[Batch Sync] Bulk contract upsert error, running per-item fallback:', bulkContractErr);
-            for (const act of contractActions) {
               try {
                 const ok = await processSingleSyncAction(act, true);
                 if (ok && act?.id) processedIds.push(act.id);
@@ -11065,7 +11101,7 @@ async function startServer() {
             FROM payments
             WHERE TRIM(COALESCE(contract_id, '')) = ANY($1)
               AND ${pgPaymentAmtExpr('payments')} > 0
-              AND NOT EXISTS (SELECT 1 FROM deleted_records dr WHERE dr.record_id = payments.id AND (dr.table_name IN ('payments', 'unknown') OR dr.table_name IS NULL))
+              AND NOT EXISTS (SELECT 1 FROM deleted_records dr WHERE dr.record_id = payments.id AND dr.table_name = 'payments')
             GROUP BY TRIM(contract_id)
           ) p
           WHERE TRIM(c.id) = p.contract_id AND c.id = ANY($1)
@@ -11404,152 +11440,25 @@ async function startServer() {
         const targetId = act?.payload?.id || (typeof act?.payload === 'string' ? act?.payload : null);
         const isDelete = act?.type?.startsWith('DELETE_');
 
-        if (!isDelete && targetId && deletedSet.has(targetId)) {
+        const isPaymentCreate = act?.type === 'CREATE_PAYMENT' || act?.type === 'RECORD_PAYMENT' || act?.type === 'ADD_PAYMENT';
+        if (!isDelete && !isPaymentCreate && targetId && deletedSet.has(targetId)) {
           if (act?.id) processedIds.push(act.id);
           continue;
         }
 
-        if (act?.type === 'CREATE_PAYMENT' || act?.type === 'UPDATE_PAYMENT') {
+        if (isPaymentCreate || act?.type === 'UPDATE_PAYMENT') {
+          if (isPaymentCreate && targetId && deletedSet.has(targetId)) {
+            deletedSet.delete(targetId);
+          }
           paymentActions.push(act);
-        } else if (act?.type === 'CREATE_CONTRACT') {
+        } else if (act?.type === 'CREATE_CONTRACT' || act?.type === 'ADD_SALE') {
           contractActions.push(act);
         } else {
           otherActions.push(act);
         }
       }
 
-      // 2. High-Performance Bulk Upsert for Payments (jsonb_to_recordset in 1 single SQL statement)
-      if (paymentActions.length > 0) {
-        const paymentRows = paymentActions.map((act) => {
-          const p = act.payload || {};
-          const amt = Number(p.amount ?? p.amountPaid ?? p.amount_paid) || 0;
-          const cId = p.contractId ?? p.contract_id ?? '';
-          const cName = p.customerName ?? p.customer_name ?? '';
-          const pDate = p.paymentDate ?? p.payment_date ?? new Date().toISOString().split('T')[0];
-          const pNote = p.note ?? p.notes ?? '';
-          const rName = p.repName ?? p.rep_name ?? '';
-          const fId = p.fundId ?? p.fund_id ?? null;
-          const cAt = p.createdAt ?? p.created_at ?? new Date().toISOString();
-          const isEd = Boolean(p.isEdited ?? p.is_edited);
-
-          if (cId) affectedContractIds.add(cId);
-
-          try {
-            fileDb.upsert("payments", {
-              id: p.id,
-              contractId: cId,
-              customerName: cName,
-              amount: amt,
-              amountPaid: amt,
-              paymentDate: pDate,
-              note: pNote,
-              repName: rName,
-              fundId: fId,
-              createdAt: cAt,
-              isEdited: isEd,
-            });
-          } catch (e) {}
-
-          return {
-            id: String(p.id),
-            contract_id: String(cId),
-            customer_name: String(cName),
-            amount: amt,
-            amount_paid: amt,
-            payment_date: String(pDate),
-            note: String(pNote),
-            rep_name: String(rName),
-            fund_id: fId ? String(fId) : null,
-            created_at: String(cAt),
-            is_edited: isEd,
-          };
-        }).filter((r) => r.id);
-
-        const uniquePaymentRowsMap = new Map<string, any>();
-        for (const row of paymentRows) {
-          if (row && row.id) {
-            uniquePaymentRowsMap.set(row.id, row);
-          }
-        }
-        const dedupedPaymentRows = Array.from(uniquePaymentRowsMap.values());
-
-        if (dedupedPaymentRows.length > 0) {
-          try {
-            await executePg(`
-              INSERT INTO payments (
-                id, contract_id, customer_name, amount, amount_paid,
-                payment_date, note, rep_name, fund_id, created_at, is_edited
-              )
-              SELECT
-                x.id,
-                x.contract_id,
-                x.customer_name,
-                COALESCE(x.amount, 0),
-                COALESCE(x.amount_paid, x.amount, 0),
-                x.payment_date,
-                x.note,
-                x.rep_name,
-                x.fund_id,
-                COALESCE(x.created_at, NOW()::text),
-                COALESCE(x.is_edited, false)
-              FROM jsonb_to_recordset($1::jsonb) AS x(
-                id text,
-                contract_id text,
-                customer_name text,
-                amount double precision,
-                amount_paid double precision,
-                payment_date text,
-                note text,
-                rep_name text,
-                fund_id text,
-                created_at text,
-                is_edited boolean
-              )
-              ON CONFLICT (id) DO UPDATE SET
-                contract_id = EXCLUDED.contract_id,
-                customer_name = EXCLUDED.customer_name,
-                amount = EXCLUDED.amount,
-                amount_paid = EXCLUDED.amount_paid,
-                payment_date = EXCLUDED.payment_date,
-                note = EXCLUDED.note,
-                rep_name = EXCLUDED.rep_name,
-                fund_id = EXCLUDED.fund_id,
-                is_edited = EXCLUDED.is_edited
-            `, [JSON.stringify(dedupedPaymentRows)]);
-
-            for (const row of dedupedPaymentRows) {
-              if (row.amount > 0) {
-                const targetFundId = await resolveFundIdForPayment(row.fund_id, row.contract_id);
-                if (targetFundId) {
-                  await recordPaymentFundAdjustment(
-                    row.id,
-                    targetFundId,
-                    row.amount,
-                    row.customer_name || '',
-                    row.rep_name || '',
-                    row.payment_date || '',
-                    false
-                  ).catch(() => {});
-                }
-              }
-            }
-
-            for (const act of paymentActions) {
-              if (act?.id) processedIds.push(act.id);
-            }
-          } catch (bulkPayErr) {
-            console.warn('[Beacon Sync] Bulk payment upsert error, running fallback:', bulkPayErr);
-            for (const act of paymentActions) {
-              try {
-                const ok = await processSingleSyncAction(act, true);
-                if (ok && act?.id) processedIds.push(act.id);
-              } catch (e) {}
-            }
-          }
-        }
-      }
-
-      // 3. High-Performance Bulk Upsert for Contracts (jsonb_to_recordset in 1 single SQL statement)
+      // 2. High-Performance Bulk Upsert for Contracts FIRST so newly created offline contracts exist before their payments
       if (contractActions.length > 0) {
         const batchRecNums = await allocateBatchRecordNumbers(
           contractActions
@@ -11636,55 +11545,61 @@ async function startServer() {
           const newlyInsertedContracts = dedupedContractRows.filter((r) => !existingContractSet.has(r.id));
 
           try {
-            await executePg(`
-              INSERT INTO sales (
-                id, record_number, customer_name, customer_phone, customer_address,
-                item_id, item_name, item_quantity, purchase_price,
-                list_id, list_name, total_price, advance_payment,
-                remaining_balance, daily_installment, start_date, notes,
-                status, last_payment_date, total_paid, rep_name,
-                created_at, completed_at, updated_at, is_edited
-              )
-              SELECT
-                x.id, x.record_number, x.customer_name, x.customer_phone, x.customer_address,
-                x.item_id, x.item_name, COALESCE(x.item_quantity, 1), COALESCE(x.purchase_price, 0),
-                x.list_id, x.list_name, COALESCE(x.total_price, 0), COALESCE(x.advance_payment, 0),
-                COALESCE(x.remaining_balance, 0), COALESCE(x.daily_installment, 0), COALESCE(x.start_date, NOW()::date::text), x.notes,
-                COALESCE(x.status, 'active'), x.last_payment_date, COALESCE(x.total_paid, 0), x.rep_name,
-                COALESCE(x.created_at, NOW()::text), x.completed_at, x.updated_at, COALESCE(x.is_edited, false)
-              FROM jsonb_to_recordset($1::jsonb) AS x(
-                id text, record_number integer, customer_name text, customer_phone text, customer_address text,
-                item_id text, item_name text, item_quantity integer, purchase_price double precision,
-                list_id text, list_name text, total_price double precision, advance_payment double precision,
-                remaining_balance double precision, daily_installment double precision, start_date text, notes text,
-                status text, last_payment_date text, total_paid double precision, rep_name text,
-                created_at text, completed_at text, updated_at text, is_edited boolean
-              )
-              ON CONFLICT (id) DO UPDATE SET
-                record_number = COALESCE(NULLIF(sales.record_number, 0), EXCLUDED.record_number),
-                customer_name = COALESCE(NULLIF(EXCLUDED.customer_name, ''), sales.customer_name),
-                customer_phone = COALESCE(NULLIF(EXCLUDED.customer_phone, ''), sales.customer_phone),
-                customer_address = COALESCE(EXCLUDED.customer_address, sales.customer_address),
-                item_id = COALESCE(EXCLUDED.item_id, sales.item_id),
-                item_name = COALESCE(NULLIF(EXCLUDED.item_name, ''), sales.item_name),
-                item_quantity = CASE WHEN EXCLUDED.item_quantity > 0 THEN EXCLUDED.item_quantity ELSE sales.item_quantity END,
-                purchase_price = CASE WHEN EXCLUDED.purchase_price > 0 THEN EXCLUDED.purchase_price ELSE sales.purchase_price END,
-                list_id = COALESCE(EXCLUDED.list_id, sales.list_id),
-                list_name = COALESCE(EXCLUDED.list_name, sales.list_name),
-                total_price = CASE WHEN EXCLUDED.total_price > 0 THEN EXCLUDED.total_price ELSE sales.total_price END,
-                advance_payment = CASE WHEN EXCLUDED.advance_payment > 0 THEN EXCLUDED.advance_payment ELSE sales.advance_payment END,
-                remaining_balance = EXCLUDED.remaining_balance,
-                daily_installment = CASE WHEN EXCLUDED.daily_installment > 0 THEN EXCLUDED.daily_installment ELSE sales.daily_installment END,
-                start_date = COALESCE(NULLIF(EXCLUDED.start_date, ''), sales.start_date),
-                notes = COALESCE(EXCLUDED.notes, sales.notes),
-                status = EXCLUDED.status,
-                last_payment_date = COALESCE(EXCLUDED.last_payment_date, sales.last_payment_date),
-                total_paid = EXCLUDED.total_paid,
-                rep_name = COALESCE(NULLIF(EXCLUDED.rep_name, ''), sales.rep_name),
-                completed_at = CASE WHEN EXCLUDED.status = 'completed' THEN COALESCE(NULLIF(sales.completed_at, ''), NULLIF(EXCLUDED.completed_at, '')) ELSE NULL END,
-                updated_at = EXCLUDED.updated_at,
-                is_edited = EXCLUDED.is_edited
-            `, [JSON.stringify(dedupedContractRows)]);
+            if (isPgConfigured()) {
+              await executePgStrict(`
+                INSERT INTO sales (
+                  id, record_number, customer_name, customer_phone, customer_address,
+                  item_id, item_name, item_quantity, purchase_price,
+                  list_id, list_name, total_price, advance_payment,
+                  remaining_balance, daily_installment, start_date, notes,
+                  status, last_payment_date, total_paid, rep_name,
+                  created_at, completed_at, updated_at, is_edited
+                )
+                SELECT
+                  x.id, x.record_number, x.customer_name, x.customer_phone, x.customer_address,
+                  x.item_id, x.item_name, COALESCE(x.item_quantity, 1), COALESCE(x.purchase_price, 0),
+                  x.list_id, x.list_name, COALESCE(x.total_price, 0), COALESCE(x.advance_payment, 0),
+                  COALESCE(x.remaining_balance, 0), COALESCE(x.daily_installment, 0), COALESCE(x.start_date, NOW()::date::text), x.notes,
+                  COALESCE(x.status, 'active'), x.last_payment_date, COALESCE(x.total_paid, 0), x.rep_name,
+                  COALESCE(x.created_at, NOW()::text), x.completed_at, x.updated_at, COALESCE(x.is_edited, false)
+                FROM jsonb_to_recordset($1::jsonb) AS x(
+                  id text, record_number integer, customer_name text, customer_phone text, customer_address text,
+                  item_id text, item_name text, item_quantity integer, purchase_price double precision,
+                  list_id text, list_name text, total_price double precision, advance_payment double precision,
+                  remaining_balance double precision, daily_installment double precision, start_date text, notes text,
+                  status text, last_payment_date text, total_paid double precision, rep_name text,
+                  created_at text, completed_at text, updated_at text, is_edited boolean
+                )
+                ON CONFLICT (id) DO UPDATE SET
+                  record_number = COALESCE(NULLIF(sales.record_number, 0), EXCLUDED.record_number),
+                  customer_name = COALESCE(NULLIF(EXCLUDED.customer_name, ''), sales.customer_name),
+                  customer_phone = COALESCE(NULLIF(EXCLUDED.customer_phone, ''), sales.customer_phone),
+                  customer_address = COALESCE(EXCLUDED.customer_address, sales.customer_address),
+                  item_id = COALESCE(EXCLUDED.item_id, sales.item_id),
+                  item_name = COALESCE(NULLIF(EXCLUDED.item_name, ''), sales.item_name),
+                  item_quantity = CASE WHEN EXCLUDED.item_quantity > 0 THEN EXCLUDED.item_quantity ELSE sales.item_quantity END,
+                  purchase_price = CASE WHEN EXCLUDED.purchase_price > 0 THEN EXCLUDED.purchase_price ELSE sales.purchase_price END,
+                  list_id = COALESCE(EXCLUDED.list_id, sales.list_id),
+                  list_name = COALESCE(EXCLUDED.list_name, sales.list_name),
+                  total_price = CASE WHEN EXCLUDED.total_price > 0 THEN EXCLUDED.total_price ELSE sales.total_price END,
+                  advance_payment = CASE WHEN EXCLUDED.advance_payment > 0 THEN EXCLUDED.advance_payment ELSE sales.advance_payment END,
+                  remaining_balance = EXCLUDED.remaining_balance,
+                  daily_installment = CASE WHEN EXCLUDED.daily_installment > 0 THEN EXCLUDED.daily_installment ELSE sales.daily_installment END,
+                  start_date = COALESCE(NULLIF(EXCLUDED.start_date, ''), sales.start_date),
+                  notes = COALESCE(EXCLUDED.notes, sales.notes),
+                  status = EXCLUDED.status,
+                  last_payment_date = COALESCE(EXCLUDED.last_payment_date, sales.last_payment_date),
+                  total_paid = EXCLUDED.total_paid,
+                  rep_name = COALESCE(NULLIF(EXCLUDED.rep_name, ''), sales.rep_name),
+                  completed_at = CASE WHEN EXCLUDED.status = 'completed' THEN COALESCE(NULLIF(sales.completed_at, ''), NULLIF(EXCLUDED.completed_at, '')) ELSE NULL END,
+                  updated_at = EXCLUDED.updated_at,
+                  is_edited = EXCLUDED.is_edited
+              `, [JSON.stringify(dedupedContractRows)]);
+              await executePg(
+                `DELETE FROM deleted_records WHERE record_id = ANY($1)`,
+                [dedupedContractRows.map((r) => r.id)]
+              ).catch(() => {});
+            }
 
             for (const row of newlyInsertedContracts.slice(0, 15)) {
               const cListId = await resolvePushListId(row.id, row.customer_name, row.list_id, row.list_name);
@@ -11706,6 +11621,149 @@ async function startServer() {
           } catch (bulkContractErr) {
             console.warn('[Beacon Sync] Bulk contract upsert error, running fallback:', bulkContractErr);
             for (const act of contractActions) {
+              try {
+                const ok = await processSingleSyncAction(act, true);
+                if (ok && act?.id) processedIds.push(act.id);
+              } catch (e) {}
+            }
+          }
+        }
+      }
+
+      // 3. High-Performance Bulk Upsert for Payments (jsonb_to_recordset in 1 single SQL statement)
+      if (paymentActions.length > 0) {
+        const paymentRows = paymentActions.map((act) => {
+          const p = act.payload || {};
+          const amt = Number(p.amount ?? p.amountPaid ?? p.amount_paid) || 0;
+          if (!p.id || amt <= 0) return null;
+          const cId = p.contractId ?? p.contract_id ?? '';
+          const cName = p.customerName ?? p.customer_name ?? '';
+          const pDate = p.paymentDate ?? p.payment_date ?? new Date().toISOString().split('T')[0];
+          const pNote = p.note ?? p.notes ?? '';
+          const rName = p.repName ?? p.rep_name ?? '';
+          const fId = p.fundId ?? p.fund_id ?? null;
+          const cAt = p.createdAt ?? p.created_at ?? new Date().toISOString();
+          const isEd = Boolean(p.isEdited ?? p.is_edited);
+
+          if (cId) affectedContractIds.add(cId);
+
+          try {
+            fileDb.upsert("payments", {
+              id: p.id,
+              contractId: cId,
+              customerName: cName,
+              amount: amt,
+              amountPaid: amt,
+              paymentDate: pDate,
+              note: pNote,
+              repName: rName,
+              fundId: fId,
+              createdAt: cAt,
+              isEdited: isEd,
+            });
+          } catch (e) {}
+
+          return {
+            id: String(p.id),
+            contract_id: String(cId),
+            customer_name: String(cName),
+            amount: amt,
+            amount_paid: amt,
+            payment_date: String(pDate),
+            note: String(pNote),
+            rep_name: String(rName),
+            fund_id: fId ? String(fId) : null,
+            created_at: String(cAt),
+            is_edited: isEd,
+          };
+        }).filter((r): r is NonNullable<typeof r> => Boolean(r && r.id));
+
+        const uniquePaymentRowsMap = new Map<string, any>();
+        for (const row of paymentRows) {
+          if (row && row.id) {
+            uniquePaymentRowsMap.set(row.id, row);
+          }
+        }
+        const dedupedPaymentRows = Array.from(uniquePaymentRowsMap.values());
+
+        if (dedupedPaymentRows.length === 0) {
+          console.warn('[Beacon Sync] Skipping invalid zero-amount/missing-id payment actions:', paymentActions.length);
+          for (const act of paymentActions) {
+            if (act?.id) processedIds.push(act.id);
+          }
+        } else {
+          try {
+            if (isPgConfigured()) {
+              await executePgStrict(`
+                INSERT INTO payments (
+                  id, contract_id, customer_name, amount, amount_paid,
+                  payment_date, note, rep_name, fund_id, created_at, is_edited
+                )
+                SELECT
+                  x.id,
+                  x.contract_id,
+                  x.customer_name,
+                  COALESCE(x.amount, 0),
+                  COALESCE(x.amount_paid, x.amount, 0),
+                  x.payment_date,
+                  x.note,
+                  x.rep_name,
+                  x.fund_id,
+                  COALESCE(x.created_at, NOW()::text),
+                  COALESCE(x.is_edited, false)
+                FROM jsonb_to_recordset($1::jsonb) AS x(
+                  id text,
+                  contract_id text,
+                  customer_name text,
+                  amount double precision,
+                  amount_paid double precision,
+                  payment_date text,
+                  note text,
+                  rep_name text,
+                  fund_id text,
+                  created_at text,
+                  is_edited boolean
+                )
+                ON CONFLICT (id) DO UPDATE SET
+                  contract_id = COALESCE(NULLIF(EXCLUDED.contract_id, ''), payments.contract_id),
+                  customer_name = COALESCE(NULLIF(EXCLUDED.customer_name, ''), payments.customer_name),
+                  amount = EXCLUDED.amount,
+                  amount_paid = EXCLUDED.amount_paid,
+                  payment_date = COALESCE(NULLIF(EXCLUDED.payment_date, ''), payments.payment_date),
+                  note = COALESCE(EXCLUDED.note, payments.note),
+                  rep_name = COALESCE(NULLIF(EXCLUDED.rep_name, ''), payments.rep_name),
+                  fund_id = COALESCE(EXCLUDED.fund_id, payments.fund_id),
+                  is_edited = EXCLUDED.is_edited
+              `, [JSON.stringify(dedupedPaymentRows)]);
+              await executePg(
+                `DELETE FROM deleted_records WHERE record_id = ANY($1)`,
+                [dedupedPaymentRows.map((r) => r.id)]
+              ).catch(() => {});
+            }
+
+            for (const row of dedupedPaymentRows) {
+              if (row.amount > 0) {
+                const targetFundId = await resolveFundIdForPayment(row.fund_id, row.contract_id);
+                if (targetFundId) {
+                  await recordPaymentFundAdjustment(
+                    row.id,
+                    targetFundId,
+                    row.amount,
+                    row.customer_name || '',
+                    row.rep_name || '',
+                    row.payment_date || '',
+                    false
+                  ).catch(() => {});
+                }
+              }
+            }
+
+            for (const act of paymentActions) {
+              if (act?.id) processedIds.push(act.id);
+            }
+          } catch (bulkPayErr) {
+            console.warn('[Beacon Sync] Bulk payment upsert error, running fallback:', bulkPayErr);
+            for (const act of paymentActions) {
               try {
                 const ok = await processSingleSyncAction(act, true);
                 if (ok && act?.id) processedIds.push(act.id);
