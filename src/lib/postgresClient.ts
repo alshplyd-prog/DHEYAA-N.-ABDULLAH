@@ -481,7 +481,15 @@ export function purgeDeletedIdsFromAllCaches(ids: string[]) {
     const pendingActions = getPendingQueueSync().filter((a) => a && a.status !== 'synced');
     const protectedPendingIds = new Set<string>();
     for (const act of pendingActions) {
-      if (act.type?.startsWith('CREATE_') || act.type?.startsWith('UPDATE_') || act.type === 'ADD_PAYMENT' || act.type === 'APPOINTMENT_CREATE') {
+      if (
+        act.type?.startsWith('CREATE_') ||
+        act.type?.startsWith('UPDATE_') ||
+        act.type === 'ADD_PAYMENT' ||
+        act.type === 'RECORD_PAYMENT' ||
+        act.type === 'ADD_SALE' ||
+        act.type === 'APPOINTMENT_CREATE' ||
+        act.type === 'CUSTOMER_CREATE'
+      ) {
         const pid = act.payload?.id;
         if (pid) protectedPendingIds.add(String(pid));
       }
@@ -501,7 +509,6 @@ export function purgeDeletedIdsFromAllCaches(ids: string[]) {
       const filtered = cached.filter((item: any) => {
         if (!item || !item.id) return false;
         if (purgeSet.has(String(item.id))) return false;
-        if (tbl === 'payments' && item.contractId && purgeSet.has(String(item.contractId))) return false;
         return true;
       });
       if (filtered.length !== cached.length) {
@@ -2762,16 +2769,28 @@ export async function reconcileAllLocalWithDatabase(options?: {
         }
 
         if (Array.isArray(data.customers)) {
-          setLocalCache('customers', mergeRemoteWithPendingLocal('customers', data.customers), { fromRemote: true, skipMirror: true });
+          const existingLocalCustomers = getLocalCache<any>('customers');
+          const looksSuspiciousEmptyCust = data.customers.length === 0 && existingLocalCustomers.length > 0 && (Array.isArray(data.contracts) ? data.contracts.length > 0 : true);
+          if (!looksSuspiciousEmptyCust) {
+            setLocalCache('customers', mergeRemoteWithPendingLocal('customers', data.customers), { fromRemote: true, skipMirror: true });
+          } else {
+            console.warn('[Sync] Skipping empty remote customers payload while local customers exist');
+          }
         }
 
         // 2. Process contracts and recalculate totalPaid (الواصل) and remainingBalance (الباقي)
         if (Array.isArray(data.contracts)) {
-          const mergedContracts = mergeRemoteWithPendingLocal('contracts', data.contracts);
-          const currentPayments = getLocalCache<any>('payments');
-          const recalculated = recalculateAllContractsFromPayments(mergedContracts, currentPayments, false);
-          const enriched = enrichContractsWithCustomerLocations(recalculated, data.customers);
-          setLocalCache('contracts', enriched, { fromRemote: true, skipMirror: true });
+          const existingLocalContracts = getLocalCache<any>('contracts');
+          const looksSuspiciousEmptyContracts = data.contracts.length === 0 && existingLocalContracts.length > 0 && (Array.isArray(data.payments) && data.payments.length > 0);
+          if (!looksSuspiciousEmptyContracts) {
+            const mergedContracts = mergeRemoteWithPendingLocal('contracts', data.contracts);
+            const currentPayments = getLocalCache<any>('payments');
+            const recalculated = recalculateAllContractsFromPayments(mergedContracts, currentPayments, false);
+            const enriched = enrichContractsWithCustomerLocations(recalculated, data.customers);
+            setLocalCache('contracts', enriched, { fromRemote: true, skipMirror: true });
+          } else {
+            console.warn('[Sync] Skipping empty remote contracts payload while local contracts exist and payments are non-empty');
+          }
         } else {
           recalculateAllContractsFromPayments(undefined, undefined, true);
         }
@@ -5436,14 +5455,28 @@ export async function forceRefreshAllDataFromPostgres(options?: { skipFlush?: bo
                 console.warn('[Reconcile] Skipping empty remote payments payload while local payments exist and contracts are non-empty');
               }
             }
-            if (Array.isArray(data.customers)) setLocalCache('customers', mergeRemoteWithPendingLocal('customers', data.customers), { fromRemote: true, skipMirror: true });
+            if (Array.isArray(data.customers)) {
+              const existingLocalCustomers = getLocalCache<any>('customers');
+              const looksSuspiciousEmptyCust = data.customers.length === 0 && existingLocalCustomers.length > 0 && (Array.isArray(data.contracts) ? data.contracts.length > 0 : true);
+              if (!looksSuspiciousEmptyCust) {
+                setLocalCache('customers', mergeRemoteWithPendingLocal('customers', data.customers), { fromRemote: true, skipMirror: true });
+              } else {
+                console.warn('[Reconcile] Skipping empty remote customers payload while local customers exist');
+              }
+            }
             // Recalculate contracts with all payments
             if (Array.isArray(data.contracts)) {
-              const mergedContracts = mergeRemoteWithPendingLocal('contracts', data.contracts);
-              const currentPayments = getLocalCache<any>('payments');
-              const recalculated = recalculateAllContractsFromPayments(mergedContracts, currentPayments, false);
-              const enriched = enrichContractsWithCustomerLocations(recalculated, data.customers);
-              setLocalCache('contracts', enriched, { fromRemote: true, skipMirror: true });
+              const existingLocalContracts = getLocalCache<any>('contracts');
+              const looksSuspiciousEmptyContracts = data.contracts.length === 0 && existingLocalContracts.length > 0 && (Array.isArray(data.payments) && data.payments.length > 0);
+              if (!looksSuspiciousEmptyContracts) {
+                const mergedContracts = mergeRemoteWithPendingLocal('contracts', data.contracts);
+                const currentPayments = getLocalCache<any>('payments');
+                const recalculated = recalculateAllContractsFromPayments(mergedContracts, currentPayments, false);
+                const enriched = enrichContractsWithCustomerLocations(recalculated, data.customers);
+                setLocalCache('contracts', enriched, { fromRemote: true, skipMirror: true });
+              } else {
+                console.warn('[Reconcile] Skipping empty remote contracts payload while local contracts exist and payments are non-empty');
+              }
             } else {
               recalculateAllContractsFromPayments(undefined, undefined, true);
             }

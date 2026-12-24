@@ -219,6 +219,28 @@ function buildCustomersFromContracts(contractsList: any[], existingCustomers: an
       }
     }
   }
+  // Preserve any existing standalone customers who don't have a contract yet (never auto-drop customers)
+  for (const cu of existingCustomers) {
+    const cuName = (cu?.name || "").trim();
+    if (!cuName) continue;
+    const nk = cuName.toLowerCase();
+    if (!custMap.has(nk)) {
+      custMap.set(nk, {
+        ...cu,
+        id: cu.id || `cust-${Buffer.from(cuName).toString("base64").replace(/=/g, "")}`,
+        name: cuName,
+        phone: cu.phone || "",
+        address: cu.address || "",
+        listId: cu.listId || cu.list_id || "",
+        listName: cu.listName || cu.list_name || "",
+        status: cu.status || "active",
+        totalPurchases: Number(cu.totalPurchases ?? cu.total_purchases) || 0,
+        totalPaid: Number(cu.totalPaid ?? cu.total_paid) || 0,
+        remainingBalance: Number(cu.remainingBalance ?? cu.remaining_balance) || 0,
+        sales_count: Number(cu.sales_count) || 0,
+      });
+    }
+  }
   return Array.from(custMap.values()).sort((a, b) => (a.name || "").localeCompare(b.name || ""));
 }
 
@@ -499,7 +521,7 @@ const pgActiveSalesWhere = (alias = 's') => {
   const nameCol = `${prefix}customer_name`;
   return `TRIM(COALESCE(${nameCol}, '')) != ''
     AND ${idCol} NOT LIKE 'pay_%' AND ${idCol} NOT LIKE 'fund_%' AND ${idCol} NOT LIKE 'emp_%' AND ${idCol} NOT LIKE 'item_%' AND ${idCol} NOT LIKE 'ft_%' AND ${idCol} NOT LIKE 'emptx_%' AND ${idCol} NOT LIKE 'conflict_%'
-    AND NOT EXISTS (SELECT 1 FROM deleted_records dr WHERE dr.record_id = ${idCol} AND (dr.table_name IN ('sales', 'contracts', 'unknown') OR dr.table_name IS NULL))`;
+    AND NOT EXISTS (SELECT 1 FROM deleted_records dr WHERE dr.record_id = ${idCol} AND dr.table_name IN ('sales', 'contracts'))`;
 };
 
 const pgActivePaymentsWhere = (alias = 'p') => {
@@ -3349,96 +3371,8 @@ async function startServer() {
     try {
       await ensureLocationSchemaInPg();
 
-      // 1. Purge deleted records from customers table that have NO active contract in sales
-      await executePg(`
-        DELETE FROM customers c
-        WHERE c.id IN (
-          SELECT record_id FROM deleted_records 
-          WHERE table_name IN ('customers', 'sales', 'contracts', 'unknown') OR table_name IS NULL
-        )
-        AND NOT EXISTS (
-          SELECT 1 FROM sales s
-          WHERE (
-            ${pgNormName('s.customer_name')} = ${pgNormName('c.name')}
-            OR s.customer_id = c.id
-            OR s.id = c.id
-          )
-          AND ${pgActiveSalesWhere('s')}
-        )
-      `).catch(() => {});
-
-      // 2. Automatically delete orphaned customers who have no active contracts in sales
-      const orphaned = await executePg(`
-        SELECT c.id FROM customers c
-        WHERE NOT EXISTS (
-          SELECT 1 FROM sales s 
-          WHERE (
-            ${pgNormName('s.customer_name')} = ${pgNormName('c.name')}
-            OR s.customer_id = c.id
-            OR s.id = c.id
-          )
-            AND ${pgActiveSalesWhere('s')}
-        )
-      `).catch(() => []);
-
-      if (Array.isArray(orphaned) && orphaned.length > 0) {
-        const orphanIds = orphaned.map((o: any) => o.id).filter(Boolean);
-        if (orphanIds.length > 0) {
-          await executePg(
-            `INSERT INTO deleted_records (record_id, table_name)
-             SELECT unnest($1::text[]), 'customers'
-             ON CONFLICT (record_id) DO NOTHING`,
-            [orphanIds]
-          ).catch(() => {});
-          await executePg(`DELETE FROM customers WHERE id = ANY($1)`, [orphanIds]).catch(() => {});
-          for (const oid of orphanIds) {
-            fileDb.delete("customers", oid);
-          }
-        }
-      }
-
-      // 2b. Deduplicate customers table so there is strictly 1 row per normalized customer name
-      const allCustRows = await executePg(`
-        SELECT id, name, latitude, longitude, location_address, location_updated_at, location_cleared_at, created_at
-        FROM customers
-        ORDER BY created_at ASC NULLS LAST, id ASC
-      `).catch(() => []);
-
-      if (Array.isArray(allCustRows) && allCustRows.length > 1) {
-        const custGroups = new Map<string, any[]>();
-        for (const cr of allCustRows) {
-          const nk = normalizeEntityName(cr?.name);
-          if (!nk) continue;
-          if (!custGroups.has(nk)) custGroups.set(nk, []);
-          custGroups.get(nk)!.push(cr);
-        }
-        for (const [, grp] of custGroups) {
-          if (grp.length > 1) {
-            // Prefer row with valid coordinates or deterministic ID, else earliest
-            grp.sort((a, b) => {
-              const aHasLoc = a.latitude != null && Number(a.latitude) !== 0 ? 1 : 0;
-              const bHasLoc = b.latitude != null && Number(b.latitude) !== 0 ? 1 : 0;
-              if (aHasLoc !== bHasLoc) return bHasLoc - aHasLoc;
-              const aDet = String(a.id || '').startsWith('cust-') ? 1 : 0;
-              const bDet = String(b.id || '').startsWith('cust-') ? 1 : 0;
-              if (aDet !== bDet) return bDet - aDet;
-              return String(a.id || '').localeCompare(String(b.id || ''));
-            });
-            const primary = grp[0];
-            const dupes = grp.slice(1);
-            const dupIds = dupes.map((d) => d.id).filter(Boolean);
-            if (dupIds.length > 0) {
-              await executePg(`UPDATE sales SET customer_id = $1 WHERE customer_id = ANY($2)`, [primary.id, dupIds]).catch(() => {});
-              await executePg(`DELETE FROM customers WHERE id = ANY($1)`, [dupIds]).catch(() => {});
-              await executePg(
-                `INSERT INTO deleted_records (record_id, table_name) SELECT unnest($1::text[]), 'customers' ON CONFLICT (record_id) DO NOTHING`,
-                [dupIds]
-              ).catch(() => {});
-              for (const did of dupIds) fileDb.delete("customers", did);
-            }
-          }
-        }
-      }
+      // Automatic deletion/tombstoning of customers is disabled:
+      // customers must ONLY be deleted when explicitly requested via delete buttons.
 
       // 3. Insert any missing customers from active sales AND sync totals/details into customers table
       const activeSales = await executePg(`
@@ -3493,7 +3427,7 @@ async function startServer() {
           FROM customers c
           WHERE ${pgNormName('s.customer_name')} = ${pgNormName('c.name')}
             AND (s.customer_id IS NULL OR s.customer_id = '' OR s.customer_id != c.id)
-            AND NOT EXISTS (SELECT 1 FROM deleted_records dr WHERE dr.record_id = s.id AND (dr.table_name IN ('sales', 'contracts', 'unknown') OR dr.table_name IS NULL))
+            AND NOT EXISTS (SELECT 1 FROM deleted_records dr WHERE dr.record_id = s.id AND dr.table_name IN ('sales', 'contracts'))
         `).catch(() => {});
 
         // Update aggregate purchases, paid, remaining, status across all customers directly from live payments + active sales
@@ -3633,7 +3567,7 @@ async function startServer() {
       // Refresh fileDb customers snapshot from PG so FileDB stays 1:1 with PG
       const freshCusts = await executePg(`
         SELECT * FROM customers c
-        WHERE NOT EXISTS (SELECT 1 FROM deleted_records dr WHERE dr.record_id = c.id AND (dr.table_name = 'customers' OR dr.table_name = 'unknown'))
+        WHERE NOT EXISTS (SELECT 1 FROM deleted_records dr WHERE dr.record_id = c.id AND dr.table_name = 'customers')
         ORDER BY c.name ASC
       `).catch(() => null);
       if (Array.isArray(freshCusts)) {
@@ -3651,13 +3585,8 @@ async function startServer() {
 
     if (isPgConfigured()) {
       try {
-        // Purge only invalid/zero-amount/wrong-prefix/explicitly tombstoned payments (never auto-delete valid payments whose contract may still be syncing)
-        await executePg(`
-          DELETE FROM payments 
-          WHERE ${pgPaymentAmtExpr('payments')} <= 0
-             OR id LIKE 'contract_%' OR id LIKE 'emp_%' OR id LIKE 'item_%' OR id LIKE 'fund_%'
-             OR id IN (SELECT record_id FROM deleted_records WHERE table_name = 'payments');
-        `).catch(() => {});
+        // Automatic deletion of payments during balance sync is disabled;
+        // payments are only deleted through explicit delete endpoints.
 
         // Permanently bind any legacy orphan payments (without contract_id) to at most the earliest active matching contract
         await executePg(`
@@ -4237,7 +4166,18 @@ async function startServer() {
       ];
 
       console.log(`[POST /api/contracts] Inserting contract ${id} for customer ${saved.customerName}...`);
-      await executePg(sql1, vals);
+      if (isPgConfigured()) {
+        try {
+          await executePgStrict(sql1, vals);
+        } catch (pgErr: any) {
+          console.error(`[POST /api/contracts] PostgreSQL write failed for ${id}:`, pgErr?.message || pgErr);
+          return res.status(503).json({
+            success: false,
+            error: "Database write failed, please retry",
+            retryable: true,
+          });
+        }
+      }
       await executePg("DELETE FROM deleted_records WHERE record_id = $1", [id]).catch(() => {});
       await upsertCustomerFromSaleInPg(saved).catch(() => {});
       scheduleBackgroundHousekeeping({ resequence: true });
@@ -4612,10 +4552,22 @@ async function startServer() {
 
       if (setClauses.length > 0) {
         values.push(id);
-        const updatedRows = await executePg(
-          `UPDATE sales SET ${setClauses.join(', ')} WHERE id = $${idx} RETURNING *`,
-          values
-        );
+        let updatedRows: any[] = [];
+        if (isPgConfigured()) {
+          try {
+            updatedRows = await executePgStrict(
+              `UPDATE sales SET ${setClauses.join(', ')} WHERE id = $${idx} RETURNING *`,
+              values
+            );
+          } catch (pgErr: any) {
+            console.error(`[PUT /api/contracts/:id] PostgreSQL update failed for ${id}:`, pgErr?.message || pgErr);
+            return res.status(503).json({
+              success: false,
+              error: "Database update failed, please retry",
+              retryable: true,
+            });
+          }
+        }
         await executePg("DELETE FROM deleted_records WHERE record_id = $1", [id]).catch(() => {});
 
         if (hasLatOrLng) {
@@ -6053,7 +6005,7 @@ async function startServer() {
           FROM customers c
           WHERE NOT EXISTS (
             SELECT 1 FROM deleted_records dr 
-            WHERE dr.record_id = c.id AND (dr.table_name IN ('customers', 'unknown') OR dr.table_name IS NULL)
+            WHERE dr.record_id = c.id AND dr.table_name = 'customers'
           )
           ORDER BY c.name ASC
         `).catch(() => null);
@@ -6112,33 +6064,42 @@ async function startServer() {
 
       if (isPgConfigured()) {
         await ensureLocationSchemaInPg();
-        await executePg(`
-          INSERT INTO customers (
-            id, name, phone, address, list_id, list_name, notes,
-            total_purchases, total_paid, remaining_balance, status,
-            latitude, longitude, location_address, location_updated_at
-          )
-          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
-          ON CONFLICT (id) DO UPDATE SET
-            name = EXCLUDED.name,
-            phone = COALESCE(NULLIF(TRIM(EXCLUDED.phone), ''), customers.phone),
-            address = COALESCE(NULLIF(TRIM(EXCLUDED.address), ''), customers.address),
-            list_id = COALESCE(EXCLUDED.list_id, customers.list_id),
-            list_name = COALESCE(EXCLUDED.list_name, customers.list_name),
-            notes = COALESCE(NULLIF(TRIM(EXCLUDED.notes), ''), customers.notes),
-            total_purchases = EXCLUDED.total_purchases,
-            total_paid = EXCLUDED.total_paid,
-            remaining_balance = EXCLUDED.remaining_balance,
-            status = EXCLUDED.status,
-            latitude = CASE WHEN $16::boolean AND (customers.latitude IS NULL OR customers.latitude = 0) AND (customers.location_cleared_at IS NULL OR customers.location_cleared_at = '') THEN EXCLUDED.latitude ELSE customers.latitude END,
-            longitude = CASE WHEN $16::boolean AND (customers.longitude IS NULL OR customers.longitude = 0) AND (customers.location_cleared_at IS NULL OR customers.location_cleared_at = '') THEN EXCLUDED.longitude ELSE customers.longitude END,
-            location_address = CASE WHEN $16::boolean AND (customers.location_address IS NULL OR customers.location_address = '') AND (customers.location_cleared_at IS NULL OR customers.location_cleared_at = '') THEN EXCLUDED.location_address ELSE customers.location_address END,
-            location_updated_at = CASE WHEN $16::boolean AND (customers.location_updated_at IS NULL OR customers.location_updated_at = '') AND (customers.location_cleared_at IS NULL OR customers.location_cleared_at = '') THEN EXCLUDED.location_updated_at ELSE customers.location_updated_at END
-        `, [
-          id, name, phone, address, listId, listName, notes,
-          totalPurchases, totalPaid, remainingBalance, status,
-          latVal, lngVal, locAddrVal, locUpdVal, hasValidCoords
-        ]).catch(() => {});
+        try {
+          await executePgStrict(`
+            INSERT INTO customers (
+              id, name, phone, address, list_id, list_name, notes,
+              total_purchases, total_paid, remaining_balance, status,
+              latitude, longitude, location_address, location_updated_at
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+            ON CONFLICT (id) DO UPDATE SET
+              name = EXCLUDED.name,
+              phone = COALESCE(NULLIF(TRIM(EXCLUDED.phone), ''), customers.phone),
+              address = COALESCE(NULLIF(TRIM(EXCLUDED.address), ''), customers.address),
+              list_id = COALESCE(EXCLUDED.list_id, customers.list_id),
+              list_name = COALESCE(EXCLUDED.list_name, customers.list_name),
+              notes = COALESCE(NULLIF(TRIM(EXCLUDED.notes), ''), customers.notes),
+              total_purchases = EXCLUDED.total_purchases,
+              total_paid = EXCLUDED.total_paid,
+              remaining_balance = EXCLUDED.remaining_balance,
+              status = EXCLUDED.status,
+              latitude = CASE WHEN $16::boolean AND (customers.latitude IS NULL OR customers.latitude = 0) AND (customers.location_cleared_at IS NULL OR customers.location_cleared_at = '') THEN EXCLUDED.latitude ELSE customers.latitude END,
+              longitude = CASE WHEN $16::boolean AND (customers.longitude IS NULL OR customers.longitude = 0) AND (customers.location_cleared_at IS NULL OR customers.location_cleared_at = '') THEN EXCLUDED.longitude ELSE customers.longitude END,
+              location_address = CASE WHEN $16::boolean AND (customers.location_address IS NULL OR customers.location_address = '') AND (customers.location_cleared_at IS NULL OR customers.location_cleared_at = '') THEN EXCLUDED.location_address ELSE customers.location_address END,
+              location_updated_at = CASE WHEN $16::boolean AND (customers.location_updated_at IS NULL OR customers.location_updated_at = '') AND (customers.location_cleared_at IS NULL OR customers.location_cleared_at = '') THEN EXCLUDED.location_updated_at ELSE customers.location_updated_at END
+          `, [
+            id, name, phone, address, listId, listName, notes,
+            totalPurchases, totalPaid, remainingBalance, status,
+            latVal, lngVal, locAddrVal, locUpdVal, hasValidCoords
+          ]);
+        } catch (pgErr: any) {
+          console.error(`[POST /api/customers] PostgreSQL write failed for ${id}:`, pgErr?.message || pgErr);
+          return res.status(503).json({
+            success: false,
+            error: "Database write failed, please retry",
+            retryable: true,
+          });
+        }
         await executePg(`DELETE FROM deleted_records WHERE record_id = $1`, [id]).catch(() => {});
       }
 
@@ -6189,38 +6150,48 @@ async function startServer() {
 
       if (isPgConfigured()) {
         await ensureLocationSchemaInPg();
-        const updCust = await executePg(`
-          UPDATE customers SET
-            name = COALESCE($1, name),
-            phone = COALESCE($2, phone),
-            address = COALESCE($3, address),
-            list_id = COALESCE($4, list_id),
-            list_name = COALESCE($5, list_name),
-            notes = COALESCE($6, notes),
-            status = COALESCE($7, status),
-            latitude = CASE WHEN $8::boolean THEN $9::double precision ELSE latitude END,
-            longitude = CASE WHEN $8::boolean THEN $10::double precision ELSE longitude END,
-            location_address = CASE WHEN $8::boolean THEN $11::text ELSE COALESCE($11, location_address) END,
-            location_updated_at = CASE WHEN $8::boolean THEN $12::text ELSE COALESCE($12, location_updated_at) END,
-            location_cleared_at = CASE WHEN $8::boolean THEN $13::text ELSE COALESCE($13, location_cleared_at) END
-          WHERE id = $14
-          RETURNING name
-        `, [
-          b.name ?? null,
-          b.phone ?? null,
-          b.address ?? null,
-          b.listId ?? b.list_id ?? null,
-          b.listName ?? b.list_name ?? null,
-          b.notes ?? null,
-          b.status ?? null,
-          hasLocationUpdate,
-          latVal ?? null,
-          lngVal ?? null,
-          locAddrVal ?? null,
-          locUpdVal ?? null,
-          locClearedVal ?? null,
-          id
-        ]).catch(() => []);
+        let updCust: any[] = [];
+        try {
+          updCust = await executePgStrict(`
+            UPDATE customers SET
+              name = COALESCE($1, name),
+              phone = COALESCE($2, phone),
+              address = COALESCE($3, address),
+              list_id = COALESCE($4, list_id),
+              list_name = COALESCE($5, list_name),
+              notes = COALESCE($6, notes),
+              status = COALESCE($7, status),
+              latitude = CASE WHEN $8::boolean THEN $9::double precision ELSE latitude END,
+              longitude = CASE WHEN $8::boolean THEN $10::double precision ELSE longitude END,
+              location_address = CASE WHEN $8::boolean THEN $11::text ELSE COALESCE($11, location_address) END,
+              location_updated_at = CASE WHEN $8::boolean THEN $12::text ELSE COALESCE($12, location_updated_at) END,
+              location_cleared_at = CASE WHEN $8::boolean THEN $13::text ELSE COALESCE($13, location_cleared_at) END
+            WHERE id = $14
+            RETURNING name
+          `, [
+            b.name ?? null,
+            b.phone ?? null,
+            b.address ?? null,
+            b.listId ?? b.list_id ?? null,
+            b.listName ?? b.list_name ?? null,
+            b.notes ?? null,
+            b.status ?? null,
+            hasLocationUpdate,
+            latVal ?? null,
+            lngVal ?? null,
+            locAddrVal ?? null,
+            locUpdVal ?? null,
+            locClearedVal ?? null,
+            id
+          ]);
+        } catch (pgErr: any) {
+          console.error(`[PUT /api/customers/:id] PostgreSQL update failed for ${id}:`, pgErr?.message || pgErr);
+          return res.status(503).json({
+            success: false,
+            error: "Database update failed, please retry",
+            retryable: true,
+          });
+        }
 
         if (hasLocationUpdate) {
           const custName = updCust?.[0]?.name || b.name || null;
@@ -8507,40 +8478,47 @@ async function startServer() {
             cAt, compAt, upAt, isEd,
             lat, lng, locAddr, locUpAt, locClrAt
           ];
-          await executePg(
-            `INSERT INTO sales (id, record_number, customer_name, customer_phone, customer_address, item_id, item_name, item_quantity, purchase_price, list_id, list_name, total_price, advance_payment, remaining_balance, daily_installment, start_date, notes, status, last_payment_date, total_paid, rep_name, created_at, completed_at, updated_at, is_edited, latitude, longitude, location_address, location_updated_at, location_cleared_at)
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30)
-             ON CONFLICT (id) DO UPDATE SET
-               record_number=COALESCE(NULLIF(sales.record_number, 0), EXCLUDED.record_number),
-               customer_name=COALESCE(NULLIF(EXCLUDED.customer_name, ''), sales.customer_name),
-               customer_phone=COALESCE(NULLIF(EXCLUDED.customer_phone, ''), sales.customer_phone),
-               customer_address=COALESCE(EXCLUDED.customer_address, sales.customer_address),
-               item_id=COALESCE(EXCLUDED.item_id, sales.item_id),
-               item_name=COALESCE(NULLIF(EXCLUDED.item_name, ''), sales.item_name),
-               item_quantity=CASE WHEN EXCLUDED.item_quantity > 0 THEN EXCLUDED.item_quantity ELSE sales.item_quantity END,
-               purchase_price=CASE WHEN EXCLUDED.purchase_price > 0 THEN EXCLUDED.purchase_price ELSE sales.purchase_price END,
-               list_id=COALESCE(EXCLUDED.list_id, sales.list_id),
-               list_name=COALESCE(EXCLUDED.list_name, sales.list_name),
-               total_price=CASE WHEN EXCLUDED.total_price > 0 THEN EXCLUDED.total_price ELSE sales.total_price END,
-               advance_payment=CASE WHEN EXCLUDED.advance_payment > 0 THEN EXCLUDED.advance_payment ELSE sales.advance_payment END,
-               remaining_balance=EXCLUDED.remaining_balance,
-               daily_installment=CASE WHEN EXCLUDED.daily_installment > 0 THEN EXCLUDED.daily_installment ELSE sales.daily_installment END,
-               start_date=COALESCE(NULLIF(EXCLUDED.start_date, ''), sales.start_date),
-               notes=COALESCE(EXCLUDED.notes, sales.notes),
-               status=EXCLUDED.status,
-               last_payment_date=COALESCE(EXCLUDED.last_payment_date, sales.last_payment_date),
-               total_paid=EXCLUDED.total_paid,
-               rep_name=COALESCE(NULLIF(EXCLUDED.rep_name, ''), sales.rep_name),
-               completed_at=CASE WHEN EXCLUDED.status = 'completed' THEN COALESCE(NULLIF(sales.completed_at, ''), NULLIF(EXCLUDED.completed_at, '')) ELSE NULL END,
-               updated_at=EXCLUDED.updated_at,
-               is_edited=EXCLUDED.is_edited,
-               latitude=CASE WHEN EXCLUDED.latitude IS NOT NULL THEN EXCLUDED.latitude WHEN EXCLUDED.location_cleared_at IS NOT NULL THEN NULL ELSE sales.latitude END,
-               longitude=CASE WHEN EXCLUDED.longitude IS NOT NULL THEN EXCLUDED.longitude WHEN EXCLUDED.location_cleared_at IS NOT NULL THEN NULL ELSE sales.longitude END,
-               location_address=CASE WHEN EXCLUDED.latitude IS NOT NULL THEN COALESCE(EXCLUDED.location_address, sales.location_address) WHEN EXCLUDED.location_cleared_at IS NOT NULL THEN NULL ELSE sales.location_address END,
-               location_updated_at=CASE WHEN EXCLUDED.latitude IS NOT NULL THEN EXCLUDED.location_updated_at WHEN EXCLUDED.location_cleared_at IS NOT NULL THEN NULL ELSE sales.location_updated_at END,
-               location_cleared_at=CASE WHEN EXCLUDED.latitude IS NOT NULL THEN NULL WHEN EXCLUDED.location_cleared_at IS NOT NULL THEN EXCLUDED.location_cleared_at ELSE sales.location_cleared_at END`,
-            vals
-          ).catch((err) => console.warn("Error upserting contract in sync:", err));
+          if (isPgConfigured()) {
+            try {
+              await executePgStrict(
+                `INSERT INTO sales (id, record_number, customer_name, customer_phone, customer_address, item_id, item_name, item_quantity, purchase_price, list_id, list_name, total_price, advance_payment, remaining_balance, daily_installment, start_date, notes, status, last_payment_date, total_paid, rep_name, created_at, completed_at, updated_at, is_edited, latitude, longitude, location_address, location_updated_at, location_cleared_at)
+                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30)
+                 ON CONFLICT (id) DO UPDATE SET
+                   record_number=COALESCE(NULLIF(sales.record_number, 0), EXCLUDED.record_number),
+                   customer_name=COALESCE(NULLIF(EXCLUDED.customer_name, ''), sales.customer_name),
+                   customer_phone=COALESCE(NULLIF(EXCLUDED.customer_phone, ''), sales.customer_phone),
+                   customer_address=COALESCE(EXCLUDED.customer_address, sales.customer_address),
+                   item_id=COALESCE(EXCLUDED.item_id, sales.item_id),
+                   item_name=COALESCE(NULLIF(EXCLUDED.item_name, ''), sales.item_name),
+                   item_quantity=CASE WHEN EXCLUDED.item_quantity > 0 THEN EXCLUDED.item_quantity ELSE sales.item_quantity END,
+                   purchase_price=CASE WHEN EXCLUDED.purchase_price > 0 THEN EXCLUDED.purchase_price ELSE sales.purchase_price END,
+                   list_id=COALESCE(EXCLUDED.list_id, sales.list_id),
+                   list_name=COALESCE(EXCLUDED.list_name, sales.list_name),
+                   total_price=CASE WHEN EXCLUDED.total_price > 0 THEN EXCLUDED.total_price ELSE sales.total_price END,
+                   advance_payment=CASE WHEN EXCLUDED.advance_payment > 0 THEN EXCLUDED.advance_payment ELSE sales.advance_payment END,
+                   remaining_balance=EXCLUDED.remaining_balance,
+                   daily_installment=CASE WHEN EXCLUDED.daily_installment > 0 THEN EXCLUDED.daily_installment ELSE sales.daily_installment END,
+                   start_date=COALESCE(NULLIF(EXCLUDED.start_date, ''), sales.start_date),
+                   notes=COALESCE(EXCLUDED.notes, sales.notes),
+                   status=EXCLUDED.status,
+                   last_payment_date=COALESCE(EXCLUDED.last_payment_date, sales.last_payment_date),
+                   total_paid=EXCLUDED.total_paid,
+                   rep_name=COALESCE(NULLIF(EXCLUDED.rep_name, ''), sales.rep_name),
+                   completed_at=CASE WHEN EXCLUDED.status = 'completed' THEN COALESCE(NULLIF(sales.completed_at, ''), NULLIF(EXCLUDED.completed_at, '')) ELSE NULL END,
+                   updated_at=EXCLUDED.updated_at,
+                   is_edited=EXCLUDED.is_edited,
+                   latitude=CASE WHEN EXCLUDED.latitude IS NOT NULL THEN EXCLUDED.latitude WHEN EXCLUDED.location_cleared_at IS NOT NULL THEN NULL ELSE sales.latitude END,
+                   longitude=CASE WHEN EXCLUDED.longitude IS NOT NULL THEN EXCLUDED.longitude WHEN EXCLUDED.location_cleared_at IS NOT NULL THEN NULL ELSE sales.longitude END,
+                   location_address=CASE WHEN EXCLUDED.latitude IS NOT NULL THEN COALESCE(EXCLUDED.location_address, sales.location_address) WHEN EXCLUDED.location_cleared_at IS NOT NULL THEN NULL ELSE sales.location_address END,
+                   location_updated_at=CASE WHEN EXCLUDED.latitude IS NOT NULL THEN EXCLUDED.location_updated_at WHEN EXCLUDED.location_cleared_at IS NOT NULL THEN NULL ELSE sales.location_updated_at END,
+                   location_cleared_at=CASE WHEN EXCLUDED.latitude IS NOT NULL THEN NULL WHEN EXCLUDED.location_cleared_at IS NOT NULL THEN EXCLUDED.location_cleared_at ELSE sales.location_cleared_at END`,
+                vals
+              );
+            } catch (err) {
+              console.warn("Error upserting contract in sync:", err);
+              return false;
+            }
+          }
           await executePg("DELETE FROM deleted_records WHERE record_id = $1", [payload.id]).catch(() => {});
           if (!skipBalanceRecalc) {
             await upsertCustomerFromSaleInPg(contractObj).catch(() => {});
@@ -10118,7 +10096,7 @@ async function startServer() {
           }),
           executePg(`
             SELECT * FROM customers c
-            WHERE NOT EXISTS (SELECT 1 FROM deleted_records dr WHERE dr.record_id = c.id AND (dr.table_name IN ('customers', 'unknown') OR dr.table_name IS NULL))
+            WHERE NOT EXISTS (SELECT 1 FROM deleted_records dr WHERE dr.record_id = c.id AND dr.table_name = 'customers')
             ORDER BY c.name ASC
           `).catch(() => []),
           executePgStrict(`
@@ -10382,9 +10360,11 @@ async function startServer() {
         const targetId = act?.payload?.id || (typeof act?.payload === 'string' ? act?.payload : null);
         const isDelete = act?.type?.startsWith('DELETE_');
 
-        // If previously deleted entity (and NOT a new creation/payment), mark as processed and skip
+        // If previously deleted entity (and NOT an explicit creation/payment), mark as processed and skip
         const isPaymentCreate = act?.type === 'CREATE_PAYMENT' || act?.type === 'RECORD_PAYMENT' || act?.type === 'ADD_PAYMENT';
-        if (!isDelete && !isPaymentCreate && targetId && deletedSet.has(targetId)) {
+        const isContractCreate = act?.type === 'CREATE_CONTRACT' || act?.type === 'ADD_SALE';
+        const isCustomerCreate = act?.type === 'CREATE_CUSTOMER' || act?.type === 'CUSTOMER_CREATE';
+        if (!isDelete && !isPaymentCreate && !isContractCreate && !isCustomerCreate && targetId && deletedSet.has(targetId)) {
           if (act?.id) processedIds.push(act.id);
           continue;
         }
@@ -10395,9 +10375,15 @@ async function startServer() {
             deletedSet.delete(targetId);
           }
           paymentActions.push(act);
-        } else if (act?.type === 'CREATE_CONTRACT' || act?.type === 'ADD_SALE') {
+        } else if (isContractCreate) {
+          if (targetId && deletedSet.has(targetId)) {
+            deletedSet.delete(targetId);
+          }
           contractActions.push(act);
         } else {
+          if (isCustomerCreate && targetId && deletedSet.has(targetId)) {
+            deletedSet.delete(targetId);
+          }
           otherActions.push(act);
         }
       }
@@ -11441,7 +11427,9 @@ async function startServer() {
         const isDelete = act?.type?.startsWith('DELETE_');
 
         const isPaymentCreate = act?.type === 'CREATE_PAYMENT' || act?.type === 'RECORD_PAYMENT' || act?.type === 'ADD_PAYMENT';
-        if (!isDelete && !isPaymentCreate && targetId && deletedSet.has(targetId)) {
+        const isContractCreate = act?.type === 'CREATE_CONTRACT' || act?.type === 'ADD_SALE';
+        const isCustomerCreate = act?.type === 'CREATE_CUSTOMER' || act?.type === 'CUSTOMER_CREATE';
+        if (!isDelete && !isPaymentCreate && !isContractCreate && !isCustomerCreate && targetId && deletedSet.has(targetId)) {
           if (act?.id) processedIds.push(act.id);
           continue;
         }
@@ -11451,9 +11439,15 @@ async function startServer() {
             deletedSet.delete(targetId);
           }
           paymentActions.push(act);
-        } else if (act?.type === 'CREATE_CONTRACT' || act?.type === 'ADD_SALE') {
+        } else if (isContractCreate) {
+          if (targetId && deletedSet.has(targetId)) {
+            deletedSet.delete(targetId);
+          }
           contractActions.push(act);
         } else {
+          if (isCustomerCreate && targetId && deletedSet.has(targetId)) {
+            deletedSet.delete(targetId);
+          }
           otherActions.push(act);
         }
       }
